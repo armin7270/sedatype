@@ -14,6 +14,7 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedTextRequest
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -48,6 +49,10 @@ import ir.tipstopnetwork.sedatype.speech.SpeechMode
  * the mode saved in the app's Settings. Dictation alone never
  * sends; sending is the explicit «ارسال» tap (pending-send state
  * machine waits for the final transcript first).
+ *
+ * v0.8: dictation STREAMS live for tinyasr, sherpa and Vosk packs
+ * (partials appear while speaking), and ⌫ supports Gboard-style
+ * hold-to-delete: accelerating repeats → word deletes → full wipe.
  */
 class SedaTypeInputMethodService : InputMethodService() {
 
@@ -78,6 +83,16 @@ class SedaTypeInputMethodService : InputMethodService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var enterButton: Button? = null
 
+    // Gboard-style hold-to-delete (v0.8): tap = 1 char; hold =
+    // accelerating char repeats → word deletes → full clear.
+    // One shared controller; only one ⌫ is visible at a time.
+    private val backspaceRepeater = BackspaceRepeater(
+        mainHandler,
+        onDeleteChar = { deleteOneChar() },
+        onDeleteWord = { deletePrevWord() },
+        onDeleteAll = { deleteAllText() }
+    )
+
     // The view most recently handed to setInputView (v0.7). Tracked
     // so onStartInputView can skip a redundant re-attach when the
     // text keyboard is already showing (focus churn on every field
@@ -105,6 +120,7 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     override fun onDestroy() {
         ErrLog.log(this, "ime", "onDestroy")
+        backspaceRepeater.stop()
         engine?.release()
         engine = null
         super.onDestroy()
@@ -150,6 +166,7 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        backspaceRepeater.stop()
         if (voiceListening) engine?.stopListening()
         voiceListening = false
         pendingSend = false
@@ -255,7 +272,9 @@ class SedaTypeInputMethodService : InputMethodService() {
         val back = rowLayout()
         back.addView(actionKey("ابج", special = true) { showView(textKeyboard()) }, weight = 1.4f)
         back.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 3.5f)
-        back.addView(actionKey("⌫", special = true) { sendBackspace() }, weight = 1.2f)
+        val del = actionKey("⌫", special = true) { sendBackspace() }
+        backspaceRepeater.attachTo(del)
+        back.addView(del, weight = 1.2f)
         root.addView(back)
         return root
     }
@@ -285,10 +304,13 @@ class SedaTypeInputMethodService : InputMethodService() {
         root.addView(numRow)
         PersianKeyboardLayout.LETTER_ROWS.forEachIndexed { index, row ->
             if (index == PersianKeyboardLayout.LETTER_ROWS.lastIndex) {
-                // Third row carries ⌫ at its (visual) end (one_ui_2).
+                // Third row carries ⌫ at its (visual) end (one_ui_2),
+                // with hold-to-delete acceleration (v0.8).
                 val r = rowLayout()
                 for (ch in row) r.addView(textKey(ch.toString()), weight = 1f)
-                r.addView(actionKey("⌫", special = true) { sendBackspace() }, weight = 1.3f)
+                val del = actionKey("⌫", special = true) { sendBackspace() }
+                backspaceRepeater.attachTo(del)
+                r.addView(del, weight = 1.3f)
                 root.addView(r)
             } else {
                 root.addView(keyRow(row))
@@ -372,7 +394,9 @@ class SedaTypeInputMethodService : InputMethodService() {
             root.addView(row)
         }
         val back = rowLayout()
-        back.addView(actionKey("⌫", alt = true) { sendBackspace() }, weight = 1f)
+        val del = actionKey("⌫", alt = true) { sendBackspace() }
+        backspaceRepeater.attachTo(del)
+        back.addView(del, weight = 1f)
         back.addView(actionKey("بازگشت به کیبورد", alt = true) {
             showView(textKeyboard())
         }, weight = 4f)
@@ -622,7 +646,9 @@ class SedaTypeInputMethodService : InputMethodService() {
         runCatching { currentInputConnection?.commitText(text, 1) }
     }
 
-    private fun sendBackspace() {
+    private fun sendBackspace() = deleteOneChar()
+
+    private fun deleteOneChar() {
         runCatching {
             val ic = currentInputConnection ?: return
             val selected = ic.getSelectedText(0)
@@ -630,6 +656,59 @@ class SedaTypeInputMethodService : InputMethodService() {
                 ic.deleteSurroundingText(1, 0)
             } else {
                 ic.commitText("", 1)
+            }
+        }
+    }
+
+    /**
+     * Word-stage delete (v0.8): remove the word before the cursor,
+     * together with any whitespace between it and the cursor. Word
+     * characters are letters/digits plus ZWNJ, which JOINS word
+     * parts in Persian (می‌رود is one word). A lone punctuation
+     * char deletes as a single char.
+     */
+    private fun deletePrevWord() {
+        runCatching {
+            val ic = currentInputConnection ?: return
+            val selected = ic.getSelectedText(0)
+            if (!selected.isNullOrEmpty()) {
+                ic.commitText("", 1)
+                return
+            }
+            val before = ic.getTextBeforeCursor(256, 0)?.toString().orEmpty()
+            if (before.isEmpty()) return
+            var i = before.length
+            while (i > 0 && before[i - 1].isWhitespace()) i--
+            while (i > 0 && (before[i - 1].isLetterOrDigit() || before[i - 1] == '\u200C')) i--
+            var count = before.length - i
+            if (count == 0) count = 1
+            ic.deleteSurroundingText(count, 0)
+        }
+    }
+
+    /**
+     * Final hold stage (v0.8): wipe the WHOLE editor content.
+     * ExtractedText tells us exactly how much text sits before and
+     * after the cursor; editors that don't serve it get a clamped
+     * bulk delete instead.
+     */
+    private fun deleteAllText() {
+        runCatching {
+            val ic = currentInputConnection ?: return
+            val selected = ic.getSelectedText(0)
+            if (!selected.isNullOrEmpty()) ic.commitText("", 1)
+            val et = ic.getExtractedText(ExtractedTextRequest(), 0)
+            val text = et?.text
+            if (et != null && text != null) {
+                val beforeLen = et.startOffset + et.selectionStart
+                val afterLen = text.length - (et.startOffset + et.selectionEnd)
+                if (beforeLen > 0 || afterLen > 0) {
+                    ic.deleteSurroundingText(
+                        beforeLen.coerceAtLeast(0), afterLen.coerceAtLeast(0)
+                    )
+                }
+            } else {
+                ic.deleteSurroundingText(1_000_000, 1_000_000)
             }
         }
     }
