@@ -162,6 +162,12 @@ Java_ir_tipstopnetwork_sedatype_speech_TinyAsrNative_nativeSessionPush(
     (void)thiz;
     tinyasr_session *s = (tinyasr_session *)(uintptr_t)sessionPtr;
     if (!s || !pcm || length <= 0) return NULL;
+    /* Never trust the caller's length: clamp it to the real array
+     * length so a mismatched count can never make tinyasr read past
+     * the end of the float array (v0.4.1 hardening). */
+    jsize arrayLen = (*env)->GetArrayLength(env, pcm);
+    if (length > arrayLen) length = arrayLen;
+    if (length <= 0) return NULL;
     jfloat *buf = (*env)->GetFloatArrayElements(env, pcm, NULL);
     if (!buf) return NULL;
     const char *json = tinyasr_session_push(s, (const float *)buf, (size_t)length);
