@@ -5,6 +5,9 @@ import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Bundle
@@ -31,6 +34,20 @@ fun speechModeLabel(mode: SpeechMode): String = when (mode) {
 object SpeechSettings {
     private const val PREFS = "sedatype_speech"
     private const val KEY_MODE = "mode"
+    private const val KEY_FA_MODEL = "fa_model"
+
+    const val FA_MODEL_STOCK = "stock"
+    const val FA_MODEL_LOMBALO = "lombalo"
+
+    /** Which offline Persian pack is active: stock en-fa or lombalo. */
+    fun getFaModel(context: Context): String =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_FA_MODEL, FA_MODEL_STOCK) ?: FA_MODEL_STOCK
+
+    fun setFaModel(context: Context, id: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_FA_MODEL, id).apply()
+    }
 
     fun getMode(context: Context): SpeechMode {
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -93,7 +110,9 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
         private set
 
     @Volatile private var modelPtr: Long = 0L
+    @Volatile private var loadedModelPath: String? = null
     @Volatile private var sessionPtr: Long = 0L
+    private val audioEffects = ArrayList<android.media.audiofx.AudioEffect>(3)
     private val listening = AtomicBoolean(false)
     @Volatile private var listener: SpeechEngine.Listener? = null
     @Volatile private var pinnedBigCores = 0
@@ -142,8 +161,10 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
                 MediaRecorder.AudioSource.VOICE_RECOGNITION,
                 sampleRate, AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
-                maxOf(minBuf * 2, sampleRate)
+                // Generous buffer (~1 s) so bursts never drop audio.
+                maxOf(minBuf * 4, sampleRate * 2)
             )
+            attachEffects(rec.audioSessionId)
             recorder = rec
             if (rec.state != AudioRecord.STATE_INITIALIZED) {
                 fail("میکروفون در دسترس نیست")
@@ -179,7 +200,15 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
             }
             try { rec.stop() } catch (_: Exception) {}
             rec.release(); recorder = null
+            releaseEffects()
 
+            // End-padding: 300 ms of silence so the VAD can close the
+            // final segment without clipping the last word. (Audio is
+            // streamed continuously from record-start, so the start
+            // needs no pre-roll on our side.)
+            runCatching {
+                TinyAsrNative.nativeSessionPush(sp, FloatArray(4800), 4800)
+            }
             val finalEvents = TinyAsrNative.nativeSessionFinish(sp)
             if (finalEvents != null && finalEvents.isNotEmpty()) {
                 lastPartial = dispatch(finalEvents, committed, lastPartial)
@@ -201,13 +230,60 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
             fail(e.message ?: "خطای موتور گفتار")
         } finally {
             try { recorder?.release() } catch (_: Exception) {}
+            releaseEffects()
             cleanupSession()
             listening.set(false)
         }
     }
 
+    /**
+     * Android acoustic front-end, when the device offers it:
+     * noise suppression, automatic gain control, echo cancellation.
+     * Each effect is checked with isAvailable and released after the
+     * session; absence on a device is a normal, silent fallback.
+     */
+    private fun attachEffects(sessionId: Int) {
+        releaseEffects()
+        runCatching {
+            if (NoiseSuppressor.isAvailable()) {
+                NoiseSuppressor.create(sessionId)?.let { it.enabled = true; audioEffects.add(it) }
+            }
+        }
+        runCatching {
+            if (AutomaticGainControl.isAvailable()) {
+                AutomaticGainControl.create(sessionId)?.let { it.enabled = true; audioEffects.add(it) }
+            }
+        }
+        runCatching {
+            if (AcousticEchoCanceler.isAvailable()) {
+                AcousticEchoCanceler.create(sessionId)?.let { it.enabled = true; audioEffects.add(it) }
+            }
+        }
+    }
+
+    private fun releaseEffects() {
+        for (fx in audioEffects) runCatching { fx.release() }
+        audioEffects.clear()
+    }
+
+    /** Pre-loads the model on the worker so the first dictation is instant. */
+    fun warmUp() {
+        if (modelPtr == 0L && isModelDownloaded()) {
+            worker.execute { runCatching { ensureModelLoaded() } }
+        }
+    }
+
     private fun ensureModelLoaded(): Boolean {
-        if (modelPtr != 0L) return true
+        // Model is loaded ONCE and kept for the process lifetime —
+        // unless the user switches the active pack in Settings, in
+        // which case the old model is freed and the new one loaded.
+        val activePath = ModelStore.activeModelFile(appContext).absolutePath
+        if (modelPtr != 0L && loadedModelPath == activePath) return true
+        if (modelPtr != 0L) {
+            runCatching { TinyAsrNative.nativeFreeModel(modelPtr) }
+            modelPtr = 0L
+            loadedModelPath = null
+        }
         if (pinnedBigCores == 0) {
             pinnedBigCores = runCatching { TinyAsrNative.nativePinToBigCores() }.getOrDefault(0)
         }
@@ -218,7 +294,7 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
         }
         val errOut = arrayOfNulls<String>(1)
         val ptr = TinyAsrNative.nativeLoadFromFiles(
-            ModelStore.modelFile(appContext).absolutePath,
+            activePath,
             ModelStore.vadFile(appContext).absolutePath,
             threads, errOut
         )
@@ -227,6 +303,7 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
             return false
         }
         modelPtr = ptr
+        loadedModelPath = activePath
         return true
     }
 
@@ -314,6 +391,7 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
             if (modelPtr != 0L) {
                 runCatching { TinyAsrNative.nativeFreeModel(modelPtr) }
                 modelPtr = 0L
+                loadedModelPath = null
             }
         }
         worker.shutdown()
@@ -484,6 +562,11 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
 
     fun isOnlineAvailable(): Boolean = online.isAvailable()
 
+    /** Pre-loads the offline model (if downloaded) in the background. */
+    fun warmUp() {
+        runCatching { offline.warmUp() }
+    }
+
     private fun isNetworkUp(): Boolean {
         val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
@@ -498,7 +581,15 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
             else -> online
         }
         active = delegate
-        delegate.startListening(listener)
+        // Central post-processing: the FINAL transcript from either
+        // engine is Persian-cleaned (normalization, punctuation
+        // spacing, ZWNJ rules) before any UI surface sees it.
+        val cleaning = object : SpeechEngine.Listener by listener {
+            override fun onFinalResult(text: String) {
+                listener.onFinalResult(PersianTextCleaner.clean(text))
+            }
+        }
+        delegate.startListening(cleaning)
     }
 
     override fun stopListening() {
