@@ -1,10 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- v0.2 (tinyasr): microphone access for offline voice typing.
-         Declared now so the permission model is stable; v0.1 never
-         requests it at runtime and never records audio. -->
+    <!-- v0.2: microphone for voice typing (offline tinyasr + online
+         system recognizer); INTERNET for the one-time Persian pack
+         download and the online recognizer; ACCESS_NETWORK_STATE for
+         the auto mode's network check. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <application
         android:allowBackup="false"
@@ -21,6 +24,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Full-screen dictation test screen (v0.2). -->
+        <activity
+            android:name=".DictationActivity"
+            android:exported="false" />
 
         <!-- SedaType keyboard (IME). -->
         <service
