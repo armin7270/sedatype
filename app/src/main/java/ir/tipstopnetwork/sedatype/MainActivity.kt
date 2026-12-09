@@ -6,9 +6,16 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.ClipDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
@@ -21,6 +28,7 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import ir.tipstopnetwork.sedatype.speech.ErrLog
+import ir.tipstopnetwork.sedatype.speech.ExitInfo
 import ir.tipstopnetwork.sedatype.speech.PackDef
 import ir.tipstopnetwork.sedatype.speech.Packs
 import ir.tipstopnetwork.sedatype.speech.SpeechMode
@@ -33,9 +41,14 @@ import ir.tipstopnetwork.sedatype.theme.AuroraPalette
  * Home / Setup screen.
  *
  * v0.4: step 3 became a full Pack Manager («پکیج‌های آفلاین») listing
- * every downloadable engine pack (tinyasr, lombalo, Shenava-Koochik,
- * Nemotron, givia Whisper, Nava, Vosk) with download/delete/select,
- * plus the ensemble (ROVER) card. Mode selector stays in Settings.
+ * every downloadable engine pack with download/delete/select, plus
+ * the ensemble (ROVER) card. Mode selector stays in Settings.
+ *
+ * v0.7: Liquid Glass redesign of THIS screen only (keyboard keeps
+ * the One UI look) — a deep-blue → blue → violet gradient canvas,
+ * translucent glass cards with bright specular edges, fully rounded
+ * pill buttons (primary = blue→violet gradient), and per-pack-row
+ * live progress bars with speed + ETA while downloading.
  */
 class MainActivity : Activity() {
 
@@ -56,17 +69,29 @@ class MainActivity : Activity() {
     private lateinit var diagStatus: TextView
     private lateinit var diagErrors: TextView
 
-    private class PackViews(val status: TextView, val download: Button, val delete: Button, val select: Button)
+    private class PackViews(
+        val status: TextView,
+        val bar: ProgressBar,
+        val download: Button,
+        val delete: Button,
+        val select: Button
+    )
     private val packViews = HashMap<String, PackViews>()
 
     /** Persistent per-row download errors (survive refreshAll until the next attempt). */
     private val packErrors = HashMap<String, String>()
 
     @Volatile private var downloading = false
+    @Volatile private var downloadingId: String? = null
+
+    /** Rolling (timeMs, bytesDone) samples for the live speed meter. */
+    private val dlSamples = ArrayList<Pair<Long, Long>>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         palette = if (isNightMode()) AuroraColors.Dark else AuroraColors.Light
+        // v0.7 forensics: why did the previous process die?
+        ExitInfo.recordPreviousExits(this)
         buildUi()
     }
 
@@ -79,26 +104,67 @@ class MainActivity : Activity() {
         (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
 
+    // ------------------------------------------------- glass styling
+
+    private fun glassCard(radiusDp: Int = 24, soft: Boolean = false): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(if (soft) GLASS_FILL_SOFT else GLASS_FILL)
+            setStroke(dp(1), GLASS_EDGE)
+        }
+
+    private fun glassPill(): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(999).toFloat()
+        setColor(GLASS_FILL)
+        setStroke(dp(1), GLASS_EDGE)
+    }
+
+    private fun primaryGradient(): GradientDrawable =
+        GradientDrawable(
+            GradientDrawable.Orientation.LEFT_RIGHT,
+            intArrayOf(Color.parseColor("#2196F3"), Color.parseColor("#7B2FF7"))
+        ).apply { cornerRadius = dp(999).toFloat() }
+
+    /** Rounded track (white alpha) + blue→violet gradient fill. */
+    private fun glassProgressDrawable(): Drawable {
+        val track = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(999).toFloat()
+            setColor(Color.argb(64, 255, 255, 255))
+        }
+        val fill = GradientDrawable(
+            GradientDrawable.Orientation.LEFT_RIGHT,
+            intArrayOf(Color.parseColor("#38BDF8"), Color.parseColor("#7B2FF7"))
+        ).apply { cornerRadius = dp(999).toFloat() }
+        val clip = ClipDrawable(fill, Gravity.LEFT, ClipDrawable.HORIZONTAL)
+        val layers = LayerDrawable(arrayOf(track, clip))
+        layers.setId(0, android.R.id.background)
+        layers.setId(1, android.R.id.progress)
+        layers.setAutoMirrored(true)
+        return layers
+    }
+
     // ------------------------------------------------------------- UI
 
     private fun buildUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
-            setBackgroundColor(palette.background)
             setPadding(dp(20), dp(24), dp(20), dp(24))
         }
 
         root.addView(TextView(this).apply {
             text = "صداتایپ"
             textSize = 32f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setTextColor(palette.onSurface)
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(TXT)
         })
         root.addView(TextView(this).apply {
             text = "تایپ صوتی فارسی — آفلاین (روی دستگاه) یا آنلاین (سیستم)"
             textSize = 14f
-            setTextColor(palette.onSurfaceVariant)
+            setTextColor(TXT_SUB)
             setPadding(0, dp(4), 0, dp(20))
         })
 
@@ -127,17 +193,21 @@ class MainActivity : Activity() {
                 "عددهای خطا از منابع سازنده‌هاست و روی مجموعه‌های آزمایشی متفاوت اندازه‌گیری شده‌اند؛ " +
                 "مقایسه دقیق فقط با تست خودتان ممکن است."
             textSize = 12f
-            setTextColor(palette.onSurfaceVariant)
+            setTextColor(TXT_SUB)
             setPadding(0, dp(6), 0, dp(10))
         })
         packProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
-            .apply { max = 100; progress = 0; visibility = View.GONE }
+            .apply {
+                max = 100; progress = 0; visibility = View.GONE
+                progressDrawable = glassProgressDrawable()
+                minimumHeight = 0
+            }
         packsCard.addView(packProgress, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(10)
         ).apply { bottomMargin = dp(4) })
         packPercent = TextView(this).apply {
             textSize = 12f
-            setTextColor(palette.tertiary)
+            setTextColor(TXT)
             visibility = View.GONE
             setPadding(0, 0, 0, dp(8))
         }
@@ -149,14 +219,14 @@ class MainActivity : Activity() {
 
         storageText = TextView(this).apply {
             textSize = 12f
-            setTextColor(palette.onSurfaceVariant)
+            setTextColor(TXT_SUB)
             setPadding(0, dp(10), 0, dp(8))
         }
         packsCard.addView(storageText)
         packsCard.addView(TextView(this).apply {
             text = "برای حالت آنلاین: پک فارسیِ تشخیص گفتار سیستم را خودِ اندروید/گوگل مدیریت می‌کند:"
             textSize = 12f
-            setTextColor(palette.onSurfaceVariant)
+            setTextColor(TXT_SUB)
             setPadding(0, dp(4), 0, dp(6))
         })
         packsCard.addView(pillButton("دانلود پک فارسیِ تشخیص گفتار سیستم") {
@@ -173,15 +243,30 @@ class MainActivity : Activity() {
             text = "همه موتورهای دانلودشده به یک صدا گوش می‌دهند و روی متن رأی‌گیری می‌شود " +
                 "(روش ROVER) تا خطا کمتر شود. کندتر، ولی دقیق‌تر."
             textSize = 12f
-            setTextColor(palette.onSurfaceVariant)
+            setTextColor(TXT_SUB)
             setPadding(0, dp(6), 0, dp(8))
         })
-        ensembleCounter = TextView(this).apply { textSize = 13f; setPadding(0, 0, 0, dp(8)) }
+        ensembleCounter = TextView(this).apply {
+            textSize = 13f
+            setTextColor(TXT)
+            setPadding(0, 0, 0, dp(8))
+        }
         ensCard.addView(ensembleCounter)
         ensembleSwitch = Switch(this).apply {
             text = "فعال‌کردن حالت ترکیبی"
             textSize = 14f
-            setTextColor(palette.onSurface)
+            setTextColor(TXT)
+            thumbTintList = ColorStateList.valueOf(Color.WHITE)
+            trackTintList = ColorStateList(
+                arrayOf(
+                    intArrayOf(android.R.attr.state_checked),
+                    intArrayOf(-android.R.attr.state_checked)
+                ),
+                intArrayOf(
+                    Color.parseColor("#7B2FF7"),
+                    Color.argb(90, 255, 255, 255)
+                )
+            )
             setOnCheckedChangeListener { _, isChecked ->
                 SpeechSettings.setEnsemble(this@MainActivity, isChecked)
                 refreshAll()
@@ -190,7 +275,7 @@ class MainActivity : Activity() {
         ensCard.addView(ensembleSwitch)
         ensembleNote = TextView(this).apply {
             textSize = 12f
-            setTextColor(palette.tertiary)
+            setTextColor(TXT_SUB)
             setPadding(0, dp(6), 0, 0)
         }
         ensCard.addView(ensembleNote)
@@ -199,7 +284,10 @@ class MainActivity : Activity() {
         // ---- Microphone permission card --------------------------
         val micCard = cardContainer()
         micCard.addView(cardTitle("مجوز میکروفون"))
-        micStatus.apply { textSize = 13f; setPadding(0, dp(6), 0, dp(10)) }
+        micStatus.apply {
+            textSize = 13f
+            setPadding(0, dp(6), 0, dp(10))
+        }
         micCard.addView(micStatus)
         micButton = pillButton("درخواست مجوز میکروفون") {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
@@ -213,8 +301,8 @@ class MainActivity : Activity() {
         root.addView(TextView(this).apply {
             text = "تنظیمات"
             textSize = 20f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setTextColor(palette.onSurface)
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(TXT)
             setPadding(0, dp(8), 0, dp(10))
         })
         val modeCard = cardContainer()
@@ -239,7 +327,7 @@ class MainActivity : Activity() {
         modeCard.addView(modeRow)
         modeDescription = TextView(this).apply {
             textSize = 12f
-            setTextColor(palette.onSurfaceVariant)
+            setTextColor(TXT_SUB)
         }
         modeCard.addView(modeDescription)
         root.addView(modeCard)
@@ -249,13 +337,13 @@ class MainActivity : Activity() {
         diagCard.addView(cardTitle("گزارش وضعیت و خطاها"))
         diagStatus = TextView(this).apply {
             textSize = 12.5f
-            setTextColor(palette.onSurface)
+            setTextColor(TXT)
             setPadding(0, dp(6), 0, dp(6))
         }
         diagCard.addView(diagStatus)
         diagErrors = TextView(this).apply {
             textSize = 11f
-            setTextColor(palette.onSurfaceVariant)
+            setTextColor(TXT_SUB)
             setPadding(0, 0, 0, dp(10))
         }
         diagCard.addView(diagErrors)
@@ -270,8 +358,11 @@ class MainActivity : Activity() {
         val dictation = Button(this).apply {
             text = "🎤  تست دیکته"
             textSize = 18f
-            setTextColor(android.graphics.Color.WHITE)
-            background = roundedFill(palette.primaryContainer, 999)
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, Typeface.BOLD)
+            stateListAnimator = null
+            background = primaryGradient()
             setOnClickListener {
                 startActivity(Intent(this@MainActivity, DictationActivity::class.java))
             }
@@ -281,16 +372,25 @@ class MainActivity : Activity() {
         ).apply { topMargin = dp(8) })
 
         root.addView(TextView(this).apply {
-            text = "نسخه ۰٫۶ — هفت پک آفلاین قابل دانلود + حالت ترکیبی موتورها؛ " +
+            text = "نسخه ۰٫۷ — هفت پک آفلاین قابل دانلود + حالت ترکیبی موتورها؛ " +
                 "صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
-            setTextColor(palette.outline)
+            setTextColor(TXT_FAINT)
             gravity = Gravity.CENTER
             setPadding(0, dp(16), 0, 0)
         })
 
+        // Liquid Glass canvas: deep blue → brand blue → violet.
+        val canvas = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(
+                Color.parseColor("#0B2A6B"),
+                Color.parseColor("#2196F3"),
+                Color.parseColor("#7B2FF7")
+            )
+        )
         setContentView(ScrollView(this).apply {
-            setBackgroundColor(palette.background)
+            background = canvas
             addView(root)
         })
     }
@@ -299,7 +399,8 @@ class MainActivity : Activity() {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
-            background = roundedFill(palette.surfaceContainer, 16, palette.glassEdge)
+            background = glassCard(radiusDp = 20, soft = true)
+            elevation = dp(2).toFloat()
             setPadding(dp(12), dp(10), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -309,31 +410,41 @@ class MainActivity : Activity() {
         box.addView(TextView(this).apply {
             text = def.nameFa
             textSize = 14f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setTextColor(palette.onSurface)
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(TXT)
         })
         box.addView(TextView(this).apply {
             val mb = def.shownBytes / (1024.0 * 1024.0)
             text = "موتور: ${def.familyFa} — حجم: %.0f مگابایت — مجوز: ${def.licenseFa}\n${def.noteFa}".format(mb)
             textSize = 11.5f
-            setTextColor(palette.onSurfaceVariant)
+            setTextColor(TXT_SUB)
             setPadding(0, dp(3), 0, dp(6))
         })
         if (def.id == Packs.ID_NEMOTRON) {
             box.addView(TextView(this).apply {
                 text = "مدل Nemotron تحت مجوز OpenMDW-1.1 است؛ برای استفاده تجاری شرایط آن را بخوانید."
                 textSize = 11f
-                setTextColor(palette.tertiary)
+                setTextColor(Color.parseColor("#FFD54F"))
                 setPadding(0, 0, 0, dp(6))
             })
         }
         val status = TextView(this).apply { textSize = 12f; setPadding(0, 0, 0, dp(6)) }
         box.addView(status)
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            visibility = View.GONE
+            progressDrawable = glassProgressDrawable()
+            minimumHeight = 0
+        }
+        box.addView(bar, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(10)
+        ).apply { bottomMargin = dp(8) })
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
         }
-        val dl = pillButton("دانلود") { startPackDownload(def) }
+        val dl = pillButton("دانلود", primary = true) { startPackDownload(def) }
         val del = pillButton("حذف") {
             Packs.delete(this@MainActivity, def)
             packErrors.remove(def.id)
@@ -350,14 +461,15 @@ class MainActivity : Activity() {
             ).apply { marginStart = dp(3); marginEnd = dp(3) })
         }
         box.addView(row)
-        packViews[def.id] = PackViews(status, dl, del, sel)
+        packViews[def.id] = PackViews(status, bar, dl, del, sel)
         return box
     }
 
     private fun cardContainer(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         layoutDirection = View.LAYOUT_DIRECTION_RTL
-        background = roundedFill(palette.surfaceContainerLow, 24, palette.glassEdge)
+        background = glassCard(radiusDp = 24)
+        elevation = dp(3).toFloat()
         setPadding(dp(16), dp(14), dp(16), dp(14))
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
@@ -368,8 +480,8 @@ class MainActivity : Activity() {
     private fun cardTitle(title: String): TextView = TextView(this).apply {
         text = title
         textSize = 16f
-        setTypeface(typeface, android.graphics.Typeface.BOLD)
-        setTextColor(palette.onSurface)
+        setTypeface(typeface, Typeface.BOLD)
+        setTextColor(TXT)
     }
 
     private fun stepCard(
@@ -379,28 +491,66 @@ class MainActivity : Activity() {
         card.addView(cardTitle(title))
         statusView.apply { textSize = 13f; setPadding(0, dp(6), 0, dp(10)) }
         card.addView(statusView)
-        card.addView(pillButton(buttonText, onClick), LinearLayout.LayoutParams(
+        card.addView(pillButton(buttonText, onClick = onClick), LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
         return card
     }
 
-    private fun pillButton(label: String, onClick: () -> Unit): Button = Button(this).apply {
+    private fun pillButton(
+        label: String, primary: Boolean = false, onClick: () -> Unit
+    ): Button = Button(this).apply {
         text = label
         isAllCaps = false
         setSingleLine(true)
         maxLines = 1
-        setTextColor(palette.primary)
-        background = roundedFill(palette.surfaceContainerHigh, 999, palette.glassEdge)
+        stateListAnimator = null
+        elevation = dp(2).toFloat()
+        if (primary) {
+            background = primaryGradient()
+            setTypeface(typeface, Typeface.BOLD)
+        } else {
+            background = glassPill()
+        }
+        setTextColor(Color.WHITE)
         setOnClickListener { onClick() }
     }
 
     // --------------------------------------------------------- actions
 
+    /** « — ۲۱۰ کیلوبایت/ثانیه — حدود ۱۲ دقیقه مانده» suffix, or "" while speed is unknown. */
+    private fun speedSuffix(bytesDone: Long, totalBytes: Long): String {
+        val now = SystemClock.elapsedRealtime()
+        synchronized(dlSamples) {
+            dlSamples.add(now to bytesDone)
+            while (dlSamples.size > 2 && now - dlSamples[0].first > 6_000) {
+                dlSamples.removeAt(0)
+            }
+            if (dlSamples.size < 2) return ""
+            val (t0, b0) = dlSamples[0]
+            val dtSec = (now - t0) / 1000.0
+            if (dtSec < 0.5) return ""
+            val speed = (bytesDone - b0) / dtSec // bytes per second
+            if (speed <= 0) return ""
+            val speedStr = if (speed >= 1024 * 1024) {
+                "%.1f مگابایت/ثانیه".format(speed / (1024 * 1024))
+            } else {
+                "%.0f کیلوبایت/ثانیه".format(speed / 1024)
+            }
+            val remaining = totalBytes - bytesDone
+            val etaStr = if (remaining > 0) {
+                val etaSec = (remaining / speed).toLong()
+                if (etaSec >= 60) " — حدود ${etaSec / 60} دقیقه مانده"
+                else " — حدود $etaSec ثانیه مانده"
+            } else ""
+            return " — $speedStr$etaStr"
+        }
+    }
+
     private fun startPackDownload(def: PackDef) {
         if (downloading) {
-            // v0.4.1: never fail silently — the user must KNOW a
-            // download is already running.
+            // Never fail silently — the user must KNOW a download
+            // is already running.
             Toast.makeText(
                 this, "در حال دانلود پک دیگری است — صبر کنید تا تمام شود",
                 Toast.LENGTH_SHORT
@@ -408,25 +558,32 @@ class MainActivity : Activity() {
             return
         }
         downloading = true
+        downloadingId = def.id
         packErrors.remove(def.id)
+        synchronized(dlSamples) { dlSamples.clear() }
         packProgress.visibility = View.VISIBLE
         packPercent.visibility = View.VISIBLE
         packProgress.progress = 0
-        // Per-row live status + lock the other rows' buttons.
-        val rowStatus = packViews[def.id]?.status
-        rowStatus?.setTextColor(palette.tertiary)
-        rowStatus?.text = "در حال دانلود… ۰٪"
+        // Per-row live progress: bar + status, other rows locked.
+        val views = packViews[def.id]
+        views?.bar?.visibility = View.VISIBLE
+        views?.bar?.progress = (Packs.partialFraction(this, def) * 100).toInt()
+        views?.status?.setTextColor(TXT)
+        views?.status?.text = "در حال دانلود… ۰٪"
         for ((id, v) in packViews) if (id != def.id) v.download.isEnabled = false
         Thread {
-            val result = Packs.download(this, def) { pct ->
+            val result = Packs.download(this, def) { pct, bytes ->
                 runOnUiThread {
                     packProgress.progress = pct
                     packPercent.text = "در حال دانلود «${def.nameFa}»… $pct٪"
-                    rowStatus?.text = "در حال دانلود… $pct٪"
+                    val v = packViews[def.id]
+                    v?.bar?.progress = pct
+                    v?.status?.text = "در حال دانلود… $pct٪" + speedSuffix(bytes, def.shownBytes)
                 }
             }
             runOnUiThread {
                 downloading = false
+                downloadingId = null
                 packProgress.visibility = View.GONE
                 packPercent.visibility = View.GONE
                 result.fold(
@@ -437,8 +594,6 @@ class MainActivity : Activity() {
                         // Persistent red error ON THE ROW, not just a toast.
                         packErrors[def.id] =
                             "دانلود ناموفق: ${e.message} — برای تلاش دوباره دکمه دانلود را بزنید"
-                        // v0.5 diagnostics: record it (pack + reason).
-                        ErrLog.log(this, "download", "${def.id}: ${e.message}")
                         Toast.makeText(this, "دانلود ناموفق: ${e.message}", Toast.LENGTH_LONG).show()
                     }
                 )
@@ -488,19 +643,40 @@ class MainActivity : Activity() {
             if (ready) readyCount++
             val active = def.id == activeId
             val err = packErrors[def.id]
-            if (!ready && err != null && !downloading) {
-                v.status.text = err
-                v.status.setTextColor(android.graphics.Color.parseColor("#B3261E"))
-            } else {
+            val isDownloadingThis = downloading && downloadingId == def.id
+            if (isDownloadingThis) {
+                // Live callbacks own this row's bar + status.
+            } else if (ready) {
+                v.bar.visibility = View.GONE
                 setStatus(
-                    v.status, ready,
+                    v.status, true,
                     when {
                         active -> "دانلود شده ✅ — موتور آفلاین فعال"
                         Packs.usedMirror(def.id) -> "دانلود شده ✅ (آینه)"
                         else -> "دانلود شده ✅"
                     },
-                    "دانلود نشده"
+                    ""
                 )
+            } else {
+                val frac = Packs.partialFraction(this, def)
+                if (frac > 0f) {
+                    v.bar.visibility = View.VISIBLE
+                    v.bar.progress = (frac * 100).toInt()
+                } else {
+                    v.bar.visibility = View.GONE
+                }
+                when {
+                    err != null && !downloading -> {
+                        v.status.text = err
+                        v.status.setTextColor(ERR_RED)
+                    }
+                    frac > 0f -> {
+                        v.status.text =
+                            "دانلود ناتمام: ${(frac * 100).toInt()}٪ دانلود شده — برای ادامه دکمه دانلود را بزنید"
+                        v.status.setTextColor(TXT)
+                    }
+                    else -> setStatus(v.status, false, "", "دانلود نشده")
+                }
             }
             v.download.text = if (ready) "دانلود مجدد" else "دانلود"
             v.download.isEnabled = !downloading
@@ -579,11 +755,11 @@ class MainActivity : Activity() {
         val current = SpeechSettings.getMode(this)
         for ((mode, button) in modeButtons) {
             val selected = mode == current
-            button.background = roundedFill(
-                if (selected) palette.primaryContainer else palette.surfaceContainerHigh,
-                999, palette.glassEdge
+            button.background = if (selected) primaryGradient() else glassPill()
+            button.setTextColor(Color.WHITE)
+            button.setTypeface(
+                button.typeface, if (selected) Typeface.BOLD else Typeface.NORMAL
             )
-            button.setTextColor(if (selected) android.graphics.Color.WHITE else palette.primary)
         }
         modeDescription.text = when (current) {
             SpeechMode.OFFLINE ->
@@ -597,7 +773,7 @@ class MainActivity : Activity() {
 
     private fun setStatus(view: TextView, done: Boolean, doneText: String, todoText: String) {
         view.text = if (done) doneText else todoText
-        view.setTextColor(if (done) palette.tertiary else palette.onSurfaceVariant)
+        view.setTextColor(if (done) DONE_GREEN else TXT_SUB)
     }
 
     private fun showInputMethodPicker() {
@@ -607,13 +783,18 @@ class MainActivity : Activity() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
-    private fun roundedFill(color: Int, cornerDp: Int, strokeColor: Int? = null): GradientDrawable =
-        GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(cornerDp).toFloat()
-            setColor(color)
-            if (strokeColor != null) setStroke(dp(1), strokeColor)
-        }
+    private companion object {
+        const val REQ_MIC = 102
 
-    private companion object { const val REQ_MIC = 102 }
+        // Liquid Glass scheme (v0.7) — theme-independent: this
+        // screen always renders glass over the blue→violet canvas.
+        val GLASS_FILL: Int = Color.argb(56, 255, 255, 255)
+        val GLASS_FILL_SOFT: Int = Color.argb(36, 255, 255, 255)
+        val GLASS_EDGE: Int = Color.argb(140, 255, 255, 255)
+        val TXT: Int = Color.WHITE
+        val TXT_SUB: Int = Color.argb(178, 255, 255, 255)
+        val TXT_FAINT: Int = Color.argb(150, 255, 255, 255)
+        val DONE_GREEN: Int = Color.parseColor("#7EE787")
+        val ERR_RED: Int = Color.parseColor("#FFB4AB")
+    }
 }
