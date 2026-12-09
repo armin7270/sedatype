@@ -18,8 +18,9 @@ import java.io.File
  *
  * Each function takes the FULL recorded utterance (16 kHz mono float
  * PCM) and returns the final text, or null/empty on failure. Used by
- * [RecordedBufferEngine] (single-pack mode) and by the ensemble path,
- * which feeds the same buffer to every downloaded pack.
+ * [RecordedBufferEngine] — since v0.8 that means the whisper.cpp
+ * packs only; the sherpa/Vosk packs stream live through the shared
+ * recognizer/model accessors below instead.
  *
  * Recognizers / contexts / models are cached per pack (model loading
  * is the expensive part); transcription itself is sequential.
@@ -75,6 +76,59 @@ object PackTranscribers {
         for (def in Packs.ALL) closePack(def.id)
     }
 
+    /**
+     * Shared ONLINE recognizer for a sherpa pack (v0.8): the live
+     * streaming engines drive it directly, so it is created once and
+     * cached exactly like the buffer path did. [closePack] releases
+     * it; the next call recreates it. Returns null on load failure.
+     */
+    @Synchronized
+    fun sherpaOnlineRecognizer(context: Context, def: PackDef): OnlineRecognizer? {
+        sherpaOnlineCache[def.id]?.let { return it }
+        val appContext = context.applicationContext
+        return runCatching {
+            val dir = Packs.dir(appContext, def)
+            val config = OnlineRecognizerConfig(
+                featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
+                modelConfig = OnlineModelConfig(
+                    transducer = OnlineTransducerModelConfig(
+                        encoder = File(dir, "encoder.int8.onnx").absolutePath,
+                        decoder = File(dir, "decoder.int8.onnx").absolutePath,
+                        joiner = File(dir, "joiner.int8.onnx").absolutePath
+                    ),
+                    tokens = File(dir, "tokens.txt").absolutePath,
+                    numThreads = 2,
+                    debug = false,
+                    modelType = "nemo_transducer"
+                ),
+                decodingMethod = "greedy_search",
+                enableEndpoint = true
+            )
+            OnlineRecognizer(null, config).also {
+                sherpaOnlineCache[def.id] = it
+                ErrLog.log(appContext, "engine", "بارگذاری مدل sherpa-online: ${def.id}")
+                ExitInfo.logMemory(appContext, "بعد از بارگذاری ${def.id}")
+            }
+        }.getOrNull()
+    }
+
+    /** Shared Vosk model (v0.8), cached like the buffer path had it. */
+    @Synchronized
+    fun voskModel(context: Context): org.vosk.Model? {
+        val appContext = context.applicationContext
+        val path = Packs.voskModelDir(appContext).absolutePath
+        if (voskModel != null && voskModelPath == path) return voskModel
+        return runCatching {
+            runCatching { voskModel?.close() }
+            org.vosk.Model(path).also {
+                voskModel = it
+                voskModelPath = path
+                ErrLog.log(appContext, "engine", "بارگذاری مدل vosk")
+                ExitInfo.logMemory(appContext, "بعد از بارگذاری vosk")
+            }
+        }.getOrNull()
+    }
+
     // ------------------------------------------------------------ sherpa-onnx
 
     private fun sherpaOffline(context: Context, def: PackDef, samples: FloatArray): String {
@@ -113,31 +167,7 @@ object PackTranscribers {
     }
 
     private fun sherpaOnline(context: Context, def: PackDef, samples: FloatArray): String {
-        val firstLoad = !sherpaOnlineCache.containsKey(def.id)
-        val recognizer = sherpaOnlineCache.getOrPut(def.id) {
-            val dir = Packs.dir(context, def)
-            val config = OnlineRecognizerConfig(
-                featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
-                modelConfig = OnlineModelConfig(
-                    transducer = OnlineTransducerModelConfig(
-                        encoder = File(dir, "encoder.int8.onnx").absolutePath,
-                        decoder = File(dir, "decoder.int8.onnx").absolutePath,
-                        joiner = File(dir, "joiner.int8.onnx").absolutePath
-                    ),
-                    tokens = File(dir, "tokens.txt").absolutePath,
-                    numThreads = 2,
-                    debug = false,
-                    modelType = "nemo_transducer"
-                ),
-                decodingMethod = "greedy_search",
-                enableEndpoint = true
-            )
-            OnlineRecognizer(null, config)
-        }
-        if (firstLoad) {
-            ErrLog.log(context, "engine", "بارگذاری مدل sherpa-online: ${def.id}")
-            ExitInfo.logMemory(context, "بعد از بارگذاری ${def.id}")
-        }
+        val recognizer = sherpaOnlineRecognizer(context, def) ?: return ""
         val stream = recognizer.createStream()
         try {
             // Feed the recorded buffer in ~0.5 s chunks, then finalize.
@@ -192,16 +222,7 @@ object PackTranscribers {
     // ------------------------------------------------------------ Vosk
 
     private fun vosk(context: Context, samples: FloatArray): String? {
-        val dir = Packs.voskModelDir(context)
-        val path = dir.absolutePath
-        if (voskModel == null || voskModelPath != path) {
-            runCatching { voskModel?.close() }
-            voskModel = org.vosk.Model(path)
-            voskModelPath = path
-            ErrLog.log(context, "engine", "بارگذاری مدل vosk")
-            ExitInfo.logMemory(context, "بعد از بارگذاری vosk")
-        }
-        val model = voskModel ?: return null
+        val model = voskModel(context) ?: return null
         val recognizer = org.vosk.Recognizer(model, 16000.0f)
         try {
             // Vosk's Java API consumes little-endian PCM bytes.
