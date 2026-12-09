@@ -180,7 +180,12 @@ abstract class BufferSpeechEngine(context: Context) : SpeechEngine {
     }
 }
 
-/** Single-pack engine for the sherpa-onnx / whisper.cpp / Vosk packs. */
+/**
+ * Single-pack buffered engine — since v0.8 this serves ONLY the
+ * whisper.cpp packs (givia / Nava): whisper needs the whole
+ * utterance and cannot stream. The sherpa-onnx and Vosk packs moved
+ * to the live engines in StreamingEngines.kt.
+ */
 class RecordedBufferEngine(context: Context, private val packId: String) :
     BufferSpeechEngine(context) {
 
@@ -195,53 +200,5 @@ class RecordedBufferEngine(context: Context, private val packId: String) :
 
     override fun onWorkerDrained() {
         PackTranscribers.closePack(packId)
-    }
-}
-
-/**
- * Ensemble engine (ROVER): records once, runs EVERY downloaded pack
- * over the same buffer sequentially (safer for RAM with the big
- * models), then votes with [RoverCombiner]. Engines that fail or
- * return empty are excluded; a single surviving hypothesis is used
- * as-is; none → the standard "no speech" error.
- */
-class EnsembleEngine(
-    context: Context,
-    private val tiny: TinyAsrSpeechEngine
-) : BufferSpeechEngine(context) {
-
-    override fun isModelDownloaded(): Boolean =
-        Packs.readyPacks(appContext).size >= 2
-
-    override fun readyCheck(): String? =
-        if (isModelDownloaded()) null
-        else "برای حالت ترکیبی حداقل ۲ پک لازم است"
-
-    override fun onProcessingStart(listener: SpeechEngine.Listener) {
-        val n = Packs.readyPacks(appContext).size
-        listener.onPartialResult("⏳ در حال ترکیب $n موتور…")
-    }
-
-    override fun transcribe(samples: FloatArray): String? {
-        val ready = Packs.readyPacks(appContext)
-            .sortedBy { Packs.PRIORITY.indexOf(it.id) }
-        val hypotheses = LinkedHashMap<String, String>()
-        for (def in ready) {
-            val text = when (def.kind) {
-                PackKind.TINYASR_STOCK ->
-                    tiny.transcribeBuffer(samples, lombalo = false)
-                PackKind.TINYASR_LOMBALO ->
-                    tiny.transcribeBuffer(samples, lombalo = true)
-                else -> PackTranscribers.transcribe(appContext, def, samples)
-            }
-            if (!text.isNullOrBlank()) hypotheses[def.id] = text
-        }
-        if (hypotheses.isEmpty()) return null
-        if (hypotheses.size == 1) return hypotheses.values.first()
-        return RoverCombiner.combine(hypotheses).ifEmpty { null }
-    }
-
-    override fun onWorkerDrained() {
-        PackTranscribers.closeAll()
     }
 }
