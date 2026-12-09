@@ -47,6 +47,34 @@ object PackTranscribers {
         }.getOrNull()?.trim()?.ifEmpty { null }
     }
 
+    /**
+     * Release and forget the cached native handles of one pack
+     * (v0.4.1 close ordering). Called from an engine's worker AFTER
+     * its queued work has drained; @Synchronized with [transcribe],
+     * so a handle is never closed mid-transcription. The pack is
+     * transparently recreated on its next use.
+     */
+    @Synchronized
+    fun closePack(packId: String) {
+        runCatching { sherpaOfflineCache.remove(packId)?.release() }
+        runCatching { sherpaOnlineCache.remove(packId)?.release() }
+        val wKeys = whisperCtxCache.keys.filter { it.contains("/packs/$packId/") }
+        for (k in wKeys) {
+            val ctx = whisperCtxCache.remove(k) ?: 0L
+            if (ctx != 0L) runCatching { WhisperNative.nativeFree(ctx) }
+        }
+        if (packId == Packs.ID_VOSK) {
+            runCatching { voskModel?.close() }
+            voskModel = null
+            voskModelPath = null
+        }
+    }
+
+    @Synchronized
+    fun closeAll() {
+        for (def in Packs.ALL) closePack(def.id)
+    }
+
     // ------------------------------------------------------------ sherpa-onnx
 
     private fun sherpaOffline(context: Context, def: PackDef, samples: FloatArray): String {
