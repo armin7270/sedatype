@@ -1,6 +1,7 @@
 package ir.tipstopnetwork.sedatype.speech
 
 import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -205,6 +206,42 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
     @Volatile private var listener: SpeechEngine.Listener? = null
     @Volatile private var pinnedBigCores = 0
 
+    // ---------------------------------------------------------------
+    // Device profile for decode cost (v0.9.2).
+    //
+    // Why this exists: inside tinyasr (pinned source, src/session.rs)
+    // the live text comes from a cheap greedy streaming pass, but the
+    // ACCURATE text comes from a full-context RE-DECODE of the whole
+    // "open" (not-yet-frozen) segment — with beam = opt.beam, and run
+    // once per allowed language ("fa,en" = twice). On a low-end phone
+    // that re-decode is the fast-speech lag: the longer the open
+    // segment and the wider the beam, the further behind it falls.
+    // So: beam 3 normally, beam 2 + the library's low_cpu mode
+    // (greedy live refreshes, beam only at sentence ends) on devices
+    // with ≤4 cores or ~≤3 GB RAM.
+    // ---------------------------------------------------------------
+    private class DeviceProfile(val beam: Int, val lowCpu: Boolean)
+
+    private val deviceProfile: DeviceProfile by lazy {
+        val cores = Runtime.getRuntime().availableProcessors()
+        val totalMem = runCatching {
+            val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val mi = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(mi)
+            mi.totalMem
+        }.getOrDefault(0L)
+        // 3 GB devices report a bit under 3 GiB; 4 GB a bit under 4 GiB.
+        val lowEnd = cores <= 4 || (totalMem > 0 && totalMem <= 3_300_000_000L)
+        DeviceProfile(beam = if (lowEnd) 2 else 3, lowCpu = lowEnd)
+    }
+
+    /** Open a native session with the profile's beam / low_cpu settings. */
+    private fun newNativeSession(): Long =
+        TinyAsrNative.nativeSessionNew(
+            modelPtr, "fa,en", "fa",
+            deviceProfile.beam, if (deviceProfile.lowCpu) 1 else 0
+        )
+
     override fun isModelDownloaded(): Boolean =
         ModelStore.isDownloaded(appContext) ||
             (SpeechSettings.getFaModel(appContext) == SpeechSettings.FA_MODEL_LOMBALO &&
@@ -240,7 +277,7 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
                 listening.set(false)
                 return
             }
-            val sp = TinyAsrNative.nativeSessionNew(modelPtr, "fa,en", "fa", 4)
+            var sp = newNativeSession()
             if (sp == 0L) {
                 fail("شروع نشست تشخیص گفتار ممکن نشد")
                 listening.set(false)
@@ -285,6 +322,98 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
             val shortBuf = ShortArray(chunk)
             val floatBuf = FloatArray(chunk)
 
+            // --- v0.9.2 streaming-cost state -------------------------
+            // fedSinceCommit: samples pushed to the CURRENT native
+            // session since its last internal sentence commit. The
+            // library freezes sentences at pauses itself (its VAD /
+            // end-of-turn logic), which resets this via commit events;
+            // it only grows large during continuous pause-free fast
+            // speech — exactly when its whole-segment re-decode gets
+            // expensive. At ~8 s (or a 12 s hard cap) we rotate the
+            // native session: finish it, keep its text, start fresh,
+            // so the re-decoded buffer never grows past that.
+            var fedSinceCommit = 0
+            var rotations = 0
+            var commitEvents = 0
+            // Silence skipping: after 1.2 s of pushed near-silence
+            // (enough for the library's VAD/end-of-turn to close the
+            // sentence), further silent chunks are read but NOT
+            // pushed — decoding silence burns the CPU budget that
+            // fast speech needs.
+            var pushedSilenceMs = 0L
+            var skippedSilenceMs = 0L
+            // Partial coalescing: post at most every 90 ms and only
+            // on change; skipped posts are counted, never lost (the
+            // newest text is posted by the next push / the final).
+            var lastPostedText = ""
+            var lastPostAtMs = 0L
+            var coalesced = 0
+            var pushCount = 0
+            var pushTotalMs = 0L
+
+            fun postPartial(force: Boolean = false) {
+                val display = joinDisplay(committed, lastPartial)
+                if (!force && display == lastPostedText) return
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (!force && now - lastPostAtMs < 90L) {
+                    coalesced++
+                    return
+                }
+                lastPostedText = display
+                lastPostAtMs = now
+                listener?.onPartialResult(display)
+            }
+
+            fun pushAudio(samples: FloatArray, count: Int) {
+                val t0 = android.os.SystemClock.elapsedRealtime()
+                val events = runCatching {
+                    TinyAsrNative.nativeSessionPush(sp, samples, count)
+                }.getOrNull()
+                pushCount++
+                pushTotalMs += android.os.SystemClock.elapsedRealtime() - t0
+                fedSinceCommit += count
+                if (events != null && events.isNotEmpty()) {
+                    val committedBefore = committed.length
+                    lastPartial = dispatch(events, committed, lastPartial)
+                    if (committed.length > committedBefore) {
+                        commitEvents++
+                        fedSinceCommit = 0 // the library froze a sentence
+                    }
+                    postPartial()
+                }
+            }
+
+            // Rotate the native session (see fedSinceCommit above).
+            // The old session is finished with the same 300 ms
+            // end-padding the normal stop path uses, its text lands
+            // in `committed`, and a fresh session takes over. The
+            // recorder keeps running throughout. Returns false if
+            // no fresh session could be opened — the caller must
+            // stop the loop (pushing to a freed handle would crash).
+            fun rotateSession(): Boolean {
+                runCatching { TinyAsrNative.nativeSessionPush(sp, FloatArray(4800), 4800) }
+                val fin = runCatching { TinyAsrNative.nativeSessionFinish(sp) }.getOrNull()
+                if (fin != null && fin.isNotEmpty()) {
+                    lastPartial = dispatch(fin, committed, lastPartial)
+                }
+                val tailText = lastPartial.trim()
+                if (tailText.isNotEmpty()) {
+                    if (committed.isNotEmpty() && !committed.endsWith(" ")) committed.append(' ')
+                    committed.append(tailText)
+                }
+                lastPartial = ""
+                runCatching { TinyAsrNative.nativeSessionFree(sp) }
+                sessionPtr = 0L
+                val nsp = newNativeSession()
+                if (nsp == 0L) return false
+                sp = nsp
+                sessionPtr = nsp
+                fedSinceCommit = 0
+                pushedSilenceMs = 0
+                rotations++
+                return true
+            }
+
             rec.startRecording()
             // Soft cap: 5 minutes of continuous streaming, then the
             // session finishes gracefully and delivers what it has
@@ -294,13 +423,29 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
                 if (android.os.SystemClock.elapsedRealtime() >= deadlineMs) break
                 val read = rec.read(shortBuf, 0, shortBuf.size)
                 if (read > 0) {
-                    for (i in 0 until read) floatBuf[i] = shortBuf[i] / 32768.0f
-                    val events = runCatching {
-                        TinyAsrNative.nativeSessionPush(sp, floatBuf, read)
-                    }.getOrNull()
-                    if (events != null && events.isNotEmpty()) {
-                        lastPartial = dispatch(events, committed, lastPartial)
-                        listener?.onPartialResult(joinDisplay(committed, lastPartial))
+                    var peak = 0
+                    for (i in 0 until read) {
+                        val v = shortBuf[i].toInt()
+                        floatBuf[i] = v / 32768.0f
+                        val a = if (v < 0) -v else v
+                        if (a > peak) peak = a
+                    }
+                    val quiet = peak < 650 // ≈ −34 dBFS: no speech in this chunk
+                    if (quiet && pushedSilenceMs >= 1200L) {
+                        // Deep silence: drain the recorder, skip the decode.
+                        skippedSilenceMs += read * 1000L / sampleRate
+                        continue
+                    }
+                    if (quiet) pushedSilenceMs += read * 1000L / sampleRate else pushedSilenceMs = 0
+                    pushAudio(floatBuf, read)
+                    // Rotate at ~8 s of uncommitted speech — at a
+                    // quiet chunk boundary if one offers itself,
+                    // unconditionally at the 12 s hard cap.
+                    if (fedSinceCommit >= 12 * sampleRate ||
+                        (fedSinceCommit >= 8 * sampleRate && quiet)
+                    ) {
+                        if (!rotateSession()) break
+                        postPartial(force = true)
                     }
                 } else if (read < 0) {
                     break
@@ -313,17 +458,34 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
             // End-padding: 300 ms of silence so the VAD can close the
             // final segment without clipping the last word. (Audio is
             // streamed continuously from record-start, so the start
-            // needs no pre-roll on our side.)
-            runCatching {
-                TinyAsrNative.nativeSessionPush(sp, FloatArray(4800), 4800)
+            // needs no pre-roll on our side.) Skipped if a failed
+            // rotation already freed the session (sessionPtr == 0):
+            // pushing to freed memory is a native crash, not an
+            // exception runCatching could catch.
+            val finalEvents = if (sessionPtr != 0L) {
+                runCatching {
+                    TinyAsrNative.nativeSessionPush(sp, FloatArray(4800), 4800)
+                }
+                runCatching {
+                    TinyAsrNative.nativeSessionFinish(sp)
+                }.getOrNull()
+            } else {
+                null
             }
-            val finalEvents = runCatching {
-                TinyAsrNative.nativeSessionFinish(sp)
-            }.getOrNull()
             if (finalEvents != null && finalEvents.isNotEmpty()) {
                 lastPartial = dispatch(finalEvents, committed, lastPartial)
             }
             cleanupSession()
+
+            // v0.9.2 one-line session summary (diagnostics screen).
+            ErrLog.log(
+                appContext, "stream",
+                "stream tinyasr: pack=tinyasr segments=${commitEvents + rotations} " +
+                    "beam=${deviceProfile.beam} lowCpu=${if (deviceProfile.lowCpu) 1 else 0} " +
+                    "coalesced=$coalesced " +
+                    "avgPartialLatencyMs=${if (pushCount > 0) pushTotalMs / pushCount else 0} " +
+                    "rotations=$rotations skippedSilenceMs=$skippedSilenceMs"
+            )
 
             val finalText = committed.toString().trim()
                 .ifEmpty { lastPartial.trim() }
@@ -401,7 +563,10 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
                 )
                 if (ptr == 0L) return@runCatching null
                 try {
-                    val sp = TinyAsrNative.nativeSessionNew(ptr, "fa,en", "fa", 4)
+                    val sp = TinyAsrNative.nativeSessionNew(
+                        ptr, "fa,en", "fa",
+                        deviceProfile.beam, if (deviceProfile.lowCpu) 1 else 0
+                    )
                     if (sp == 0L) return@runCatching null
                     try {
                         val committed = StringBuilder()
@@ -1054,6 +1219,12 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
         val cleaning = object : SpeechEngine.Listener by listener {
             override fun onFinalResult(text: String) {
                 val cleaned = PersianTextCleaner.clean(text)
+                // v0.9.2: punctuation-pass accounting (same thread
+                // as clean() → the stats read is exact).
+                val punct = PersianTextCleaner.lastPunctStats
+                if (punct.any()) {
+                    ErrLog.log(appContext, "punct", "punct fixes: $punct")
+                }
                 if (mode == SpeechMode.OFFLINE && TextPolisher.shouldPolish(appContext, cleaned)) {
                     listener.onPolishingChanged(true, false)
                     TextPolisher.polish(appContext, cleaned) { result, applied ->
