@@ -143,14 +143,18 @@ Java_ir_tipstopnetwork_sedatype_speech_TinyAsrNative_nativeFreeModel(JNIEnv *env
 
 JNIEXPORT jlong JNICALL
 Java_ir_tipstopnetwork_sedatype_speech_TinyAsrNative_nativeSessionNew(
-        JNIEnv *env, jobject thiz, jlong modelPtr, jstring jLangs, jstring jStartLang, jint beam) {
+        JNIEnv *env, jobject thiz, jlong modelPtr, jstring jLangs, jstring jStartLang, jint beam, jint lowCpu) {
     (void)thiz;
     const tinyasr_models *m = (const tinyasr_models *)(uintptr_t)modelPtr;
     if (!m) return 0;
     const char *langs = jLangs ? (*env)->GetStringUTFChars(env, jLangs, NULL) : NULL;
     const char *startLang = jStartLang ? (*env)->GetStringUTFChars(env, jStartLang, NULL) : NULL;
+    /* lowCpu (v0.9.2): tinyasr's low_cpu mode — live refreshes go
+     * greedy (beam 1) and only sentence-end / finish passes use the
+     * beam; re-decodes are also spaced further apart. Big smoothness
+     * win on low-end phones, at a small accuracy cost while speaking. */
     tinyasr_session *s = tinyasr_session_new(m, langs, startLang, monotonic_clock,
-                                             (uint32_t)(beam < 0 ? 0 : beam), 0);
+                                             (uint32_t)(beam < 0 ? 0 : beam), lowCpu ? 1 : 0);
     if (langs) (*env)->ReleaseStringUTFChars(env, jLangs, langs);
     if (startLang) (*env)->ReleaseStringUTFChars(env, jStartLang, startLang);
     return (jlong)(uintptr_t)s;
