@@ -97,6 +97,90 @@ object PersianTextCleaner {
             out.append(outCores[j])
             out.append(outPuncts[j])
         }
-        return out.toString().trim()
+        // Final stage (v0.9.2): segment-end punctuation fix. Runs
+        // ONLY here — on final/commit text, never on partials, so
+        // the live composing text never flickers.
+        return fixSegmentEnd(out.toString().trim())
+    }
+
+    // ---------------------------------------------------------------
+    // Segment-end punctuation (v0.9.2)
+    //
+    // Why: the tinyasr library itself appends a "." whenever a
+    // sentence ends without an end mark (its session's
+    // end_sentence / close_last logic) — blindly, even for
+    // questions. Our app code never appended one. The user wants
+    // the mark to fit the sentence: «؟» for questions, «!» for
+    // exclamations, and no blind period logic from us.
+    //
+    // Rules (conservative, rule-based):
+    //  - a trailing punctuation STACK (".؟", "؟.", "..", "!."…)
+    //    collapses to a single correct mark;
+    //  - QUESTION if the segment starts with «آیا», or contains a
+    //    question word as a standalone token, or already ends
+    //    with «؟» → final mark «؟» (a "." is converted, a missing
+    //    mark added — only in these detected cases);
+    //  - EXCLAMATION if the segment starts with an interjection
+    //    (وای، اوه، آخ، هورا، ای‌وای) or the engine emitted "!"
+    //    → final mark "!";
+    //  - otherwise the ending stays exactly as produced (the
+    //    engine's own "." or no mark at all) — we never invent
+    //    punctuation for plain statements.
+    // ---------------------------------------------------------------
+
+    /** Fix counters of the most recent [clean] call (same-thread read is safe). */
+    class PunctStats {
+        @Volatile var questions: Int = 0
+        @Volatile var exclamations: Int = 0
+        @Volatile var strips: Int = 0
+        fun any(): Boolean = questions > 0 || exclamations > 0 || strips > 0
+        override fun toString(): String = "q=$questions ex=$exclamations strip=$strips"
+    }
+
+    @Volatile var lastPunctStats: PunctStats = PunctStats()
+        private set
+
+    private val QUESTION_WORDS = setOf(
+        "چی", "چیه", "چرا", "چطور", "چطوری", "کی", "کیه", "کجا",
+        "کدوم", "کدام", "چند", "چنده", "مگه", "نکنه", "یعنی"
+    )
+    private val INTERJECTIONS = setOf("وای", "اوه", "آخ", "هورا", "ای‌وای")
+    private const val END_MARKS = ".؟?!…"
+
+    private fun fixSegmentEnd(s: String): String {
+        val stats = PunctStats()
+        lastPunctStats = stats
+        if (s.isEmpty()) return s
+
+        // Split off the trailing punctuation run (if any).
+        var cut = s.length
+        while (cut > 0 && s[cut - 1] in END_MARKS) cut--
+        val core = s.substring(0, cut).trimEnd()
+        val run = s.substring(cut)
+        if (core.isEmpty()) return s // lone punctuation: leave it
+
+        val tokens = core.split(' ').filter { it.isNotEmpty() }
+            .map { it.trimEnd { c -> c in "،.؟!؛:" } }
+        val first = tokens.firstOrNull().orEmpty()
+        val hasQ = '؟' in run || '?' in run
+        val hasBang = '!' in run
+        val isQuestion = first == "آیا" || hasQ ||
+            tokens.any { it in QUESTION_WORDS }
+        val isExclamation = hasBang || first in INTERJECTIONS
+
+        val desired = when {
+            isQuestion -> "؟"
+            isExclamation -> "!"
+            run.isEmpty() -> ""
+            hasQ -> "؟"
+            hasBang -> "!"
+            else -> "."
+        }
+
+        if (run.length > 1) stats.strips++ // a stack collapsed
+        if (desired == "؟" && !hasQ) stats.questions++
+        if (desired == "!" && !hasBang) stats.exclamations++
+        if (desired == run) return s
+        return core + desired
     }
 }
