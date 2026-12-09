@@ -188,21 +188,88 @@ object Packs {
     }
 
     /**
-     * Blocking download of a generic pack. Progress 0..100 across all
-     * files. Verifies each file's size (±1% / 1 MB tolerance) and, for
-     * ONNX files, the protobuf magic byte 0x08 in the first bytes.
+     * Bytes of this pack already on disk as an unfinished download
+     * (v0.7) — drives the per-row «دانلود ناتمام» indicator. For the
+     * generic packs this counts completed target files plus the
+     * partial `.tmp` of the file in flight; for the tinyasr family
+     * it approximates from the `.gz.tmp` partial.
      */
-    fun download(context: Context, def: PackDef, onProgress: (Int) -> Unit): Result<Unit> {
+    fun partialBytes(context: Context, def: PackDef): Long = when (def.kind) {
+        PackKind.TINYASR_STOCK -> {
+            val gz = File(ModelStore.modelsDir(context), "${ModelStore.MODEL_ID}.tzf.gz.tmp")
+            if (gz.exists()) {
+                (gz.length().toFloat() / ModelStore.MODEL_GZ_BYTES * def.shownBytes)
+                    .toLong().coerceAtMost(def.shownBytes)
+            } else 0L
+        }
+        PackKind.TINYASR_LOMBALO -> {
+            val tmp = File(ModelStore.modelsDir(context), "lombalo.tzf.tmp")
+            if (tmp.exists()) tmp.length().coerceAtMost(def.shownBytes) else 0L
+        }
+        else -> {
+            val dir = dir(context, def)
+            def.files.sumOf { pf ->
+                val target = File(dir, pf.rel)
+                val tmp = File(dir, pf.rel + ".tmp")
+                when {
+                    target.exists() && sizeOk(target.length(), pf.bytes) -> pf.bytes
+                    tmp.exists() -> tmp.length().coerceAtMost(pf.bytes)
+                    else -> 0L
+                }
+            }
+        }
+    }
+
+    /** 0..1 fraction of the pack already downloaded (partial state). */
+    fun partialFraction(context: Context, def: PackDef): Float {
+        val total = def.shownBytes
+        if (total <= 0L) return 0f
+        return (partialBytes(context, def).toFloat() / total).coerceIn(0f, 1f)
+    }
+
+    /**
+     * Blocking download of a generic pack. Progress reports
+     * (percent, bytesDone) across all files. Verifies each file's
+     * size (±1% / 1 MB tolerance) and, for ONNX files, the protobuf
+     * magic byte 0x08 in the first bytes. Start/success/failure are
+     * written to ErrLog with host and duration (v0.7).
+     */
+    fun download(
+        context: Context,
+        def: PackDef,
+        onProgress: (percent: Int, bytesDone: Long) -> Unit
+    ): Result<Unit> {
+        val startedAt = System.currentTimeMillis()
+        ErrLog.log(context, "download", "شروع دانلود ${def.id} — حجم کل ${def.shownBytes} بایت")
+        fun finishLog(success: Boolean, mirror: Boolean, error: String?) {
+            val secs = (System.currentTimeMillis() - startedAt) / 1000
+            if (success) {
+                ErrLog.log(
+                    context, "download",
+                    "دانلود ${def.id} موفق — هاست: ${if (mirror) "hf-mirror" else "اصلی"} — مدت: ${secs} ثانیه"
+                )
+            } else {
+                ErrLog.log(context, "download", "دانلود ${def.id} ناموفق — خطا: $error")
+            }
+        }
         return try {
             when (def.kind) {
                 PackKind.TINYASR_STOCK -> {
-                    val r = ModelStore.download(context, onProgress).map { }
+                    val r = ModelStore.download(context) { pct ->
+                        onProgress(pct, pct * def.shownBytes / 100)
+                    }.map { }
                     if (r.isSuccess) mirrorUsed[def.id] = Downloader.lastSuccessUsedMirror
+                    finishLog(r.isSuccess, Downloader.lastSuccessUsedMirror,
+                        r.exceptionOrNull()?.message)
                     return r
                 }
                 PackKind.TINYASR_LOMBALO -> {
-                    val r = ModelStore.downloadLombalo(context, onProgress).map { }
+                    val r = ModelStore.downloadLombalo(context) { pct ->
+                        onProgress(pct, pct * def.shownBytes / 100)
+                    }.map { }
                     if (r.isSuccess) mirrorUsed[def.id] = Downloader.lastSuccessUsedMirror
+                    finishLog(r.isSuccess, Downloader.lastSuccessUsedMirror,
+                        r.exceptionOrNull()?.message)
                     return r
                 }
                 else -> Unit
@@ -213,8 +280,9 @@ object Packs {
             var mirror = false
             for (pf in def.files) {
                 val tmp = File(dir, pf.rel + ".tmp")
-                if (Downloader.fetch(pf.url, tmp, pf.bytes) { frac ->
-                        onProgress(((doneBefore + (frac * pf.bytes).toLong()) * 100 / total).toInt())
+                if (Downloader.fetch(context, pf.url, tmp, pf.bytes) { frac ->
+                        val done = doneBefore + (frac * pf.bytes).toLong()
+                        onProgress((done * 100 / total).toInt(), done)
                     }
                 ) mirror = true
                 if (!sizeOk(tmp.length(), pf.bytes)) {
@@ -237,9 +305,11 @@ object Packs {
             }
             if (!isReady(context, def)) throw IOException("راستی‌آزمایی پک کامل نشد")
             mirrorUsed[def.id] = mirror
-            onProgress(100)
+            onProgress(100, total)
+            finishLog(true, mirror, null)
             Result.success(Unit)
         } catch (e: Exception) {
+            finishLog(false, false, e.message)
             Result.failure(e)
         }
     }
