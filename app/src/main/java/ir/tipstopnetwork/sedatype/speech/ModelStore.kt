@@ -6,8 +6,6 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.zip.GZIPInputStream
 
 /**
@@ -27,6 +25,7 @@ object ModelStore {
     const val MODEL_GZ_BYTES = 30_111_631L
     const val VAD_GZ_URL =
         "https://raw.githubusercontent.com/dkaraush/tinyasr/main/models/silero_vad.onnx.gz"
+    const val VAD_GZ_BYTES = 1_936_861L
 
     fun modelsDir(context: Context): File =
         File(context.filesDir, "models").apply { if (!exists()) mkdirs() }
@@ -77,14 +76,14 @@ object ModelStore {
         return try {
             // 1) VAD (small, needed by tinyasr_load).
             onProgress(1)
-            downloadToFile(VAD_GZ_URL, vadGzTmp, onFraction = null)
+            Downloader.fetch(VAD_GZ_URL, vadGzTmp, VAD_GZ_BYTES, onFraction = null)
             gunzip(vadGzTmp, vadTmp)
             vadGzTmp.delete()
             replace(vadTmp, vadFile(context))
             onProgress(5)
 
             // 2) The Persian pack itself.
-            downloadToFile(MODEL_GZ_URL, gzTmp) { frac ->
+            Downloader.fetch(MODEL_GZ_URL, gzTmp, MODEL_GZ_BYTES) { frac ->
                 onProgress(5 + (frac * 80).toInt())
             }
             onProgress(88)
@@ -101,6 +100,8 @@ object ModelStore {
                 if (fis.read(magic) != 3 || magic[0] != 'T'.code.toByte() ||
                     magic[1] != 'Z'.code.toByte() || magic[2] != 'F'.code.toByte()
                 ) {
+                    // Complete-but-corrupt source: the gz partial was
+                    // already consumed above, so nothing stale remains.
                     throw IOException("قالب فایل مدل معتبر نیست")
                 }
             }
@@ -108,7 +109,9 @@ object ModelStore {
             onProgress(100)
             Result.success(modelFile(context))
         } catch (e: Exception) {
-            gzTmp.delete(); rawTmp.delete(); vadTmp.delete(); vadGzTmp.delete()
+            // Keep the .gz partials: Downloader resumes them on the
+            // next attempt instead of restarting from zero.
+            rawTmp.delete(); vadTmp.delete()
             Result.failure(e)
         }
     }
@@ -136,12 +139,12 @@ object ModelStore {
         return try {
             if (!vadFile(context).exists()) {
                 onProgress(1)
-                downloadToFile(VAD_GZ_URL, vadGzTmp, onFraction = null)
+                Downloader.fetch(VAD_GZ_URL, vadGzTmp, VAD_GZ_BYTES, onFraction = null)
                 gunzip(vadGzTmp, vadTmp)
                 vadGzTmp.delete()
                 replace(vadTmp, vadFile(context))
             }
-            downloadToFile(LOMBALO_URL, tmp, LOMBALO_BYTES) { frac ->
+            Downloader.fetch(LOMBALO_URL, tmp, LOMBALO_BYTES) { frac ->
                 onProgress(5 + (frac * 90).toInt())
             }
             val size = tmp.length()
@@ -153,6 +156,7 @@ object ModelStore {
                 if (fis.read(magic) != 3 || magic[0] != 'T'.code.toByte() ||
                     magic[1] != 'Z'.code.toByte() || magic[2] != 'F'.code.toByte()
                 ) {
+                    tmp.delete() // complete but corrupt: don't resume it
                     throw IOException("قالب فایل مدل معتبر نیست")
                 }
             }
@@ -160,7 +164,8 @@ object ModelStore {
             onProgress(100)
             Result.success(lombaloFile(context))
         } catch (e: Exception) {
-            tmp.delete(); vadTmp.delete(); vadGzTmp.delete()
+            // Keep `tmp` (and any VAD partial): resume on next attempt.
+            vadTmp.delete()
             Result.failure(e)
         }
     }
@@ -169,41 +174,6 @@ object ModelStore {
         lombaloFile(context).delete()
         if (SpeechSettings.getFaModel(context) == SpeechSettings.FA_MODEL_LOMBALO) {
             SpeechSettings.setFaModel(context, SpeechSettings.FA_MODEL_STOCK)
-        }
-    }
-
-    private fun downloadToFile(
-        url: String,
-        dest: File,
-        expectedTotal: Long = MODEL_GZ_BYTES,
-        onFraction: ((Float) -> Unit)?
-    ) {
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 20_000
-            readTimeout = 30_000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "SedaType-Android/0.2")
-        }
-        try {
-            val code = conn.responseCode
-            if (code !in 200..299) throw IOException("HTTP $code")
-            val total = conn.contentLengthLong.takeIf { it > 0 } ?: expectedTotal
-            var done = 0L
-            BufferedInputStream(conn.inputStream, 64 * 1024).use { input ->
-                FileOutputStream(dest).use { fos ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        fos.write(buf, 0, n)
-                        done += n
-                        onFraction?.invoke((done.toFloat() / total).coerceIn(0f, 1f))
-                    }
-                    fos.flush()
-                }
-            }
-        } finally {
-            conn.disconnect()
         }
     }
 
