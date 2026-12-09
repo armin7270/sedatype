@@ -19,6 +19,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import ir.tipstopnetwork.sedatype.MainActivity
+import ir.tipstopnetwork.sedatype.speech.ErrLog
 import ir.tipstopnetwork.sedatype.speech.ModeSpeechEngine
 import ir.tipstopnetwork.sedatype.speech.SpeechEngine
 import ir.tipstopnetwork.sedatype.speech.SpeechMode
@@ -76,6 +77,11 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     override fun onCreate() {
         super.onCreate()
+        // Initialize the palette HERE, not only in onCreateInputView:
+        // palette is lateinit, and if any view callback ever ran
+        // before onCreateInputView the IME died with
+        // UninitializedPropertyAccessException (v0.5 audit).
+        palette = if (isNightMode()) GboardPalette.Dark else GboardPalette.Light
         engine = ModeSpeechEngine(this)
     }
 
@@ -86,25 +92,37 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     override fun onCreateInputView(): View {
-        palette = if (isNightMode()) GboardPalette.Dark else GboardPalette.Light
-        textKeyboardView = null
-        voicePanelView = null
-        emojiPanelView = null
-        symbolsPanelView = null
-        enterButton = null
-        return textKeyboard()
+        // NEVER throw (v0.5): any failure falls back to a minimal
+        // plain keyboard so the user is never left with a dead IME.
+        return try {
+            palette = if (isNightMode()) GboardPalette.Dark else GboardPalette.Light
+            textKeyboardView = null
+            voicePanelView = null
+            emojiPanelView = null
+            symbolsPanelView = null
+            enterButton = null
+            textKeyboard()
+        } catch (e: Throwable) {
+            ErrLog.log(this, "ime", "onCreateInputView fallback: $e")
+            buildFallbackKeyboard()
+        }
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        // The keyboard ALWAYS opens in text mode — never the voice panel.
-        if (voiceListening) engine?.stopListening()
-        voiceListening = false
-        pendingSend = false
-        acceptingResults = false
-        voiceGeneration++
-        setInputView(textKeyboard())
-        updateEnterLabel(info)
+        try {
+            // The keyboard ALWAYS opens in text mode — never the voice panel.
+            if (voiceListening) engine?.stopListening()
+            voiceListening = false
+            pendingSend = false
+            acceptingResults = false
+            voiceGeneration++
+            setInputView(textKeyboard())
+            updateEnterLabel(info)
+        } catch (e: Throwable) {
+            ErrLog.log(this, "ime", "onStartInputView fallback: $e")
+            try { setInputView(buildFallbackKeyboard()) } catch (_: Throwable) {}
+        }
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
@@ -113,7 +131,67 @@ class SedaTypeInputMethodService : InputMethodService() {
         pendingSend = false
         acceptingResults = false
         voiceGeneration++
+        // Memory discipline (v0.5): the session is over — release
+        // the heavy native engines (tinyasr model, sherpa-onnx,
+        // whisper, vosk) so this process stays light while typing
+        // and does not get reaped by the low-memory killer. They are
+        // recreated on demand at the next dictation.
+        runCatching { engine?.releaseEngines() }
         super.onFinishInputView(finishingInput)
+    }
+
+    /**
+     * Last-resort keyboard (v0.5): plain rows of Buttons with no
+     * palette/drawables involved, used only if the real keyboard
+     * fails to build. Key actions still go through the guarded
+     * commit/backspace paths.
+     */
+    private fun buildFallbackKeyboard(): View {
+        return try {
+            val root = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
+            }
+            val rows = listOf(PersianKeyboardLayout.NUMBER_ROW) +
+                PersianKeyboardLayout.LETTER_ROWS
+            for (rowChars in rows) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutDirection = View.LAYOUT_DIRECTION_RTL
+                }
+                for (ch in rowChars) {
+                    val b = Button(this).apply {
+                        text = ch.toString()
+                        isAllCaps = false
+                        setOnClickListener { commit(ch.toString()) }
+                    }
+                    row.addView(b, LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                }
+                root.addView(row)
+            }
+            val util = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
+            }
+            val back = Button(this).apply {
+                text = "⌫"
+                setOnClickListener { sendBackspace() }
+            }
+            util.addView(back, LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            val space = Button(this).apply {
+                text = SPACE_LABEL
+                isAllCaps = false
+                setOnClickListener { commit(" ") }
+            }
+            util.addView(space, LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 3f))
+            root.addView(util)
+            root
+        } catch (_: Throwable) {
+            LinearLayout(this)
+        }
     }
 
     /** Gboard-style: the round enter key shows ➜ for SEND/SEARCH editors, ↵ otherwise. */
@@ -234,9 +312,11 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     private fun showPicker() {
-        val imm = getSystemService(INPUT_METHOD_SERVICE)
-            as android.view.inputmethod.InputMethodManager
-        imm.showInputMethodPicker()
+        runCatching {
+            val imm = getSystemService(INPUT_METHOD_SERVICE)
+                as android.view.inputmethod.InputMethodManager
+            imm.showInputMethodPicker()
+        }
     }
 
     private fun keyRow(chars: String): View {
@@ -351,62 +431,85 @@ class SedaTypeInputMethodService : InputMethodService() {
         e.startListening(voiceListener)
     }
 
+    // Engine callbacks arrive on ASR WORKER threads (tinyasr,
+    // buffered packs). The old code touched TextViews/Buttons from
+    // those threads — mutating a View off the main thread can throw
+    // CalledFromWrongThreadException and kill the IME mid-dictation
+    // (v0.5 audit: prime suspect for the reported crashes). Every
+    // callback is therefore posted to the main thread first; the
+    // generation/accepting checks run there, in order.
     private val voiceListener = object : SpeechEngine.Listener {
         override fun onPartialResult(text: String) {
-            // Drop stale partials and anything arriving while a
-            // pending send is being finalized.
-            if (!acceptingResults || pendingSend || !voiceListening) return
-            currentInputConnection?.setComposingText(text, 1)
-            // Live partial in the status line too — user SEES it working.
-            if (text.isNotBlank()) voiceStatus?.text = text.take(90)
+            mainHandler.post { handlePartial(text) }
         }
         override fun onFinalResult(text: String) {
-            if (!acceptingResults && !pendingSend) return // stale callback
-            voiceListening = false
-            val send = pendingSend
-            pendingSend = false
-            acceptingResults = false
-            voiceGeneration++ // invalidate any stragglers from this session
-            currentInputConnection?.commitText(text, 1)
-            if (send) {
-                completeSend()
-            } else {
-                // Stay in the voice panel — sending is a separate, explicit tap.
-                voiceStatus?.text = "متن وارد شد ✅ — برای فرستادن، «ارسال» را بزنید"
-                voiceMicButton?.text = "🎤"
-            }
+            mainHandler.post { handleFinal(text) }
         }
         override fun onError(message: String) {
-            if (pendingSend) {
-                // Even on error, honor the send: whatever text is
-                // already in the field gets sent.
-                pendingSend = false
-                acceptingResults = false
-                voiceListening = false
-                voiceGeneration++
-                completeSend()
-                return
-            }
-            if (!acceptingResults) return // stale callback
-            acceptingResults = false
-            voiceListening = false
-            currentInputConnection?.finishComposingText()
-            voiceStatus?.text = message
-            voiceMicButton?.text = "🎤"
-            Toast.makeText(this@SedaTypeInputMethodService, message, Toast.LENGTH_SHORT).show()
+            mainHandler.post { handleError(message) }
         }
         override fun onStateChanged(state: SpeechEngine.State) {
-            if (state == SpeechEngine.State.LISTENING) {
-                voiceListening = true
-                voiceStatus?.text = "در حال گوش‌دادن…"
-                voiceMicButton?.text = "⏹"
-            }
+            mainHandler.post { handleState(state) }
+        }
+    }
+
+    private fun handlePartial(text: String) {
+        // Drop stale partials and anything arriving while a
+        // pending send is being finalized.
+        if (!acceptingResults || pendingSend || !voiceListening) return
+        runCatching { currentInputConnection?.setComposingText(text, 1) }
+        // Live partial in the status line too — user SEES it working.
+        if (text.isNotBlank()) voiceStatus?.text = text.take(90)
+    }
+
+    private fun handleFinal(text: String) {
+        if (!acceptingResults && !pendingSend) return // stale callback
+        voiceListening = false
+        val send = pendingSend
+        pendingSend = false
+        acceptingResults = false
+        voiceGeneration++ // invalidate any stragglers from this session
+        runCatching { currentInputConnection?.commitText(text, 1) }
+        if (send) {
+            completeSend()
+        } else {
+            // Stay in the voice panel — sending is a separate, explicit tap.
+            voiceStatus?.text = "متن وارد شد ✅ — برای فرستادن، «ارسال» را بزنید"
+            voiceMicButton?.text = "🎤"
+        }
+    }
+
+    private fun handleError(message: String) {
+        if (pendingSend) {
+            // Even on error, honor the send: whatever text is
+            // already in the field gets sent.
+            pendingSend = false
+            acceptingResults = false
+            voiceListening = false
+            voiceGeneration++
+            completeSend()
+            return
+        }
+        if (!acceptingResults) return // stale callback
+        acceptingResults = false
+        voiceListening = false
+        runCatching { currentInputConnection?.finishComposingText() }
+        voiceStatus?.text = message
+        voiceMicButton?.text = "🎤"
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun handleState(state: SpeechEngine.State) {
+        if (state == SpeechEngine.State.LISTENING) {
+            voiceListening = true
+            voiceStatus?.text = "در حال گوش‌دادن…"
+            voiceMicButton?.text = "⏹"
         }
     }
 
     /** Shared tail of a send: drop composing remnants, fire the editor action, back to text panel. */
     private fun completeSend() {
-        currentInputConnection?.finishComposingText()
+        runCatching { currentInputConnection?.finishComposingText() }
         performSendAction()
         voiceMicButton?.text = "🎤"
         setInputView(textKeyboard())
@@ -452,30 +555,40 @@ class SedaTypeInputMethodService : InputMethodService() {
             }, 20_000)
             return
         }
-        currentInputConnection?.finishComposingText()
+        runCatching { currentInputConnection?.finishComposingText() }
         performSendAction()
         setInputView(textKeyboard())
     }
 
     private fun openApp() {
-        startActivity(Intent(this, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        })
+        runCatching {
+            startActivity(Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+        }
     }
 
     // ------------------------------------------------------ key plumbing
+    // Every InputConnection call is guarded (v0.5): some editors ship
+    // broken InputConnections that throw on getSelectedText /
+    // commitText / performEditorAction. An unhandled throw here
+    // kills the IME process — the keyboard vanishes mid-typing and
+    // Android takes seconds to restart it, exactly the reported
+    // "keyboard closes by itself" symptom. Typing must never throw.
 
     private fun commit(text: String) {
-        currentInputConnection?.commitText(text, 1)
+        runCatching { currentInputConnection?.commitText(text, 1) }
     }
 
     private fun sendBackspace() {
-        val ic = currentInputConnection ?: return
-        val selected = ic.getSelectedText(0)
-        if (selected.isNullOrEmpty()) {
-            ic.deleteSurroundingText(1, 0)
-        } else {
-            ic.commitText("", 1)
+        runCatching {
+            val ic = currentInputConnection ?: return
+            val selected = ic.getSelectedText(0)
+            if (selected.isNullOrEmpty()) {
+                ic.deleteSurroundingText(1, 0)
+            } else {
+                ic.commitText("", 1)
+            }
         }
     }
 
@@ -487,32 +600,36 @@ class SedaTypeInputMethodService : InputMethodService() {
      * Returns true if an action was performed.
      */
     private fun performSendAction(): Boolean {
-        val ic = currentInputConnection ?: return false
-        val ei = currentInputEditorInfo
-        val options = ei?.imeOptions ?: 0
-        val action = options and EditorInfo.IME_MASK_ACTION
-        val noEnterAction = options and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0
-        if (ei != null && !noEnterAction &&
-            action != EditorInfo.IME_ACTION_NONE &&
-            action != EditorInfo.IME_ACTION_UNSPECIFIED
-        ) {
-            if (ic.performEditorAction(action)) {
-                // After a successful SEND/SEARCH, drop any composing
-                // remnants so nothing lingers in the field (v0.4.1).
-                if (action == EditorInfo.IME_ACTION_SEND ||
-                    action == EditorInfo.IME_ACTION_SEARCH
-                ) {
-                    ic.finishComposingText()
+        return try {
+            val ic = currentInputConnection ?: return false
+            val ei = currentInputEditorInfo
+            val options = ei?.imeOptions ?: 0
+            val action = options and EditorInfo.IME_MASK_ACTION
+            val noEnterAction = options and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0
+            if (ei != null && !noEnterAction &&
+                action != EditorInfo.IME_ACTION_NONE &&
+                action != EditorInfo.IME_ACTION_UNSPECIFIED
+            ) {
+                if (ic.performEditorAction(action)) {
+                    // After a successful SEND/SEARCH, drop any composing
+                    // remnants so nothing lingers in the field (v0.4.1).
+                    if (action == EditorInfo.IME_ACTION_SEND ||
+                        action == EditorInfo.IME_ACTION_SEARCH
+                    ) {
+                        runCatching { ic.finishComposingText() }
+                    }
+                    return true
                 }
-                return true
+                // A SEND action was attempted: never fall back to a raw
+                // ENTER afterwards (it could insert a newline or re-send).
+                if (action == EditorInfo.IME_ACTION_SEND) return true
             }
-            // A SEND action was attempted: never fall back to a raw
-            // ENTER afterwards (it could insert a newline or re-send).
-            if (action == EditorInfo.IME_ACTION_SEND) return true
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+            false
+        } catch (_: Throwable) {
+            false // a broken editor must never kill the IME (v0.5)
         }
-        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
-        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
-        return false
     }
 
     /** Smart Enter (since v0.1): editor action if defined, else newline. */
