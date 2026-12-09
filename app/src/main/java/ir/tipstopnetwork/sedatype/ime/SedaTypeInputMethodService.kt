@@ -504,6 +504,9 @@ class SedaTypeInputMethodService : InputMethodService() {
         override fun onPartialResult(text: String) {
             mainHandler.post { handlePartial(text) }
         }
+        override fun onPolishingChanged(polishing: Boolean, applied: Boolean) {
+            mainHandler.post { handlePolishing(polishing, applied) }
+        }
         override fun onFinalResult(text: String) {
             mainHandler.post { handleFinal(text) }
         }
@@ -512,6 +515,17 @@ class SedaTypeInputMethodService : InputMethodService() {
         }
         override fun onStateChanged(state: SpeechEngine.State) {
             mainHandler.post { handleState(state) }
+        }
+    }
+
+    /** v0.9: cloud polish runs upstream of commit — show it, and remember if it applied. */
+    private var polishApplied = false
+
+    private fun handlePolishing(polishing: Boolean, applied: Boolean) {
+        if (polishing) {
+            voiceStatus?.text = "در حال پالایش ابری…"
+        } else {
+            polishApplied = applied
         }
     }
 
@@ -537,9 +551,14 @@ class SedaTypeInputMethodService : InputMethodService() {
             completeSend()
         } else {
             // Stay in the voice panel — sending is a separate, explicit tap.
-            voiceStatus?.text = "متن وارد شد ✅ — برای فرستادن، «ارسال» را بزنید"
+            voiceStatus?.text = if (polishApplied) {
+                "متن وارد شد ✅ (پالایش شد ✓) — برای فرستادن، «ارسال» را بزنید"
+            } else {
+                "متن وارد شد ✅ — برای فرستادن، «ارسال» را بزنید"
+            }
             voiceMicButton?.text = "🎤"
         }
+        polishApplied = false
     }
 
     private fun handleError(message: String) {
@@ -566,6 +585,7 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun handleState(state: SpeechEngine.State) {
         if (state == SpeechEngine.State.LISTENING) {
             voiceListening = true
+            polishApplied = false
             waveformView?.listening = true
             voiceStatus?.text = "در حال گوش‌دادن…"
             voiceMicButton?.text = "⏹"
