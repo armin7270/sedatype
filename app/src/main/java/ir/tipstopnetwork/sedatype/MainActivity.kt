@@ -6,7 +6,6 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
@@ -24,7 +23,6 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
-import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import ir.tipstopnetwork.sedatype.speech.ErrLog
@@ -41,8 +39,9 @@ import ir.tipstopnetwork.sedatype.theme.AuroraPalette
  * Home / Setup screen.
  *
  * v0.4: step 3 became a full Pack Manager («پکیج‌های آفلاین») listing
- * every downloadable engine pack with download/delete/select, plus
- * the ensemble (ROVER) card. Mode selector stays in Settings.
+ * every downloadable engine pack with download/delete/select.
+ * Mode selector stays in Settings. (The ROVER ensemble card was
+ * removed in v0.8 — dictation is single-engine and live now.)
  *
  * v0.7: Liquid Glass redesign of THIS screen only (keyboard keeps
  * the One UI look) — a deep-blue → blue → violet gradient canvas,
@@ -61,9 +60,6 @@ class MainActivity : Activity() {
     private lateinit var packProgress: ProgressBar
     private lateinit var packPercent: TextView
     private lateinit var storageText: TextView
-    private lateinit var ensembleCounter: TextView
-    private lateinit var ensembleSwitch: Switch
-    private lateinit var ensembleNote: TextView
     private lateinit var modeButtons: Map<SpeechMode, Button>
     private lateinit var modeDescription: TextView
     private lateinit var diagStatus: TextView
@@ -236,51 +232,6 @@ class MainActivity : Activity() {
         ))
         root.addView(packsCard)
 
-        // ---- Ensemble card ---------------------------------------
-        val ensCard = cardContainer()
-        ensCard.addView(cardTitle("🧠 حالت ترکیبی موتورها"))
-        ensCard.addView(TextView(this).apply {
-            text = "همه موتورهای دانلودشده به یک صدا گوش می‌دهند و روی متن رأی‌گیری می‌شود " +
-                "(روش ROVER) تا خطا کمتر شود. کندتر، ولی دقیق‌تر."
-            textSize = 12f
-            setTextColor(TXT_SUB)
-            setPadding(0, dp(6), 0, dp(8))
-        })
-        ensembleCounter = TextView(this).apply {
-            textSize = 13f
-            setTextColor(TXT)
-            setPadding(0, 0, 0, dp(8))
-        }
-        ensCard.addView(ensembleCounter)
-        ensembleSwitch = Switch(this).apply {
-            text = "فعال‌کردن حالت ترکیبی"
-            textSize = 14f
-            setTextColor(TXT)
-            thumbTintList = ColorStateList.valueOf(Color.WHITE)
-            trackTintList = ColorStateList(
-                arrayOf(
-                    intArrayOf(android.R.attr.state_checked),
-                    intArrayOf(-android.R.attr.state_checked)
-                ),
-                intArrayOf(
-                    Color.parseColor("#7B2FF7"),
-                    Color.argb(90, 255, 255, 255)
-                )
-            )
-            setOnCheckedChangeListener { _, isChecked ->
-                SpeechSettings.setEnsemble(this@MainActivity, isChecked)
-                refreshAll()
-            }
-        }
-        ensCard.addView(ensembleSwitch)
-        ensembleNote = TextView(this).apply {
-            textSize = 12f
-            setTextColor(TXT_SUB)
-            setPadding(0, dp(6), 0, 0)
-        }
-        ensCard.addView(ensembleNote)
-        root.addView(ensCard)
-
         // ---- Microphone permission card --------------------------
         val micCard = cardContainer()
         micCard.addView(cardTitle("مجوز میکروفون"))
@@ -372,7 +323,7 @@ class MainActivity : Activity() {
         ).apply { topMargin = dp(8) })
 
         root.addView(TextView(this).apply {
-            text = "نسخه ۰٫۷ — هفت پک آفلاین قابل دانلود + حالت ترکیبی موتورها؛ " +
+            text = "نسخه ۰٫۸ — هفت پک آفلاین قابل دانلود با دیکته زنده و درجا؛ " +
                 "صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(TXT_FAINT)
@@ -636,11 +587,9 @@ class MainActivity : Activity() {
         setStatus(step2Status, isDefault, "کیبورد پیش‌فرض است ✅", "هنوز انتخاب نشده")
 
         val activeId = SpeechSettings.getActivePack(this)
-        var readyCount = 0
         for (def in Packs.ALL) {
             val v = packViews[def.id] ?: continue
             val ready = Packs.isReady(this, def)
-            if (ready) readyCount++
             val active = def.id == activeId
             val err = packErrors[def.id]
             val isDownloadingThis = downloading && downloadingId == def.id
@@ -686,17 +635,6 @@ class MainActivity : Activity() {
         val totalMb = Packs.totalDiskSize(this) / (1024.0 * 1024.0)
         storageText.text = "فضای اشغال‌شده توسط پک‌ها: %.0f مگابایت".format(totalMb)
 
-        ensembleCounter.text =
-            "$readyCount از ${Packs.ALL.size} پک دانلود شده — برای ترکیب حداقل ۲ پک لازم است"
-        val ensOn = SpeechSettings.isEnsemble(this)
-        if (ensembleSwitch.isChecked != ensOn) ensembleSwitch.isChecked = ensOn
-        ensembleNote.text = when {
-            ensOn && readyCount >= 2 -> "حالت ترکیبی فعال است: دیکته با همه پک‌های دانلودشده انجام و رأی‌گیری می‌شود."
-            ensOn -> "حالت ترکیبی روشن است ولی پک کافی نیست؛ فعلاً موتور تکی فعال کار می‌کند."
-            else -> ""
-        }
-        ensembleNote.visibility = if (ensembleNote.text.isEmpty()) View.GONE else View.VISIBLE
-
         val micGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         setStatus(micStatus, micGranted, "مجوز داده شده ✅", "هنوز داده نشده — برای دیکته لازم است")
@@ -719,8 +657,7 @@ class MainActivity : Activity() {
         val readyNames = Packs.readyPacks(this).joinToString("، ") { it.nameFa }
         return "نسخه برنامه: ${appVersionText()}\n" +
             "موتور آفلاین فعال: ${Packs.byId(activeId).nameFa}\n" +
-            "پک‌های آماده: ${if (readyNames.isEmpty()) "هیچ‌کدام" else readyNames}\n" +
-            "حالت ترکیبی: ${if (SpeechSettings.isEnsemble(this)) "روشن" else "خاموش"}"
+            "پک‌های آماده: ${if (readyNames.isEmpty()) "هیچ‌کدام" else readyNames}"
     }
 
     private fun refreshDiagnostics() {
@@ -763,7 +700,7 @@ class MainActivity : Activity() {
         }
         modeDescription.text = when (current) {
             SpeechMode.OFFLINE ->
-                "آفلاین: موتور انتخاب‌شده در بخش پکیج‌ها (یا حالت ترکیبی) روی دستگاه کار می‌کند — بدون اینترنت، کاملاً خصوصی."
+                "آفلاین: موتور انتخاب‌شده در بخش پکیج‌ها روی دستگاه و به‌صورت زنده کار می‌کند — بدون اینترنت، کاملاً خصوصی."
             SpeechMode.ONLINE ->
                 "آنلاین: تشخیص گفتار سیستم اندروید (fa-IR) — معمولاً دقیق‌تر، ولی نیازمند اینترنت و صدا به سرویس سیستم می‌رود."
             SpeechMode.AUTO ->
