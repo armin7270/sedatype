@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- SedaType's signature look is the dark Aurora theme, so the window
+         theme is dark navy by default; MainActivity picks the matching
+         AuroraColors palette (dark/light) from the system night mode. -->
+    <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/aurora_background</item>
+        <item name="android:statusBarColor">@color/aurora_background</item>
+        <item name="android:navigationBarColor">@color/aurora_background</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+</resources>

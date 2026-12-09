@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Aurora tokens from docs/DESIGN.md (Stitch design system).
+     The Kotlin source of truth used by the app/IME code is
+     theme/AuroraColors.kt; this file mirrors the same hex values for
+     XML layouts/themes. -->
+<resources>
+    <!-- Dark (baseline) -->
+    <color name="aurora_background">#06122F</color>
+    <color name="aurora_surface_container_lowest">#020C29</color>
+    <color name="aurora_surface_container_low">#0F1A37</color>
+    <color name="aurora_surface_container">#131E3C</color>
+    <color name="aurora_surface_container_high">#1E2947</color>
+    <color name="aurora_surface_container_highest">#293452</color>
+    <color name="aurora_on_surface">#DAE1FF</color>
+    <color name="aurora_on_surface_variant">#BFC7D4</color>
+    <color name="aurora_outline">#89919D</color>
+    <color name="aurora_outline_variant">#404752</color>
+    <color name="aurora_primary">#9ECAFF</color>
+    <color name="aurora_primary_container">#2196F3</color>
+    <color name="aurora_on_primary">#003258</color>
+    <color name="aurora_secondary">#CDBDFF</color>
+    <color name="aurora_secondary_container">#5203D5</color>
+    <color name="aurora_tertiary">#00DAF3</color>
+    <color name="aurora_error">#FFB4AB</color>
+
+    <!-- Brand accents (both themes) -->
+    <color name="aurora_brand_blue">#2196F3</color>
+    <color name="aurora_violet">#5203D5</color>
+    <color name="aurora_cyan">#00DAF3</color>
+
+    <!-- Light variant canvas (DESIGN.md "white-glass") -->
+    <color name="aurora_background_light">#F4F7FC</color>
+    <color name="aurora_on_surface_light">#131E3C</color>
+</resources>

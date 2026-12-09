@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- IME configuration: one Persian subtype in v0.1.
+     Voice input is handled inside the keyboard itself (tinyasr, v0.2),
+     not via a separate voice subtype. -->
+<input-method xmlns:android="http://schemas.android.com/apk/res/android"
+    android:settingsActivity="ir.tipstopnetwork.sedatype.MainActivity"
+    android:supportsSwitchingToNextInputMethod="true">
+    <subtype
+        android:icon="@drawable/ic_sedatype"
+        android:label="@string/ime_subtype_fa"
+        android:languageTag="fa-IR"
+        android:imeSubtypeLocale="fa_IR"
+        android:imeSubtypeMode="keyboard" />
+</input-method>
