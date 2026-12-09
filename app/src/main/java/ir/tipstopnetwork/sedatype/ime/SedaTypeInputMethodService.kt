@@ -88,12 +88,27 @@ class SedaTypeInputMethodService : InputMethodService() {
     // Every character committed to the editor since the voice panel
     // opened (accumulated across endpoint segments and repeated
     // dictations within one panel visit). The «⌫ پاک‌کردن» control
-    // deletes exactly this text — verified against the editor —
-    // and never anything typed before the panel opened. Main
-    // thread only (all mutations happen in posted callbacks).
+    // deletes within exactly this length — it TRUSTS this tracker
+    // (v0.9.2: the old suffix-equality check against the editor
+    // silently turned deletes into no-ops whenever the editor's
+    // text differed by a hair) — and never anything typed before
+    // the panel opened. Main thread only (all mutations happen in
+    // posted callbacks).
     private val sessionText = StringBuilder()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var enterButton: Button? = null
+
+    // v0.9.2 sampled ⌫ diagnostics: the first 20 repeater events
+    // of each input session go to ErrLog, so a «گزارش وضعیت و
+    // خطاها» screenshot shows whether presses/repeats actually
+    // fired (the 0.9.1 "deletes nothing / deletes two" report was
+    // impossible to verify without this).
+    private var bsLogCount = 0
+    private fun bsLog(tag: String, what: String) {
+        if (bsLogCount >= 20) return
+        bsLogCount++
+        ErrLog.log(this, tag, what)
+    }
 
     // Gboard-style hold-to-delete: tap = 1 char; hold =
     // accelerating char repeats → word-by-word, for as long as
@@ -102,17 +117,27 @@ class SedaTypeInputMethodService : InputMethodService() {
     private val backspaceRepeater = BackspaceRepeater(
         mainHandler,
         onDeleteChar = { deleteOneChar() },
-        onDeleteWord = { deletePrevWord() }
+        onDeleteWord = { deletePrevWord() },
+        log = { bsLog("⌫", "⌫ $it") }
     )
 
-    // The voice panel's word-delete control reuses the same staged
-    // repeater, but EVERY stage deletes one word of the session's
-    // dictated text (v0.9.1): tap = last word, hold = word after
-    // word, never more, never text from before the panel opened.
+    // The voice panel's word-delete control: EVERY stage deletes
+    // exactly one word of the session's dictated text (tap = last
+    // word, hold = word after word, never text from before the
+    // panel opened). v0.9.2: it no longer reuses the main key's
+    // 55 ms char-stage tick — at that rate a slightly long press
+    // ate two words and a 1 s hold ate a sentence. Its repeats
+    // are deliberately gentle: first repeat at 450 ms, then one
+    // word every 250 ms in both stages.
     private val voiceDeleteRepeater = BackspaceRepeater(
         mainHandler,
         onDeleteChar = { deleteSessionWord() },
-        onDeleteWord = { deleteSessionWord() }
+        onDeleteWord = { deleteSessionWord() },
+        initialDelayMs = 450L,
+        charTickMs = 250L,
+        wordStageMs = 450L,
+        wordTickMs = 250L,
+        log = { bsLog("voice-del", "voice-del $it") }
     )
 
     // The view most recently handed to setInputView (v0.7). Tracked
@@ -196,6 +221,7 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        bsLogCount = 0 // v0.9.2: ⌫ sampling budget is per input session
         try {
             // The keyboard ALWAYS opens in text mode — never the voice panel.
             if (voiceListening) engine?.stopListening()
@@ -324,8 +350,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         val back = rowLayout(BOTTOM_ROW_HEIGHT_DP)
         back.addView(actionKey("ابج", special = true) { showView(textKeyboard()) }, weight = 1.4f)
         back.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 3.5f)
-        val del = actionKey("⌫", special = true) { sendBackspace() }
-        backspaceRepeater.attachTo(del)
+        val del = backspaceKey(special = true)
         back.addView(del, weight = 1.2f)
         root.addView(back)
         return root
@@ -356,8 +381,7 @@ class SedaTypeInputMethodService : InputMethodService() {
                 // with hold-to-delete acceleration (v0.8).
                 val r = rowLayout()
                 for (ch in row) r.addView(textKey(ch.toString()), weight = 1f)
-                val del = actionKey("⌫", special = true) { sendBackspace() }
-                backspaceRepeater.attachTo(del)
+                val del = backspaceKey(special = true)
                 r.addView(del, weight = 1.3f)
                 root.addView(r)
             } else {
@@ -466,8 +490,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             root.addView(row)
         }
         val back = rowLayout(BOTTOM_ROW_HEIGHT_DP)
-        val del = actionKey("⌫", alt = true) { sendBackspace() }
-        backspaceRepeater.attachTo(del)
+        val del = backspaceKey(alt = true)
         back.addView(del, weight = 1f)
         back.addView(actionKey("بازگشت به کیبورد", alt = true) {
             showView(textKeyboard())
@@ -749,43 +772,49 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     /**
-     * «⌫ پاک‌کردن» (v0.9.1): SURGICAL word-wise deletion of this
-     * session's dictated text — one call removes exactly ONE word:
-     * the last word of the live composing text if there is one,
-     * otherwise the last word committed during this panel visit
-     * ([sessionText]). The committed word is verified against the
-     * editor before deleting, and the count is clamped to the
-     * session text, so text that existed before the panel opened
-     * can never be touched. No session text left → no-op.
+     * «⌫ پاک‌کردن»: SURGICAL word-wise deletion of this session's
+     * dictated text — ONE call removes exactly ONE word TOTAL
+     * (v0.9.2):
+     *  - if there is live composing text, only ITS last word goes
+     *    (trimmed via setComposingText);
+     *  - otherwise only the last word committed during this panel
+     *    visit ([sessionText]) goes.
+     * Never both in one call. The committed path TRUSTS the
+     * session-length tracker and deletes unconditionally (clamped
+     * to the tracked length): v0.9.1's getTextBeforeCursor suffix
+     * equality check silently turned deletes into no-ops whenever
+     * the editor's text differed from our copy by a single char
+     * («اصلا پاک نمی‌کنه»). The only no-op left is a genuinely
+     * empty session. Every action is logged (sampled) to ErrLog.
      */
     private fun deleteSessionWord() {
-        // 1) Composing (not-yet-committed) text first.
+        // 1) Composing (not-yet-committed) text first — one word.
         val comp = lastPartial
         if (comp.isNotEmpty()) {
-            val rest = comp.dropLast(trailingWordLength(comp))
+            val n = trailingWordLength(comp)
+            val rest = comp.dropLast(n)
             lastPartial = rest
             runCatching {
                 val ic = currentInputConnection ?: return
                 ic.setComposingText(rest, 1)
                 if (rest.isEmpty()) ic.finishComposingText()
             }
+            bsLog("voice-del", "voice-del composing -$n")
             if (rest.isEmpty() && sessionText.isEmpty()) {
                 voiceStatus?.text = "پاک شد — دوباره بگو"
             }
             return
         }
-        // 2) The session's last committed word, suffix-verified.
-        val session = sessionText.toString()
-        if (session.isEmpty()) return // nothing dictated → no-op
-        val n = trailingWordLength(session)
+        // 2) The session's last committed word — trust the tracker.
+        val sessionLen = sessionText.length
+        if (sessionLen == 0) return // nothing dictated → the only no-op
+        val n = trailingWordLength(sessionText.toString()).coerceAtMost(sessionLen)
         runCatching {
             val ic = currentInputConnection ?: return
-            val before = ic.getTextBeforeCursor(n, 0)?.toString().orEmpty()
-            if (before == session.takeLast(n)) {
-                ic.deleteSurroundingText(n, 0)
-                sessionText.delete(sessionText.length - n, sessionText.length)
-            }
+            ic.deleteSurroundingText(n, 0)
+            sessionText.delete(sessionLen - n, sessionLen)
         }
+        bsLog("voice-del", "voice-del committed -$n")
         if (sessionText.isEmpty()) voiceStatus?.text = "پاک شد — دوباره بگو"
     }
 
@@ -952,6 +981,21 @@ class SedaTypeInputMethodService : InputMethodService() {
         label, smallLabel, special, accent, flat = false, alt = alt,
         textSizeSp = textSizeSp, onClick = onClick
     )
+
+    /**
+     * A ⌫ key whose ONLY delete mechanism is [backspaceRepeater]
+     * (v0.9.2). Built with a no-op click action and the repeater
+     * attached immediately, so no construction path can leave a
+     * second, click-based delete behind — the pre-0.9.2 sites
+     * passed `{ sendBackspace() }` as the click action and relied
+     * on attachTo nulling it out afterwards, one reordering away
+     * from a double-delete.
+     */
+    private fun backspaceKey(special: Boolean = false, alt: Boolean = false): Button {
+        val b = actionKey("⌫", special = special, alt = alt) {}
+        backspaceRepeater.attachTo(b)
+        return b
+    }
 
     /** Borderless One UI key face: flat color, 10dp corners, NO stroke (v0.6). */
     private fun keyBackground(color: Int): GradientDrawable = GradientDrawable().apply {
