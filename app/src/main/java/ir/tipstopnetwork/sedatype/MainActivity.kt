@@ -19,7 +19,9 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.inputmethod.InputMethodManager
+import android.text.InputType
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -62,6 +64,9 @@ class MainActivity : Activity() {
     private lateinit var storageText: TextView
     private lateinit var modeButtons: Map<SpeechMode, Button>
     private lateinit var modeDescription: TextView
+    private lateinit var polishToggle: Button
+    private lateinit var polishStatus: TextView
+    private lateinit var polishKeyInput: EditText
     private lateinit var diagStatus: TextView
     private lateinit var diagErrors: TextView
 
@@ -283,6 +288,72 @@ class MainActivity : Activity() {
         modeCard.addView(modeDescription)
         root.addView(modeCard)
 
+        // ---- Cloud polish (v0.9) ---------------------------------
+        val polishCard = cardContainer()
+        polishCard.addView(cardTitle("پالایش ابری املا و نگارش"))
+        polishCard.addView(TextView(this).apply {
+            text = "متن نهایی دیکته آفلاین، وقتی اینترنت وصل است، با هوش مصنوعی اصلاح املایی و " +
+                "نگارشی می‌شود؛ نیازمند کلید شخصی Google AI Studio است و از ایران به VPN نیاز دارد. " +
+                "فقط متن (نه صدا) ارسال می‌شود و کلید فقط روی همین دستگاه می‌ماند."
+            textSize = 12f
+            setTextColor(TXT_SUB)
+            setPadding(0, dp(6), 0, dp(10))
+        })
+        polishStatus = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(TXT)
+            setPadding(0, 0, 0, dp(8))
+        }
+        polishCard.addView(polishStatus)
+        polishToggle = pillButton("پالایش ابری: خاموش") {
+            val now = !SpeechSettings.isPolishEnabled(this@MainActivity)
+            SpeechSettings.setPolishEnabled(this@MainActivity, now)
+            refreshPolishUi()
+        }
+        polishCard.addView(polishToggle, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+        polishKeyInput = EditText(this).apply {
+            hint = "کلید Google AI Studio"
+            textSize = 13f
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setTextColor(TXT)
+            setHintTextColor(TXT_FAINT)
+            background = glassCard(radiusDp = 16, soft = true)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        polishCard.addView(polishKeyInput, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) })
+        val polishBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        polishBtnRow.addView(pillButton("ذخیره کلید") {
+            val k = polishKeyInput.text.toString().trim()
+            if (k.isEmpty()) {
+                Toast.makeText(this@MainActivity, "اول کلید را وارد کنید", Toast.LENGTH_SHORT).show()
+            } else {
+                SpeechSettings.setGeminiKey(this@MainActivity, k)
+                polishKeyInput.text.clear()
+                Toast.makeText(this@MainActivity, "کلید ذخیره شد ✅", Toast.LENGTH_SHORT).show()
+                refreshPolishUi()
+            }
+        }, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ).apply { marginStart = dp(3); marginEnd = dp(3) })
+        polishBtnRow.addView(pillButton("حذف کلید") {
+            SpeechSettings.clearGeminiKey(this@MainActivity)
+            polishKeyInput.text.clear()
+            Toast.makeText(this@MainActivity, "کلید حذف شد", Toast.LENGTH_SHORT).show()
+            refreshPolishUi()
+        }, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ).apply { marginStart = dp(3); marginEnd = dp(3) })
+        polishCard.addView(polishBtnRow)
+        root.addView(polishCard)
+
         // ---- Diagnostics (v0.5) ----------------------------------
         val diagCard = cardContainer()
         diagCard.addView(cardTitle("گزارش وضعیت و خطاها"))
@@ -323,7 +394,7 @@ class MainActivity : Activity() {
         ).apply { topMargin = dp(8) })
 
         root.addView(TextView(this).apply {
-            text = "نسخه ۰٫۸ — هفت پک آفلاین قابل دانلود با دیکته زنده و درجا؛ " +
+            text = "نسخه ۰٫۹ — هفت پک آفلاین قابل دانلود با دیکته زنده و درجا؛ " +
                 "صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(TXT_FAINT)
@@ -641,7 +712,29 @@ class MainActivity : Activity() {
         micButton.visibility = if (micGranted) View.GONE else View.VISIBLE
 
         refreshModeUi()
+        refreshPolishUi()
         refreshDiagnostics()
+    }
+
+    // ----------------------------------------------------- polish (v0.9)
+
+    private fun refreshPolishUi() {
+        if (!::polishToggle.isInitialized) return
+        val enabled = SpeechSettings.isPolishEnabled(this)
+        val key = SpeechSettings.getGeminiKey(this)
+        polishToggle.text = if (enabled) "پالایش ابری: روشن" else "پالایش ابری: خاموش"
+        polishToggle.background = if (enabled) primaryGradient() else glassPill()
+        polishToggle.setTypeface(
+            polishToggle.typeface, if (enabled) Typeface.BOLD else Typeface.NORMAL
+        )
+        polishStatus.text = when {
+            key == null -> "کلید وارد نشده است — پالایش انجام نمی‌شود"
+            else -> {
+                val masked = "…" + key.takeLast(4)
+                if (enabled) "کلید ذخیره شده است ($masked) — پالایش روشن است ✅"
+                else "کلید ذخیره شده است ($masked) — پالایش خاموش است"
+            }
+        }
     }
 
     // ----------------------------------------------------- diagnostics
