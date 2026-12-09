@@ -11,8 +11,8 @@ android {
         applicationId = "ir.tipstopnetwork.sedatype"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 2
+        versionName = "0.2.0"
     }
 
     buildTypes {
@@ -31,6 +31,8 @@ android {
     }
 }
 
-// No dependencies block on purpose: v0.1 uses only the Android framework
-// (Activity + InputMethodService) so the skeleton stays small and auditable.
-// The tinyasr speech engine (GPL-3.0) arrives in v0.2 behind SpeechEngine.
+// No third-party dependencies: v0.2 still uses only the Android
+// framework (Activity + InputMethodService + SpeechRecognizer +
+// org.json). The speech engine is native: tinyasr (GPL-3.0) is built
+// from source in CI into jniLibs/ behind the SpeechEngine interface
+// (see .github/workflows/build-debug.yml and docs/CREDITS.md).
