@@ -403,7 +403,7 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(10) })
 
         root.addView(TextView(this).apply {
-            text = "نسخه ۰٫۹٫۱ — هفت پک آفلاین قابل دانلود با دیکته زنده و درجا؛ " +
+            text = "نسخه ۰٫۹٫۲ — هفت پک آفلاین قابل دانلود با دیکته زنده و درجا؛ " +
                 "صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(TXT_FAINT)
