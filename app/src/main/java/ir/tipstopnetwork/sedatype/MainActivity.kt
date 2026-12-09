@@ -20,6 +20,7 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import ir.tipstopnetwork.sedatype.speech.ErrLog
 import ir.tipstopnetwork.sedatype.speech.PackDef
 import ir.tipstopnetwork.sedatype.speech.Packs
 import ir.tipstopnetwork.sedatype.speech.SpeechMode
@@ -52,6 +53,8 @@ class MainActivity : Activity() {
     private lateinit var ensembleNote: TextView
     private lateinit var modeButtons: Map<SpeechMode, Button>
     private lateinit var modeDescription: TextView
+    private lateinit var diagStatus: TextView
+    private lateinit var diagErrors: TextView
 
     private class PackViews(val status: TextView, val download: Button, val delete: Button, val select: Button)
     private val packViews = HashMap<String, PackViews>()
@@ -241,6 +244,28 @@ class MainActivity : Activity() {
         modeCard.addView(modeDescription)
         root.addView(modeCard)
 
+        // ---- Diagnostics (v0.5) ----------------------------------
+        val diagCard = cardContainer()
+        diagCard.addView(cardTitle("گزارش وضعیت و خطاها"))
+        diagStatus = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(palette.onSurface)
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        diagCard.addView(diagStatus)
+        diagErrors = TextView(this).apply {
+            textSize = 11f
+            setTextColor(palette.onSurfaceVariant)
+            setPadding(0, 0, 0, dp(10))
+        }
+        diagCard.addView(diagErrors)
+        diagCard.addView(pillButton("اشتراک‌گذاری گزارش") { shareDiagnostics() },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ))
+        root.addView(diagCard)
+
         // Hero: dictation test screen.
         val dictation = Button(this).apply {
             text = "🎤  تست دیکته"
@@ -256,7 +281,7 @@ class MainActivity : Activity() {
         ).apply { topMargin = dp(8) })
 
         root.addView(TextView(this).apply {
-            text = "نسخه ۰٫۴٫۲ — هفت پک آفلاین قابل دانلود + حالت ترکیبی موتورها؛ " +
+            text = "نسخه ۰٫۵ — هفت پک آفلاین قابل دانلود + حالت ترکیبی موتورها؛ " +
                 "صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(palette.outline)
@@ -412,6 +437,8 @@ class MainActivity : Activity() {
                         // Persistent red error ON THE ROW, not just a toast.
                         packErrors[def.id] =
                             "دانلود ناموفق: ${e.message} — برای تلاش دوباره دکمه دانلود را بزنید"
+                        // v0.5 diagnostics: record it (pack + reason).
+                        ErrLog.log(this, "download", "${def.id}: ${e.message}")
                         Toast.makeText(this, "دانلود ناموفق: ${e.message}", Toast.LENGTH_LONG).show()
                     }
                 )
@@ -500,6 +527,51 @@ class MainActivity : Activity() {
         micButton.visibility = if (micGranted) View.GONE else View.VISIBLE
 
         refreshModeUi()
+        refreshDiagnostics()
+    }
+
+    // ----------------------------------------------------- diagnostics
+
+    private fun appVersionText(): String = try {
+        @Suppress("DEPRECATION")
+        val pi = packageManager.getPackageInfo(packageName, 0)
+        "${pi.versionName} (کد ${pi.versionCode})"
+    } catch (_: Exception) { "نامشخص" }
+
+    private fun diagHeaderText(): String {
+        val activeId = SpeechSettings.getActivePack(this)
+        val readyNames = Packs.readyPacks(this).joinToString("، ") { it.nameFa }
+        return "نسخه برنامه: ${appVersionText()}\n" +
+            "موتور آفلاین فعال: ${Packs.byId(activeId).nameFa}\n" +
+            "پک‌های آماده: ${if (readyNames.isEmpty()) "هیچ‌کدام" else readyNames}\n" +
+            "حالت ترکیبی: ${if (SpeechSettings.isEnsemble(this)) "روشن" else "خاموش"}"
+    }
+
+    private fun refreshDiagnostics() {
+        if (!::diagStatus.isInitialized) return
+        try {
+            diagStatus.text = diagHeaderText()
+            val entries = ErrLog.recent(this, 20)
+            diagErrors.text = if (entries.isEmpty()) {
+                "آخرین رویدادها: خطایی ثبت نشده است ✅"
+            } else {
+                "آخرین رویدادها:\n" + entries.joinToString("\n")
+            }
+        } catch (_: Exception) { /* diagnostics must never break the screen */ }
+    }
+
+    private fun shareDiagnostics() {
+        try {
+            val text = ErrLog.fullText(this, diagHeaderText())
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "گزارش صداتایپ")
+                putExtra(Intent.EXTRA_TEXT, text)
+            }
+            startActivity(Intent.createChooser(send, "اشتراک‌گذاری گزارش"))
+        } catch (e: ActivityNotFoundException) {
+            Toast.makeText(this, "برنامه‌ای برای اشتراک‌گذاری پیدا نشد", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun refreshModeUi() {
