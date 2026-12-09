@@ -29,7 +29,8 @@ import ir.tipstopnetwork.sedatype.theme.AuroraPalette
 /**
  * Home / Setup screen (Stitch: «خانه و راه‌اندازی», dark + light).
  *
- * v0.2: real statuses everywhere —
+ * v0.3: mode selector moved here under a «تنظیمات» header (it is no
+ * longer in the keyboard). Real statuses everywhere —
  *  steps 1-2 from system IME settings, step 3 = the actual tinyasr
  *  en-fa Persian pack download (progress, delete, re-download),
  *  a speech-mode selector (خودکار / آفلاین / آنلاین), a microphone
@@ -49,6 +50,10 @@ class MainActivity : Activity() {
     private lateinit var deleteModelButton: Button
     private lateinit var micStatus: TextView
     private lateinit var micButton: Button
+    private lateinit var lombaloStatus: TextView
+    private lateinit var lombaloButton: Button
+    private lateinit var lombaloDeleteButton: Button
+    private lateinit var faModelButtons: Map<String, Button>
     private lateinit var modeButtons: Map<SpeechMode, Button>
     private lateinit var modeDescription: TextView
 
@@ -165,6 +170,68 @@ class MainActivity : Activity() {
         }, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
+
+        // Optional higher-accuracy pack: lombalo (TZF3, same format).
+        card3.addView(TextView(this).apply {
+            text = "مدل دقیق‌تر فارسی (lombalo — آزمایشی)"
+            textSize = 15f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTextColor(palette.onSurface)
+            setPadding(0, dp(16), 0, dp(4))
+        })
+        card3.addView(TextView(this).apply {
+            text = "نسخه ریزتنظیم‌شده روی گفتار فارسی (۳۴٫۶ مگابایت)؛ خطای گزارش‌شده " +
+                "سازنده‌اش روی داده آزمایشی Neyshekar: ‏۴٫۹۹٪ در برابر ۱۰٫۹۶٪ مدل استاندارد. " +
+                "اگر دانلودش کنید می‌توانید از همین‌جا بین دو مدل جابه‌جا شوید."
+            textSize = 12f
+            setTextColor(palette.onSurfaceVariant)
+            setPadding(0, 0, 0, dp(8))
+        })
+        lombaloStatus = TextView(this).apply {
+            textSize = 13f
+            setPadding(0, 0, 0, dp(8))
+        }
+        card3.addView(lombaloStatus)
+        val lombaloRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        lombaloButton = pillButton("دانلود مدل دقیق‌تر") { startLombaloDownload() }
+        lombaloRow.addView(lombaloButton, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ).apply { marginEnd = dp(8) })
+        lombaloDeleteButton = pillButton("حذف مدل دقیق‌تر") {
+            ModelStore.deleteLombalo(this@MainActivity)
+            refreshAll()
+            Toast.makeText(this@MainActivity, "مدل دقیق‌تر حذف شد", Toast.LENGTH_SHORT).show()
+        }
+        lombaloRow.addView(lombaloDeleteButton, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ))
+        card3.addView(lombaloRow)
+        val faRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(0, dp(10), 0, 0)
+        }
+        val faCreated = mutableMapOf<String, Button>()
+        for ((id, label) in listOf(
+            ir.tipstopnetwork.sedatype.speech.SpeechSettings.FA_MODEL_STOCK to "مدل استاندارد",
+            ir.tipstopnetwork.sedatype.speech.SpeechSettings.FA_MODEL_LOMBALO to "مدل دقیق‌تر"
+        )) {
+            val b = pillButton(label) {
+                ir.tipstopnetwork.sedatype.speech.SpeechSettings.setFaModel(
+                    this@MainActivity, id
+                )
+                refreshAll()
+            }
+            faCreated[id] = b
+            faRow.addView(b, LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { marginStart = dp(3); marginEnd = dp(3) })
+        }
+        faModelButtons = faCreated
+        card3.addView(faRow)
         root.addView(card3)
 
         // Microphone permission card.
@@ -180,7 +247,15 @@ class MainActivity : Activity() {
         ))
         root.addView(micCard)
 
-        // Speech mode selector.
+        // ---- Settings section: the speech-mode selector lives ONLY
+        // here in the app (v0.3) — the keyboard reads it silently.
+        root.addView(TextView(this).apply {
+            text = "تنظیمات"
+            textSize = 20f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTextColor(palette.onSurface)
+            setPadding(0, dp(8), 0, dp(10))
+        })
         val modeCard = cardContainer()
         modeCard.addView(cardTitle("حالت تشخیص گفتار"))
         val modeRow = LinearLayout(this).apply {
@@ -223,7 +298,7 @@ class MainActivity : Activity() {
         ).apply { topMargin = dp(8) })
 
         root.addView(TextView(this).apply {
-            text = "نسخه ۰٫۲ — موتور آفلاین tinyasr (فارسی) + حالت آنلاین سیستم؛ " +
+            text = "نسخه ۰٫۳ — کیبورد به سبک Gboard؛ انتخاب حالت آفلاین/آنلاین فقط از همین بخش تنظیمات؛ " +
                 "صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(palette.outline)
@@ -317,6 +392,43 @@ class MainActivity : Activity() {
         }.start()
     }
 
+    private fun startLombaloDownload() {
+        if (downloading) return
+        downloading = true
+        downloadProgress.visibility = View.VISIBLE
+        downloadPercent.visibility = View.VISIBLE
+        downloadProgress.progress = 0
+        lombaloButton.isEnabled = false
+        Thread {
+            val result = ModelStore.downloadLombalo(this) { pct ->
+                runOnUiThread {
+                    downloadProgress.progress = pct
+                    downloadPercent.text = "در حال دانلود مدل دقیق‌تر… $pct٪"
+                }
+            }
+            runOnUiThread {
+                downloading = false
+                lombaloButton.isEnabled = true
+                downloadProgress.visibility = View.GONE
+                downloadPercent.visibility = View.GONE
+                result.fold(
+                    onSuccess = {
+                        Toast.makeText(
+                            this, "مدل دقیق‌تر آماده است ✅ — از دکمه «مدل دقیق‌تر» فعالش کنید",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    },
+                    onFailure = { e ->
+                        Toast.makeText(
+                            this, "دانلود ناموفق: ${e.message}", Toast.LENGTH_LONG
+                        ).show()
+                    }
+                )
+                refreshAll()
+            }
+        }.start()
+    }
+
     private fun openSystemVoiceSettings() {
         // Honest label: this opens the SYSTEM voice-input settings; the
         // system/Google fa-IR pack is downloaded there, not by SedaType.
@@ -366,6 +478,35 @@ class MainActivity : Activity() {
         }
         downloadButton.text = if (hasModel) "دانلود مجدد پکیج" else "دانلود پکیج زبان فارسی"
         deleteModelButton.visibility = if (hasModel) View.VISIBLE else View.GONE
+
+        val hasLombalo = ModelStore.isLombaloDownloaded(this)
+        if (hasLombalo) {
+            val mb = ModelStore.lombaloFile(this).length() / (1024.0 * 1024.0)
+            setStatus(
+                lombaloStatus, true,
+                "مدل دقیق‌تر روی دستگاه است ✅ (%.1f مگابایت)".format(mb), ""
+            )
+        } else {
+            setStatus(lombaloStatus, false, "", "مدل دقیق‌تر دانلود نشده (اختیاری)")
+        }
+        lombaloButton.text = if (hasLombalo) "دانلود مجدد مدل دقیق‌تر" else "دانلود مدل دقیق‌تر"
+        lombaloDeleteButton.visibility = if (hasLombalo) View.VISIBLE else View.GONE
+        if (::faModelButtons.isInitialized) {
+            val activeFa = ir.tipstopnetwork.sedatype.speech.SpeechSettings.getFaModel(this)
+            for ((id, button) in faModelButtons) {
+                val selected = id == activeFa
+                button.background = roundedFill(
+                    if (selected) palette.primaryContainer else palette.surfaceContainerHigh,
+                    999, palette.glassEdge
+                )
+                button.setTextColor(
+                    if (selected) android.graphics.Color.WHITE else palette.primary
+                )
+                button.isEnabled =
+                    id == ir.tipstopnetwork.sedatype.speech.SpeechSettings.FA_MODEL_STOCK ||
+                        hasLombalo
+            }
+        }
 
         val micGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
