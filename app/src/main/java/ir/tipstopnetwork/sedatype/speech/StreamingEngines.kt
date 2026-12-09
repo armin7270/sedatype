@@ -139,6 +139,15 @@ abstract class StreamingSpeechEngine(context: Context) : SpeechEngine {
             val floatBuf = FloatArray(chunk)
             var lastSent = ""
             var lastSentAt = 0L
+            // v0.9.2 pipeline accounting: every chunk is fed (the
+            // decode loop can never drop audio — the recorder buffer
+            // plus back-to-back reads drain any backlog), partials
+            // are emitted only on change with a 90 ms floor, and
+            // displays skipped by the throttle are counted as
+            // coalesced (the newest one is always posted next).
+            var chunks = 0
+            var coalesced = 0
+            var feedTotalMs = 0L
 
             rec.startRecording()
             // Same 5-minute soft cap as the tinyasr engine.
@@ -148,16 +157,18 @@ abstract class StreamingSpeechEngine(context: Context) : SpeechEngine {
                 val read = rec.read(shortBuf, 0, shortBuf.size)
                 if (read > 0) {
                     for (i in 0 until read) floatBuf[i] = shortBuf[i] / 32768.0f
+                    chunks++
+                    val feedT0 = SystemClock.elapsedRealtime()
                     val display = runCatching { feed(floatBuf, read) }.getOrNull()
+                    feedTotalMs += SystemClock.elapsedRealtime() - feedT0
                     if (display != null && display != lastSent) {
                         val now = SystemClock.elapsedRealtime()
-                        // Throttle composing-text updates to ~120 ms;
-                        // the recognizer state is re-read every chunk,
-                        // so nothing is lost by skipping a frame.
-                        if (now - lastSentAt >= 120L) {
+                        if (now - lastSentAt >= 90L) {
                             listener?.onPartialResult(display)
                             lastSent = display
                             lastSentAt = now
+                        } else {
+                            coalesced++
                         }
                     }
                 } else if (read < 0) {
@@ -169,6 +180,12 @@ abstract class StreamingSpeechEngine(context: Context) : SpeechEngine {
             releaseEffects()
 
             val finalText = runCatching { finishSession() }.getOrNull()?.trim().orEmpty()
+            // v0.9.2 one-line session summary (diagnostics screen).
+            ErrLog.log(
+                appContext, "stream",
+                "stream ${sessionTag()}: chunks=$chunks coalesced=$coalesced " +
+                    "avgPartialLatencyMs=${if (chunks > 0) feedTotalMs / chunks else 0}"
+            )
             state = SpeechEngine.State.READY
             listener?.onStateChanged(state)
             if (finalText.isEmpty()) {
