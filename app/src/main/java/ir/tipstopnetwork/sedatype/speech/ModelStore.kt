@@ -33,6 +33,19 @@ object ModelStore {
 
     fun modelFile(context: Context): File = File(modelsDir(context), "$MODEL_ID.tzf")
 
+    fun lombaloFile(context: Context): File = File(modelsDir(context), "lombalo.tzf")
+
+    fun isLombaloDownloaded(context: Context): Boolean {
+        val f = lombaloFile(context)
+        return f.exists() && f.length() > 20_000_000L
+    }
+
+    /** The pack the engine should load, per the Settings choice. */
+    fun activeModelFile(context: Context): File =
+        if (SpeechSettings.getFaModel(context) == SpeechSettings.FA_MODEL_LOMBALO &&
+            isLombaloDownloaded(context)
+        ) lombaloFile(context) else modelFile(context)
+
     fun vadFile(context: Context): File = File(modelsDir(context), "silero_vad.onnx")
 
     fun isDownloaded(context: Context): Boolean {
@@ -64,7 +77,7 @@ object ModelStore {
         return try {
             // 1) VAD (small, needed by tinyasr_load).
             onProgress(1)
-            downloadToFile(VAD_GZ_URL, vadGzTmp, null)
+            downloadToFile(VAD_GZ_URL, vadGzTmp, onFraction = null)
             gunzip(vadGzTmp, vadTmp)
             vadGzTmp.delete()
             replace(vadTmp, vadFile(context))
@@ -100,7 +113,71 @@ object ModelStore {
         }
     }
 
-    private fun downloadToFile(url: String, dest: File, onFraction: ((Float) -> Unit)?) {
+    // ---- Optional higher-accuracy pack: lombalo/persian-lombalo ----
+    // Fine-tune of Shenava-Rizeh-v1.5 (itself a fine-tune of en-fa),
+    // GPL-3.0, TZF3 — the SAME container/layout as the stock pack
+    // (upstream documents TZF3 packs as drop-in replacements for
+    // en-fa.tzf in any tinyasr app, and Telegram Desktop uses this
+    // exact file as its fa.tzf). Ships uncompressed on HuggingFace.
+    const val LOMBALO_URL =
+        "https://huggingface.co/lombalo/persian-lombalo/resolve/main/en-fa.tzf"
+    const val LOMBALO_BYTES = 34_619_127L
+
+    /**
+     * Blocking download of the lombalo pack. Call from a background
+     * thread. Also fetches the VAD if it is somehow missing.
+     * Verifies: >20 MB and TZF magic, same as the stock pack.
+     */
+    fun downloadLombalo(context: Context, onProgress: (Int) -> Unit): Result<File> {
+        val dir = modelsDir(context)
+        val tmp = File(dir, "lombalo.tzf.tmp")
+        val vadGzTmp = File(dir, "silero_vad.onnx.gz.tmp")
+        val vadTmp = File(dir, "silero_vad.onnx.tmp")
+        return try {
+            if (!vadFile(context).exists()) {
+                onProgress(1)
+                downloadToFile(VAD_GZ_URL, vadGzTmp, onFraction = null)
+                gunzip(vadGzTmp, vadTmp)
+                vadGzTmp.delete()
+                replace(vadTmp, vadFile(context))
+            }
+            downloadToFile(LOMBALO_URL, tmp, LOMBALO_BYTES) { frac ->
+                onProgress(5 + (frac * 90).toInt())
+            }
+            val size = tmp.length()
+            if (size < 20_000_000L) {
+                throw IOException("مدل ناقص دانلود شد ($size بایت)")
+            }
+            FileInputStream(tmp).use { fis ->
+                val magic = ByteArray(3)
+                if (fis.read(magic) != 3 || magic[0] != 'T'.code.toByte() ||
+                    magic[1] != 'Z'.code.toByte() || magic[2] != 'F'.code.toByte()
+                ) {
+                    throw IOException("قالب فایل مدل معتبر نیست")
+                }
+            }
+            replace(tmp, lombaloFile(context))
+            onProgress(100)
+            Result.success(lombaloFile(context))
+        } catch (e: Exception) {
+            tmp.delete(); vadTmp.delete(); vadGzTmp.delete()
+            Result.failure(e)
+        }
+    }
+
+    fun deleteLombalo(context: Context) {
+        lombaloFile(context).delete()
+        if (SpeechSettings.getFaModel(context) == SpeechSettings.FA_MODEL_LOMBALO) {
+            SpeechSettings.setFaModel(context, SpeechSettings.FA_MODEL_STOCK)
+        }
+    }
+
+    private fun downloadToFile(
+        url: String,
+        dest: File,
+        expectedTotal: Long = MODEL_GZ_BYTES,
+        onFraction: ((Float) -> Unit)?
+    ) {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 20_000
             readTimeout = 30_000
@@ -110,7 +187,7 @@ object ModelStore {
         try {
             val code = conn.responseCode
             if (code !in 200..299) throw IOException("HTTP $code")
-            val total = conn.contentLengthLong.takeIf { it > 0 } ?: MODEL_GZ_BYTES
+            val total = conn.contentLengthLong.takeIf { it > 0 } ?: expectedTotal
             var done = 0L
             BufferedInputStream(conn.inputStream, 64 * 1024).use { input ->
                 FileOutputStream(dest).use { fos ->
