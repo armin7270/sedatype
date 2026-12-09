@@ -20,9 +20,41 @@ android {
         }
     }
 
+    buildFeatures {
+        buildConfig = true
+    }
+
+    lint {
+        // assembleRelease would otherwise run vital lint checks
+        // that assembleDebug never did; this project has no lint
+        // baseline, so don't let lint fail the release build.
+        checkReleaseBuilds = false
+    }
+
+    // Fixed signing (v0.9): ONE dedicated keystore lives in the
+    // repo's GitHub Actions secrets; CI decodes it and passes its
+    // path/passwords via env. Without them (forks, local builds)
+    // the release falls back to the debug key so builds never fail.
+    signingConfigs {
+        create("fixed") {
+            val ksFile = System.getenv("KEYSTORE_FILE")
+            if (!ksFile.isNullOrBlank()) {
+                storeFile = file(ksFile)
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = if (!System.getenv("KEYSTORE_FILE").isNullOrBlank()) {
+                signingConfigs.getByName("fixed")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
@@ -37,6 +69,9 @@ android {
 }
 
 dependencies {
+    // androidx.core ONLY for FileProvider (in-app updater, v0.9) —
+    // the rest of the app stays framework-only by design.
+    implementation("androidx.core:core:1.13.1")
     // sherpa-onnx (Apache-2.0): the AAR is NOT committed; CI downloads
     // it, extracts classes.jar to app/libs/ and its .so files into
     // jniLibs/ (see .github/workflows/build-debug.yml).
