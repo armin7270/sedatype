@@ -1,0 +1,61 @@
+# SedaType — build debug APK
+#
+# No Gradle wrapper is committed in v0.1; Gradle 8.9 (compatible with
+# AGP 8.7.3) is provisioned with gradle/actions/setup-gradle.
+# Output: debug APK published straight to the GitHub Release tagged
+# "latest" (Actions artifact storage is full on Armin's account, so
+# actions/upload-artifact is intentionally NOT used).
+
+name: Build SedaType (debug APK)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # No setup-android action: its v3 still installs the removed legacy
+      # 'tools' package and fails. GitHub's ubuntu runners ship the Android
+      # SDK preinstalled (ANDROID_HOME set), so sdkmanager is used directly.
+      - name: Install Android SDK platform 35 and build-tools
+        run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          if ! command -v sdkmanager > /dev/null; then
+            export PATH="$(echo $ANDROID_HOME/cmdline-tools/*/bin):$PATH"
+          fi
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build debug APK
+        run: gradle assembleDebug --stacktrace
+
+      - name: Publish APK to Release "latest"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view latest > /dev/null 2>&1 || \
+            gh release create latest \
+              --title "SedaType — Latest" \
+              --notes "SedaType v0.1 — first build"
+          gh release upload latest app/build/outputs/apk/debug/app-debug.apk --clobber
