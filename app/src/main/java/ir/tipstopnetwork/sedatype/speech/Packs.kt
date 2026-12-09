@@ -59,7 +59,7 @@ object Packs {
     const val ID_NAVA = "nava"
     const val ID_VOSK = "vosk"
 
-    /** Engine priority for ensemble tie-breaking (research WER order). */
+    /** Accuracy ranking from the research (WER order). Was the ensemble tie-break order; kept as reference data. */
     val PRIORITY: List<String> = listOf(
         ID_GIVIA, ID_NAVA, ID_LOMBALO, ID_TINYASR, ID_NEMOTRON, ID_SHENAVA, ID_VOSK
     )
@@ -102,7 +102,7 @@ object Packs {
         ),
         PackDef(
             ID_GIVIA, "ویس‌پر فارسی givia", "whisper.cpp",
-            "دقیق‌ترین عدد منتشرشده: ۶٫۴٪ روی زیرمجموعه FLEURS (داده هم‌دامنه آموزش)؛ کند و سنگین",
+            "دقیق‌ترین عدد منتشرشده: ۶٫۴٪ روی زیرمجموعه FLEURS (داده هم‌دامنه آموزش)؛ کند و سنگین؛ پردازش بعد از توقف (زنده نیست)",
             "مدل CC-BY-4.0 / کد MIT", PackKind.WHISPER,
             listOf(
                 hf("pejmans21/whisper-large-v3-turbo-persian-ggml", "ggml-large-v3-turbo-persian-q5_0.bin", 574_041_195L)
@@ -110,7 +110,7 @@ object Packs {
         ),
         PackDef(
             ID_NAVA, "ناوا (Nava)", "whisper.cpp",
-            "خطای گزارش‌شده ۸٫۷٪ روی FLEURS و ۱۱٫۷٪ روی گفت‌وگوی واقعی؛ کند و سنگین",
+            "خطای گزارش‌شده ۸٫۷٪ روی FLEURS و ۱۱٫۷٪ روی گفت‌وگوی واقعی؛ کند و سنگین؛ پردازش بعد از توقف (زنده نیست)",
             "MIT", PackKind.WHISPER,
             listOf(
                 hf("Nimruz/Nava-ggml", "ggml-nava-q5_0.bin", 574_041_195L)
