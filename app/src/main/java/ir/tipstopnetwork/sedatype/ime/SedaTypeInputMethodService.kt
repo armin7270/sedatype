@@ -25,27 +25,28 @@ import ir.tipstopnetwork.sedatype.speech.SpeechEngine
 import ir.tipstopnetwork.sedatype.speech.SpeechMode
 
 /**
- * SedaType keyboard (IME) — v0.3: Gboard-style redesign.
+ * SedaType keyboard (IME) — v0.6: Samsung One UI design (Stitch
+ * one_ui_1..5), on the v0.5 hardened core.
  *
- * Flat, fast, simple — solid colors, 5dp key corners, tight spacing,
- * no glass/blur/gradients/heavy shadows in the IME (Armin: v0.2 felt
- * a bit slow and the voice board was too complicated). All panels are
- * built ONCE and cached; switching only swaps the input view, and
- * key handlers never allocate or rebuild layouts.
+ * Flat and calm: light-gray board, white borderless keys with 10dp
+ * corners and a whisper of shadow, compact rows (36dp numbers,
+ * 44dp letters). All panels are built ONCE and cached; switching
+ * only swaps the input view, and key handlers never allocate or
+ * rebuild layouts. Lifecycle callbacks never throw (fallback
+ * keyboard), and all InputConnection calls are guarded.
  *
- * Text mode (ALWAYS the default on open): compact Gboard-like
- * toolbar, standard fa-IR rows + Persian digits, an emoji page, and
- * a bottom row with a «فارسی» space bar, ZWNJ, punctuation,
- * backspace and a smart Enter that performs the editor's SEND
- * action when the editor defines one.
+ * Text mode (ALWAYS the default on open): 4-icon toolbar (🎤 😊 ⚙
+ * ⌨), fa-IR rows + Persian digits, ⌫ at the end of row 3, an emoji
+ * page, and a bottom row [، 🌐 space«فارسی» نیم‌فاصله . blue
+ * enter]. The symbols page opens by long-pressing [.]. The smart
+ * Enter performs the editor's SEND action when defined.
  *
- * Voice panel is minimal: ONE big mic button, ONE status line, an
- * «ارسال» button and «بازگشت». Tapping the mic key in the text
- * keyboard opens this panel AND starts listening immediately, using
- * the mode saved in the app's Settings (خودکار by default) — the
- * mode selector no longer lives in the keyboard. Dictation alone
- * never sends; sending is always an explicit «ارسال» tap (which
- * then returns to the text panel, like other keyboards).
+ * Voice panel (one_ui_5): recognized text on top, animated
+ * waveform bars, ONE huge blue mic circle, and «ارسال» / «بازگشت»
+ * buttons. Tapping 🎤 opens the panel AND starts listening with
+ * the mode saved in the app's Settings. Dictation alone never
+ * sends; sending is the explicit «ارسال» tap (pending-send state
+ * machine waits for the final transcript first).
  */
 class SedaTypeInputMethodService : InputMethodService() {
 
@@ -60,6 +61,7 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     private var voiceStatus: TextView? = null
     private var voiceMicButton: Button? = null
+    private var waveformView: WaveformView? = null
     @Volatile private var voiceListening = false
 
     // Pending-send state machine (v0.4.1, BUG: «ارسال» race).
@@ -194,7 +196,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         }
     }
 
-    /** Gboard-style: the round enter key shows ➜ for SEND/SEARCH editors, ↵ otherwise. */
+    /** One UI: the blue enter key shows ➜ for SEND/SEARCH editors, ↵ otherwise. */
     private fun updateEnterLabel(info: EditorInfo?) {
         val b = enterButton ?: return
         val options = info?.imeOptions ?: 0
@@ -241,9 +243,8 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun buildTextKeyboard(): View {
         val root = keyboardRoot()
 
-        // Gboard-style suggestion strip (~42dp): the four toolbar
-        // icons are distributed EVENLY across the width — no spacer,
-        // no big empty gaps (v0.4.1).
+        // One UI toolbar strip: the four icons are distributed
+        // EVENLY across the width — no spacer, no big empty gaps.
         val toolbar = rowLayout(dp(TOOLBAR_HEIGHT_DP))
         toolbar.addView(iconKey("🎤") { openVoicePanel() }, weight = 1f)
         toolbar.addView(iconKey("😊") { setInputView(emojiPanel()) }, weight = 1f)
@@ -251,10 +252,18 @@ class SedaTypeInputMethodService : InputMethodService() {
         toolbar.addView(iconKey("⌨") { showPicker() }, weight = 1f)
         root.addView(toolbar)
 
-        root.addView(keyRow(PersianKeyboardLayout.NUMBER_ROW))
+        // Number row: shorter (36dp) with smaller labels (one_ui_2).
+        val numRow = rowLayout(NUMBER_ROW_HEIGHT_DP)
+        for (ch in PersianKeyboardLayout.NUMBER_ROW) {
+            numRow.addView(
+                keyButton(ch.toString(), smallLabel = true) { commit(ch.toString()) },
+                weight = 1f
+            )
+        }
+        root.addView(numRow)
         PersianKeyboardLayout.LETTER_ROWS.forEachIndexed { index, row ->
             if (index == PersianKeyboardLayout.LETTER_ROWS.lastIndex) {
-                // Third row carries ⌫ at its (visual) end, like Gboard.
+                // Third row carries ⌫ at its (visual) end (one_ui_2).
                 val r = rowLayout()
                 for (ch in row) r.addView(textKey(ch.toString()), weight = 1f)
                 r.addView(actionKey("⌫", special = true) { sendBackspace() }, weight = 1.3f)
@@ -264,27 +273,24 @@ class SedaTypeInputMethodService : InputMethodService() {
             }
         }
 
-        // Bottom row, mirroring Gboard:
-        // [؟۱۲۳] [😊+،] [🌐] [space «فارسی»] [نیم‌فاصله] [.] [➜ blue circle]
+        // Bottom row (one_ui_2, RTL add order — the enter ends up
+        // at the visual left): [،] [🌐] [space «فارسی»] [نیم‌فاصله]
+        // [.] [blue rounded-rect enter]. There is no ؟۱۲۳ key in
+        // this design: the symbols panel opens by LONG-PRESSING [.]
         val util = rowLayout(BOTTOM_ROW_HEIGHT_DP)
-        util.addView(actionKey("؟۱۲۳", smallLabel = true, special = true) {
-            setInputView(symbolsPanel())
-        }, weight = 1.2f)
-        val emojiComma = actionKey("😊،", special = true) {
-            commit(PersianKeyboardLayout.COMMA)
-        }
-        emojiComma.setOnLongClickListener {
-            setInputView(emojiPanel())
-            true
-        }
-        util.addView(emojiComma, weight = 1f)
-        util.addView(actionKey("🌐", special = true) { showPicker() }, weight = 1f)
+        util.addView(textKey(PersianKeyboardLayout.COMMA), weight = 0.9f)
+        util.addView(actionKey("🌐", special = true) { showPicker() }, weight = 0.9f)
         util.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 3.6f)
         util.addView(actionKey("نیم‌فاصله", smallLabel = true, special = true) {
             commit(PersianKeyboardLayout.ZWNJ)
-        }, weight = 0.9f)
-        util.addView(textKey(PersianKeyboardLayout.PERIOD), weight = 0.8f)
-        // Prominent BLUE CIRCLE enter (Gboard-style), ~52dp.
+        }, weight = 1f)
+        val period = textKey(PersianKeyboardLayout.PERIOD)
+        period.setOnLongClickListener {
+            setInputView(symbolsPanel())
+            true
+        }
+        util.addView(period, weight = 0.8f)
+        // Blue ROUNDED-RECTANGLE enter (one_ui_2), 56×44dp.
         val enter = Button(this).apply {
             text = "↵"
             textSize = 20f
@@ -294,14 +300,12 @@ class SedaTypeInputMethodService : InputMethodService() {
             includeFontPadding = false
             minHeight = 0; minimumHeight = 0; minWidth = 0; minimumWidth = 0
             stateListAnimator = null
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(palette.accent)
-            }
+            elevation = dp(1).toFloat()
+            background = keyBackground(palette.accent)
             setOnClickListener { sendEnter() }
         }
         enterButton = enter
-        val enterLp = LinearLayout.LayoutParams(dp(52), dp(52)).apply {
+        val enterLp = LinearLayout.LayoutParams(dp(56), dp(44)).apply {
             gravity = Gravity.CENTER_VERTICAL
             marginStart = dp(4)
             marginEnd = dp(2)
@@ -330,7 +334,9 @@ class SedaTypeInputMethodService : InputMethodService() {
     // ------------------------------------------------------ emoji page
 
     private fun buildEmojiPanel(): View {
-        val root = keyboardRoot()
+        // one_ui_1: panel on surface-container (#EEEEEE light),
+        // emoji keys on surface-container-high (#E8E8E8 light).
+        val root = keyboardRoot(palette.altBackground)
         val rows = listOf(
             listOf("😀", "😁", "😂", "😅", "😊", "😍", "😘", "😎"),
             listOf("👍", "🙏", "👏", "🔥", "❤️", "💯", "🎉", "✅"),
@@ -339,13 +345,15 @@ class SedaTypeInputMethodService : InputMethodService() {
         for (emojis in rows) {
             val row = rowLayout()
             for (emoji in emojis) {
-                row.addView(actionKey(emoji) { commit(emoji) }, weight = 1f)
+                row.addView(actionKey(emoji, alt = true) { commit(emoji) }, weight = 1f)
             }
             root.addView(row)
         }
         val back = rowLayout()
-        back.addView(actionKey("⌫", special = true) { sendBackspace() }, weight = 1f)
-        back.addView(actionKey("بازگشت به کیبورد") { setInputView(textKeyboard()) }, weight = 4f)
+        back.addView(actionKey("⌫", alt = true) { sendBackspace() }, weight = 1f)
+        back.addView(actionKey("بازگشت به کیبورد", alt = true) {
+            setInputView(textKeyboard())
+        }, weight = 4f)
         root.addView(back)
         return root
     }
@@ -353,12 +361,31 @@ class SedaTypeInputMethodService : InputMethodService() {
     // ------------------------------------------------------ voice mode
 
     private fun buildVoicePanel(): View {
+        // one_ui_5 layout: recognized-text area on top, waveform
+        // bars, ONE huge blue mic circle, and a bottom row of two
+        // buttons — white «بازگشت» + blue filled «ارسال».
         val root = keyboardRoot()
-        root.setPadding(dp(10), dp(14), dp(10), dp(12))
+        root.setPadding(dp(12), dp(16), dp(12), dp(12))
+
+        val status = TextView(this).apply {
+            textSize = 15f
+            setTextColor(palette.onSurface)
+            gravity = Gravity.CENTER
+            minHeight = dp(56)
+            text = "…"
+        }
+        voiceStatus = status
+        root.addView(status)
+
+        val wave = WaveformView(this, palette.accent)
+        waveformView = wave
+        root.addView(wave, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(32)
+        ).apply { bottomMargin = dp(14) })
 
         val mic = Button(this).apply {
             text = "🎤"
-            textSize = 34f
+            textSize = 38f
             setTextColor(Color.WHITE)
             stateListAnimator = null
             background = GradientDrawable().apply {
@@ -368,34 +395,23 @@ class SedaTypeInputMethodService : InputMethodService() {
             setOnClickListener { onVoiceMicPressed() }
         }
         voiceMicButton = mic
-        root.addView(mic, LinearLayout.LayoutParams(dp(80), dp(80)).apply {
+        root.addView(mic, LinearLayout.LayoutParams(dp(96), dp(96)).apply {
             gravity = Gravity.CENTER_HORIZONTAL
-            bottomMargin = dp(10)
+            bottomMargin = dp(16)
         })
 
-        val status = TextView(this).apply {
-            textSize = 13f
-            setTextColor(palette.statusText)
-            gravity = Gravity.CENTER
-            setPadding(0, 0, 0, dp(12))
-            text = "…"
-        }
-        voiceStatus = status
-        root.addView(status)
-
-        val sendRow = rowLayout(dp(52))
-        sendRow.addView(actionKey("ارسال", accent = true) { onSendPressed() }, weight = 1f)
-        root.addView(sendRow)
-        val backRow = rowLayout()
-        backRow.addView(actionKey("بازگشت به کیبورد متنی") {
+        val bottom = rowLayout(dp(52))
+        bottom.addView(actionKey("بازگشت") {
             if (voiceListening) engine?.stopListening()
             voiceListening = false
+            waveformView?.listening = false
             pendingSend = false
             acceptingResults = false
             voiceGeneration++
             setInputView(textKeyboard())
         }, weight = 1f)
-        root.addView(backRow)
+        bottom.addView(actionKey("ارسال", accent = true) { onSendPressed() }, weight = 1f)
+        root.addView(bottom)
         return root
     }
 
@@ -465,6 +481,7 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun handleFinal(text: String) {
         if (!acceptingResults && !pendingSend) return // stale callback
         voiceListening = false
+        waveformView?.listening = false
         val send = pendingSend
         pendingSend = false
         acceptingResults = false
@@ -480,6 +497,7 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     private fun handleError(message: String) {
+        waveformView?.listening = false
         if (pendingSend) {
             // Even on error, honor the send: whatever text is
             // already in the field gets sent.
@@ -502,6 +520,7 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun handleState(state: SpeechEngine.State) {
         if (state == SpeechEngine.State.LISTENING) {
             voiceListening = true
+            waveformView?.listening = true
             voiceStatus?.text = "در حال گوش‌دادن…"
             voiceMicButton?.text = "⏹"
         }
@@ -518,6 +537,7 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun onVoiceMicPressed() {
         if (voiceListening) {
             engine?.stopListening()
+            waveformView?.listening = false
             voiceStatus?.text = "در حال پردازش…"
             return
         }
@@ -639,12 +659,13 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     // ------------------------------------------------------ view builders
 
-    private fun keyboardRoot(): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        layoutDirection = View.LAYOUT_DIRECTION_RTL
-        setBackgroundColor(palette.background)
-        setPadding(dp(4), dp(6), dp(4), dp(6))
-    }
+    private fun keyboardRoot(bg: Int = palette.background): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setBackgroundColor(bg)
+            setPadding(dp(4), dp(6), dp(4), dp(6))
+        }
 
     private fun rowLayout(heightDp: Int = KEY_HEIGHT_DP): LinearLayout =
         LinearLayout(this).apply {
@@ -659,19 +680,21 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     private fun iconKey(label: String, onClick: () -> Unit): Button =
         keyButton(label, smallLabel = false, special = true, flat = true, onClick = onClick)
+            .apply { setTextColor(palette.statusText) }
 
     private fun actionKey(
         label: String,
         smallLabel: Boolean = false,
         special: Boolean = false,
         accent: Boolean = false,
+        alt: Boolean = false,
         onClick: () -> Unit
-    ): Button = keyButton(label, smallLabel, special, accent, flat = false, onClick = onClick)
+    ): Button = keyButton(label, smallLabel, special, accent, flat = false, alt = alt, onClick = onClick)
 
-    /** Borderless Gboard-style key face: flat color, 6dp corners, NO stroke (v0.4.1). */
+    /** Borderless One UI key face: flat color, 10dp corners, NO stroke (v0.6). */
     private fun keyBackground(color: Int): GradientDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
-        cornerRadius = dp(6).toFloat()
+        cornerRadius = dp(10).toFloat()
         setColor(color)
     }
 
@@ -681,6 +704,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         special: Boolean = false,
         accent: Boolean = false,
         flat: Boolean = false,
+        alt: Boolean = false,
         onClick: () -> Unit
     ): Button = Button(this).apply {
         text = label
@@ -708,6 +732,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         background = when {
             accent -> keyBackground(palette.accent)
             flat -> null // toolbar icons sit directly on the surface
+            alt -> keyBackground(palette.altKey)
             special -> keyBackground(palette.specialKey)
             else -> keyBackground(palette.key)
         }
@@ -725,43 +750,56 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     private companion object {
-        const val KEY_HEIGHT_DP = 48
-        const val TOOLBAR_HEIGHT_DP = 42
-        const val BOTTOM_ROW_HEIGHT_DP = 56
+        // One UI geometry (one_ui_2): letter/bottom rows 44dp,
+        // number row 36dp, slim toolbar.
+        const val KEY_HEIGHT_DP = 44
+        const val NUMBER_ROW_HEIGHT_DP = 36
+        const val TOOLBAR_HEIGHT_DP = 36
+        const val BOTTOM_ROW_HEIGHT_DP = 48
         const val SPACE_LABEL = "فارسی"
     }
 }
 
-/** Flat Gboard-style colors for the IME — deliberately NOT the Aurora glass theme. */
+/**
+ * Samsung One UI colors for the IME (v0.6) — tokens extracted from
+ * the Stitch one_ui_2 (light) / one_ui_4 (dark) designs:
+ * board #F3F3F3 / #1A1C1C, keys #FFFFFF / #2F3131, accent
+ * (primary-container) #2196F3, text #1A1C1C / #F1F1F1, secondary
+ * text #404752 / #BFC7D4. Flat, borderless, no glass.
+ */
 private data class GboardPalette(
     val background: Int,
     val key: Int,
     val keyBorder: Int,
     val specialKey: Int,
+    val altBackground: Int,
+    val altKey: Int,
     val onSurface: Int,
     val statusText: Int,
     val accent: Int
 ) {
     companion object {
-        // v0.4.1 Gboard match: light-gray board, white borderless
-        // keys, gray-tinted special keys.
         val Light = GboardPalette(
-            background = Color.parseColor("#F0F1F3"),
+            background = Color.parseColor("#F3F3F3"),
             key = Color.parseColor("#FFFFFF"),
             keyBorder = Color.TRANSPARENT,
-            specialKey = Color.parseColor("#D8DBDF"),
-            onSurface = Color.parseColor("#202124"),
-            statusText = Color.parseColor("#5F6368"),
-            accent = Color.parseColor("#1A73E8")
+            specialKey = Color.parseColor("#FFFFFF"),
+            altBackground = Color.parseColor("#EEEEEE"),
+            altKey = Color.parseColor("#E8E8E8"),
+            onSurface = Color.parseColor("#1A1C1C"),
+            statusText = Color.parseColor("#404752"),
+            accent = Color.parseColor("#2196F3")
         )
         val Dark = GboardPalette(
-            background = Color.parseColor("#202124"),
-            key = Color.parseColor("#3C4043"),
+            background = Color.parseColor("#1A1C1C"),
+            key = Color.parseColor("#2F3131"),
             keyBorder = Color.TRANSPARENT,
-            specialKey = Color.parseColor("#2E3134"),
-            onSurface = Color.parseColor("#E8EAED"),
-            statusText = Color.parseColor("#9AA0A6"),
-            accent = Color.parseColor("#1A73E8")
+            specialKey = Color.parseColor("#2F3131"),
+            altBackground = Color.parseColor("#1A1C1C"),
+            altKey = Color.parseColor("#2F3131"),
+            onSurface = Color.parseColor("#F1F1F1"),
+            statusText = Color.parseColor("#BFC7D4"),
+            accent = Color.parseColor("#2196F3")
         )
     }
 }
