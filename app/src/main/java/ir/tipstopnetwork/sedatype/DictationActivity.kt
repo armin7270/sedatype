@@ -174,14 +174,29 @@ class DictationActivity : Activity() {
         }
         refreshModeLabel()
         e.startListening(object : SpeechEngine.Listener {
+            var polishApplied = false
             override fun onPartialResult(text: String) {
                 runOnUiThread { transcript.text = text }
+            }
+            override fun onPolishingChanged(polishing: Boolean, applied: Boolean) {
+                runOnUiThread {
+                    if (polishing) {
+                        statusLabel.text = "در حال پالایش ابری…"
+                    } else {
+                        polishApplied = applied
+                    }
+                }
             }
             override fun onFinalResult(text: String) {
                 runOnUiThread {
                     listening = false
                     transcript.text = text
-                    statusLabel.text = "تمام شد ✅ — می‌توانید کپی کنید یا دوباره تلاش کنید"
+                    statusLabel.text = if (polishApplied) {
+                        "تمام شد ✅ (پالایش شد ✓) — می‌توانید کپی کنید یا دوباره تلاش کنید"
+                    } else {
+                        "تمام شد ✅ — می‌توانید کپی کنید یا دوباره تلاش کنید"
+                    }
+                    polishApplied = false
                     micButton.text = "🎤  شروع دیکته"
                 }
             }
