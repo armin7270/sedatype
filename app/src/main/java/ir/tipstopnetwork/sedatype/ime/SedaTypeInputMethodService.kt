@@ -141,7 +141,7 @@ class SedaTypeInputMethodService : InputMethodService() {
                 text = speechModeLabel(mode)
                 textSize = 13f
                 isAllCaps = false
-                singleLine = true
+                setSingleLine(true)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 setTextColor(
@@ -338,7 +338,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             // Uniform, single-line keys — the v0.2 layout fix.
             textSize = if (smallLabel) 12.5f else 17f
             isAllCaps = false
-            singleLine = true
+            setSingleLine(true)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             includeFontPadding = false
