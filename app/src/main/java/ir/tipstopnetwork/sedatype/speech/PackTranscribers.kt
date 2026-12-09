@@ -78,6 +78,7 @@ object PackTranscribers {
     // ------------------------------------------------------------ sherpa-onnx
 
     private fun sherpaOffline(context: Context, def: PackDef, samples: FloatArray): String {
+        val firstLoad = !sherpaOfflineCache.containsKey(def.id)
         val recognizer = sherpaOfflineCache.getOrPut(def.id) {
             val dir = Packs.dir(context, def)
             val config = OfflineRecognizerConfig(
@@ -97,6 +98,10 @@ object PackTranscribers {
             )
             OfflineRecognizer(null, config)
         }
+        if (firstLoad) {
+            ErrLog.log(context, "engine", "بارگذاری مدل sherpa-offline: ${def.id}")
+            ExitInfo.logMemory(context, "بعد از بارگذاری ${def.id}")
+        }
         val stream = recognizer.createStream()
         try {
             stream.acceptWaveform(samples, 16000)
@@ -108,6 +113,7 @@ object PackTranscribers {
     }
 
     private fun sherpaOnline(context: Context, def: PackDef, samples: FloatArray): String {
+        val firstLoad = !sherpaOnlineCache.containsKey(def.id)
         val recognizer = sherpaOnlineCache.getOrPut(def.id) {
             val dir = Packs.dir(context, def)
             val config = OnlineRecognizerConfig(
@@ -127,6 +133,10 @@ object PackTranscribers {
                 enableEndpoint = true
             )
             OnlineRecognizer(null, config)
+        }
+        if (firstLoad) {
+            ErrLog.log(context, "engine", "بارگذاری مدل sherpa-online: ${def.id}")
+            ExitInfo.logMemory(context, "بعد از بارگذاری ${def.id}")
         }
         val stream = recognizer.createStream()
         try {
@@ -157,6 +167,8 @@ object PackTranscribers {
             ctx = WhisperNative.nativeInit(key)
             if (ctx == 0L) return null
             whisperCtxCache[key] = ctx
+            ErrLog.log(context, "engine", "بارگذاری مدل whisper: ${def.id}")
+            ExitInfo.logMemory(context, "بعد از بارگذاری ${def.id}")
         }
         // whisper's window is 30 s; longer utterances are chunked at
         // fixed 30 s boundaries (silence-exact chunking is a future
@@ -186,6 +198,8 @@ object PackTranscribers {
             runCatching { voskModel?.close() }
             voskModel = org.vosk.Model(path)
             voskModelPath = path
+            ErrLog.log(context, "engine", "بارگذاری مدل vosk")
+            ExitInfo.logMemory(context, "بعد از بارگذاری vosk")
         }
         val model = voskModel ?: return null
         val recognizer = org.vosk.Recognizer(model, 16000.0f)
