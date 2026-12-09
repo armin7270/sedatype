@@ -56,6 +56,9 @@ class MainActivity : Activity() {
     private class PackViews(val status: TextView, val download: Button, val delete: Button, val select: Button)
     private val packViews = HashMap<String, PackViews>()
 
+    /** Persistent per-row download errors (survive refreshAll until the next attempt). */
+    private val packErrors = HashMap<String, String>()
+
     @Volatile private var downloading = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -253,7 +256,7 @@ class MainActivity : Activity() {
         ).apply { topMargin = dp(8) })
 
         root.addView(TextView(this).apply {
-            text = "نسخه ۰٫۴ — هفت پک آفلاین قابل دانلود + حالت ترکیبی موتورها؛ " +
+            text = "نسخه ۰٫۴٫۱ — هفت پک آفلاین قابل دانلود + حالت ترکیبی موتورها؛ " +
                 "صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(palette.outline)
@@ -285,7 +288,7 @@ class MainActivity : Activity() {
             setTextColor(palette.onSurface)
         })
         box.addView(TextView(this).apply {
-            val mb = def.totalBytes / (1024.0 * 1024.0)
+            val mb = def.shownBytes / (1024.0 * 1024.0)
             text = "موتور: ${def.familyFa} — حجم: %.0f مگابایت — مجوز: ${def.licenseFa}\n${def.noteFa}".format(mb)
             textSize = 11.5f
             setTextColor(palette.onSurfaceVariant)
@@ -308,6 +311,7 @@ class MainActivity : Activity() {
         val dl = pillButton("دانلود") { startPackDownload(def) }
         val del = pillButton("حذف") {
             Packs.delete(this@MainActivity, def)
+            packErrors.remove(def.id)
             refreshAll()
             Toast.makeText(this@MainActivity, "پک حذف شد", Toast.LENGTH_SHORT).show()
         }
@@ -369,16 +373,31 @@ class MainActivity : Activity() {
     // --------------------------------------------------------- actions
 
     private fun startPackDownload(def: PackDef) {
-        if (downloading) return
+        if (downloading) {
+            // v0.4.1: never fail silently — the user must KNOW a
+            // download is already running.
+            Toast.makeText(
+                this, "در حال دانلود پک دیگری است — صبر کنید تا تمام شود",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
         downloading = true
+        packErrors.remove(def.id)
         packProgress.visibility = View.VISIBLE
         packPercent.visibility = View.VISIBLE
         packProgress.progress = 0
+        // Per-row live status + lock the other rows' buttons.
+        val rowStatus = packViews[def.id]?.status
+        rowStatus?.setTextColor(palette.tertiary)
+        rowStatus?.text = "در حال دانلود… ۰٪"
+        for ((id, v) in packViews) if (id != def.id) v.download.isEnabled = false
         Thread {
             val result = Packs.download(this, def) { pct ->
                 runOnUiThread {
                     packProgress.progress = pct
                     packPercent.text = "در حال دانلود «${def.nameFa}»… $pct٪"
+                    rowStatus?.text = "در حال دانلود… $pct٪"
                 }
             }
             runOnUiThread {
@@ -390,6 +409,9 @@ class MainActivity : Activity() {
                         Toast.makeText(this, "پک «${def.nameFa}» آماده است ✅", Toast.LENGTH_LONG).show()
                     },
                     onFailure = { e ->
+                        // Persistent red error ON THE ROW, not just a toast.
+                        packErrors[def.id] =
+                            "دانلود ناموفق: ${e.message} — برای تلاش دوباره دکمه دانلود را بزنید"
                         Toast.makeText(this, "دانلود ناموفق: ${e.message}", Toast.LENGTH_LONG).show()
                     }
                 )
@@ -438,11 +460,21 @@ class MainActivity : Activity() {
             val ready = Packs.isReady(this, def)
             if (ready) readyCount++
             val active = def.id == activeId
-            setStatus(
-                v.status, ready,
-                if (active) "دانلود شده ✅ — موتور آفلاین فعال" else "دانلود شده ✅",
-                "دانلود نشده"
-            )
+            val err = packErrors[def.id]
+            if (!ready && err != null && !downloading) {
+                v.status.text = err
+                v.status.setTextColor(android.graphics.Color.parseColor("#B3261E"))
+            } else {
+                setStatus(
+                    v.status, ready,
+                    when {
+                        active -> "دانلود شده ✅ — موتور آفلاین فعال"
+                        Packs.usedMirror(def.id) -> "دانلود شده ✅ (آینه)"
+                        else -> "دانلود شده ✅"
+                    },
+                    "دانلود نشده"
+                )
+            }
             v.download.text = if (ready) "دانلود مجدد" else "دانلود"
             v.download.isEnabled = !downloading
             v.delete.visibility = if (ready) View.VISIBLE else View.GONE
