@@ -1,46 +1,70 @@
 package ir.tipstopnetwork.sedatype.speech
 
+import android.annotation.SuppressLint
+import android.content.Context
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.content.Intent
+import org.json.JSONArray
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** Which recognizer the user wants. Persisted via [SpeechSettings]. */
+enum class SpeechMode { AUTO, OFFLINE, ONLINE }
+
+fun speechModeLabel(mode: SpeechMode): String = when (mode) {
+    SpeechMode.AUTO -> "خودکار"
+    SpeechMode.OFFLINE -> "آفلاین"
+    SpeechMode.ONLINE -> "آنلاین"
+}
+
+object SpeechSettings {
+    private const val PREFS = "sedatype_speech"
+    private const val KEY_MODE = "mode"
+
+    fun getMode(context: Context): SpeechMode {
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_MODE, SpeechMode.AUTO.name)
+        return runCatching { SpeechMode.valueOf(raw!!) }.getOrDefault(SpeechMode.AUTO)
+    }
+
+    fun setMode(context: Context, mode: SpeechMode) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_MODE, mode.name).apply()
+    }
+}
+
 /**
- * Clean seam between the keyboard UI and the (future) offline speech engine.
+ * Seam between the UI (app screens + IME voice panel) and a recognizer.
  *
- * Planned implementation (v0.2): Telegram's **tinyasr** (GPL-3.0) with the
- * `en-fa` model (~28.7 MB, FA WER 5.87% on FLEURS). Because tinyasr is
- * GPL-3.0, its code/model integration must stay isolated behind this
- * interface so the licensing boundary is obvious in the source tree.
- *
- * v0.1 ships only [PlaceholderSpeechEngine]: it never records audio and
- * never pretends to recognize speech.
+ * v0.2 implementations:
+ *  - [TinyAsrSpeechEngine]  — offline, on-device (tinyasr en-fa, GPL-3.0)
+ *  - [OnlineSpeechEngine]   — Android system SpeechRecognizer (fa-IR)
+ *  - [ModeSpeechEngine]     — mode-aware delegate used by all UI code
  */
 interface SpeechEngine {
 
-    enum class State {
-        /** Model not downloaded yet (expected state throughout v0.1). */
-        MODEL_MISSING,
-
-        /** Model present on device, engine ready to listen. */
-        READY,
-
-        /** Actively capturing + decoding audio. */
-        LISTENING,
-
-        /** Engine failed to initialize; [SpeechEngine.lastError] has detail. */
-        ERROR
-    }
+    enum class State { MODEL_MISSING, READY, LISTENING, ERROR, UNAVAILABLE }
 
     val state: State
     val lastError: String?
 
-    /** True once the Persian offline model (~29 MB) is present on device. */
+    /** True once the Persian offline model is present on device. */
     fun isModelDownloaded(): Boolean
 
-    /**
-     * Start listening. Implementations must deliver partial/final results
-     * through [listener]. The placeholder implementation does nothing and
-     * reports [State.MODEL_MISSING].
-     */
     fun startListening(listener: Listener)
-
     fun stopListening()
+    fun release()
 
     interface Listener {
         fun onPartialResult(text: String)
@@ -50,21 +74,439 @@ interface SpeechEngine {
     }
 }
 
-/** v0.1 placeholder — honest "not ready yet", no fake recognition. */
-class PlaceholderSpeechEngine : SpeechEngine {
+// =====================================================================
+// Offline engine — tinyasr
+// =====================================================================
 
-    override val state: SpeechEngine.State = SpeechEngine.State.MODEL_MISSING
-    override val lastError: String? = null
+class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
 
-    override fun isModelDownloaded(): Boolean = false
+    private val appContext = context.applicationContext
+    private val worker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "SedaType-ASR").apply { priority = Thread.MAX_PRIORITY }
+    }
+
+    @Volatile override var state: SpeechEngine.State =
+        if (ModelStore.isDownloaded(appContext)) SpeechEngine.State.READY
+        else SpeechEngine.State.MODEL_MISSING
+        private set
+    @Volatile override var lastError: String? = null
+        private set
+
+    @Volatile private var modelPtr: Long = 0L
+    @Volatile private var sessionPtr: Long = 0L
+    private val listening = AtomicBoolean(false)
+    @Volatile private var listener: SpeechEngine.Listener? = null
+    @Volatile private var pinnedBigCores = 0
+
+    override fun isModelDownloaded(): Boolean = ModelStore.isDownloaded(appContext)
 
     override fun startListening(listener: SpeechEngine.Listener) {
-        // No audio is captured in v0.1. Report the real state so the UI can
-        // show its "به‌زودی" (coming soon) message instead of faking a result.
-        listener.onStateChanged(SpeechEngine.State.MODEL_MISSING)
+        this.listener = listener
+        if (!isModelDownloaded()) {
+            state = SpeechEngine.State.MODEL_MISSING
+            listener.onStateChanged(state)
+            listener.onError("پکیج زبان فارسی دانلود نشده است")
+            return
+        }
+        if (!listening.compareAndSet(false, true)) return
+        worker.execute { runSession() }
+    }
+
+    @SuppressLint("MissingPermission") // caller checks RECORD_AUDIO first
+    private fun runSession() {
+        var recorder: AudioRecord? = null
+        try {
+            if (!ensureModelLoaded()) {
+                listening.set(false)
+                return
+            }
+            val sp = TinyAsrNative.nativeSessionNew(modelPtr, "fa,en", "fa", 4)
+            if (sp == 0L) {
+                fail("شروع نشست تشخیص گفتار ممکن نشد")
+                listening.set(false)
+                return
+            }
+            sessionPtr = sp
+
+            val sampleRate = 16000
+            val minBuf = AudioRecord.getMinBufferSize(
+                sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+            )
+            if (minBuf <= 0) {
+                fail("بافر میکروفون در دسترس نیست")
+                cleanupSession()
+                listening.set(false)
+                return
+            }
+            val rec = AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                sampleRate, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                maxOf(minBuf * 2, sampleRate)
+            )
+            recorder = rec
+            if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                fail("میکروفون در دسترس نیست")
+                rec.release()
+                recorder = null
+                cleanupSession()
+                listening.set(false)
+                return
+            }
+
+            state = SpeechEngine.State.LISTENING
+            listener?.onStateChanged(state)
+
+            val committed = StringBuilder()
+            var lastPartial = ""
+            val chunk = 1600 // 100 ms @ 16 kHz
+            val shortBuf = ShortArray(chunk)
+            val floatBuf = FloatArray(chunk)
+
+            rec.startRecording()
+            while (listening.get()) {
+                val read = rec.read(shortBuf, 0, shortBuf.size)
+                if (read > 0) {
+                    for (i in 0 until read) floatBuf[i] = shortBuf[i] / 32768.0f
+                    val events = TinyAsrNative.nativeSessionPush(sp, floatBuf, read)
+                    if (events != null && events.isNotEmpty()) {
+                        lastPartial = dispatch(events, committed, lastPartial)
+                        listener?.onPartialResult(joinDisplay(committed, lastPartial))
+                    }
+                } else if (read < 0) {
+                    break
+                }
+            }
+            try { rec.stop() } catch (_: Exception) {}
+            rec.release(); recorder = null
+
+            val finalEvents = TinyAsrNative.nativeSessionFinish(sp)
+            if (finalEvents != null && finalEvents.isNotEmpty()) {
+                lastPartial = dispatch(finalEvents, committed, lastPartial)
+            }
+            cleanupSession()
+
+            val finalText = committed.toString().trim()
+                .ifEmpty { lastPartial.trim() }
+            state = SpeechEngine.State.READY
+            listener?.onStateChanged(state)
+            if (finalText.isEmpty()) {
+                listener?.onError("صدایی تشخیص داده نشد — دوباره تلاش کنید")
+            } else {
+                listener?.onFinalResult(finalText)
+            }
+        } catch (e: SecurityException) {
+            fail("مجوز میکروفون داده نشده است")
+        } catch (e: Exception) {
+            fail(e.message ?: "خطای موتور گفتار")
+        } finally {
+            try { recorder?.release() } catch (_: Exception) {}
+            cleanupSession()
+            listening.set(false)
+        }
+    }
+
+    private fun ensureModelLoaded(): Boolean {
+        if (modelPtr != 0L) return true
+        if (pinnedBigCores == 0) {
+            pinnedBigCores = runCatching { TinyAsrNative.nativePinToBigCores() }.getOrDefault(0)
+        }
+        val threads = when {
+            pinnedBigCores in 1..4 -> pinnedBigCores
+            pinnedBigCores > 4 -> 4
+            else -> 2
+        }
+        val errOut = arrayOfNulls<String>(1)
+        val ptr = TinyAsrNative.nativeLoadFromFiles(
+            ModelStore.modelFile(appContext).absolutePath,
+            ModelStore.vadFile(appContext).absolutePath,
+            threads, errOut
+        )
+        if (ptr == 0L) {
+            fail(errOut[0] ?: "بارگذاری مدل فارسی ناموفق بود")
+            return false
+        }
+        modelPtr = ptr
+        return true
+    }
+
+    /** Applies one JSON event array; returns the new partial text. */
+    private fun dispatch(bytes: ByteArray, committed: StringBuilder, prevPartial: String): String {
+        var partial = prevPartial
+        val json = String(bytes, StandardCharsets.UTF_8).trim()
+        if (json.isEmpty() || json == "[]") return partial
+        try {
+            val arr = JSONArray(json)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                when (obj.optString("type")) {
+                    "commit" -> {
+                        val text = joinWords(obj.optJSONArray("words"))
+                        if (text.isNotEmpty()) {
+                            if (committed.isNotEmpty() && !committed.endsWith(" ")) committed.append(' ')
+                            committed.append(text)
+                        }
+                        partial = ""
+                    }
+                    "replace" -> {
+                        val text = joinWords(obj.optJSONArray("words"))
+                        committed.setLength(0)
+                        committed.append(text)
+                        partial = ""
+                    }
+                    "partial" -> {
+                        val open = joinWords(obj.optJSONArray("open"))
+                        val tail = joinWords(obj.optJSONArray("tail"))
+                        partial = listOf(open, tail).filter { it.isNotEmpty() }.joinToString(" ")
+                    }
+                }
+            }
+        } catch (_: Exception) { /* malformed event chunk: ignore */ }
+        return partial
+    }
+
+    private fun joinDisplay(committed: StringBuilder, partial: String): String {
+        val c = committed.toString().trim()
+        return when {
+            c.isEmpty() -> partial
+            partial.isEmpty() -> c
+            else -> "$c $partial"
+        }
+    }
+
+    private fun joinWords(words: JSONArray?): String {
+        if (words == null || words.length() == 0) return ""
+        val sb = StringBuilder()
+        for (i in 0 until words.length()) {
+            val w = words.optJSONObject(i)?.optString("text")?.trim().orEmpty()
+            if (w.isEmpty()) continue
+            if (sb.isNotEmpty() && !isLeadingPunct(w)) sb.append(' ')
+            sb.append(w)
+        }
+        return sb.toString()
+    }
+
+    private fun isLeadingPunct(w: String): Boolean =
+        w.length == 1 && w[0] in ".,!?؟،؛:;"
+
+    private fun cleanupSession() {
+        if (sessionPtr != 0L) {
+            runCatching { TinyAsrNative.nativeSessionFree(sessionPtr) }
+            sessionPtr = 0L
+        }
+    }
+
+    private fun fail(message: String) {
+        lastError = message
+        state = SpeechEngine.State.ERROR
+        listener?.onStateChanged(state)
+        listener?.onError(message)
     }
 
     override fun stopListening() {
-        // Nothing to stop.
+        listening.set(false)
+    }
+
+    override fun release() {
+        stopListening()
+        worker.execute {
+            cleanupSession()
+            if (modelPtr != 0L) {
+                runCatching { TinyAsrNative.nativeFreeModel(modelPtr) }
+                modelPtr = 0L
+            }
+        }
+        worker.shutdown()
+    }
+}
+
+// =====================================================================
+// Online engine — Android system SpeechRecognizer (fa-IR)
+// =====================================================================
+
+class OnlineSpeechEngine(context: Context) : SpeechEngine {
+
+    private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    override var state: SpeechEngine.State =
+        if (isAvailable()) SpeechEngine.State.READY else SpeechEngine.State.UNAVAILABLE
+        private set
+    override var lastError: String? = null
+        private set
+
+    private var recognizer: SpeechRecognizer? = null
+    @Volatile private var listener: SpeechEngine.Listener? = null
+    @Volatile private var gotResult = false
+
+    fun isAvailable(): Boolean =
+        runCatching { SpeechRecognizer.isRecognitionAvailable(appContext) }.getOrDefault(false)
+
+    override fun isModelDownloaded(): Boolean = ModelStore.isDownloaded(appContext)
+
+    override fun startListening(listener: SpeechEngine.Listener) {
+        this.listener = listener
+        if (!isAvailable()) {
+            state = SpeechEngine.State.UNAVAILABLE
+            listener.onStateChanged(state)
+            listener.onError("تشخیص گفتار آنلاین سیستم روی این دستگاه در دسترس نیست")
+            return
+        }
+        mainHandler.post {
+            try {
+                destroyRecognizer()
+                gotResult = false
+                recognizer = SpeechRecognizer.createSpeechRecognizer(appContext).apply {
+                    setRecognitionListener(recognitionListener)
+                    startListening(recognizerIntent())
+                }
+                state = SpeechEngine.State.LISTENING
+                listener.onStateChanged(state)
+            } catch (e: Exception) {
+                fail(e.message ?: "شروع تشخیص آنلاین ممکن نشد")
+            }
+        }
+    }
+
+    private fun recognizerIntent(): Intent =
+        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(
+                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+            )
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "fa-IR")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
+        }
+
+    private val recognitionListener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {}
+        override fun onBeginningOfSpeech() {}
+        override fun onRmsChanged(rmsdB: Float) {}
+        override fun onBufferReceived(buffer: ByteArray?) {}
+        override fun onEndOfSpeech() {}
+        override fun onPartialResults(partialResults: Bundle?) {
+            firstText(partialResults)?.let { listener?.onPartialResult(it) }
+        }
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+        override fun onResults(results: Bundle?) {
+            gotResult = true
+            state = SpeechEngine.State.READY
+            listener?.onStateChanged(state)
+            val text = firstText(results)
+            if (text.isNullOrBlank()) {
+                listener?.onError("صدایی تشخیص داده نشد — دوباره تلاش کنید")
+            } else {
+                listener?.onFinalResult(text)
+            }
+        }
+        override fun onError(error: Int) {
+            if (gotResult) return
+            fail(
+                when (error) {
+                    SpeechRecognizer.ERROR_NO_MATCH,
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+                        "صدایی تشخیص داده نشد — دوباره تلاش کنید"
+                    SpeechRecognizer.ERROR_NETWORK,
+                    SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                        "خطای شبکه — اتصال اینترنت را بررسی کنید"
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                        "مجوز میکروفون داده نشده است"
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
+                        "سرویس گفتار مشغول است — چند لحظه دیگر تلاش کنید"
+                    SpeechRecognizer.ERROR_AUDIO -> "خطای ضبط صدا"
+                    else -> "خطای تشخیص گفتار سیستم (کد $error)"
+                }
+            )
+        }
+    }
+
+    private fun firstText(bundle: Bundle?): String? =
+        bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+
+    private fun fail(message: String) {
+        lastError = message
+        state = SpeechEngine.State.ERROR
+        listener?.onStateChanged(state)
+        listener?.onError(message)
+    }
+
+    private fun destroyRecognizer() {
+        try { recognizer?.destroy() } catch (_: Exception) {}
+        recognizer = null
+    }
+
+    override fun stopListening() {
+        mainHandler.post {
+            try { recognizer?.stopListening() } catch (_: Exception) {}
+        }
+    }
+
+    override fun release() {
+        mainHandler.post { destroyRecognizer() }
+    }
+}
+
+// =====================================================================
+// Mode-aware delegate — the only engine UI code talks to
+// =====================================================================
+
+class ModeSpeechEngine(context: Context) : SpeechEngine {
+
+    private val appContext = context.applicationContext
+    private val offline by lazy { TinyAsrSpeechEngine(appContext) }
+    private val online by lazy { OnlineSpeechEngine(appContext) }
+
+    @Volatile private var active: SpeechEngine? = null
+
+    override val state: SpeechEngine.State
+        get() = active?.state ?: SpeechEngine.State.READY
+    override val lastError: String?
+        get() = active?.lastError
+
+    /** The engine a new listening session would actually use right now. */
+    fun effectiveMode(): SpeechMode = when (SpeechSettings.getMode(appContext)) {
+        SpeechMode.OFFLINE -> SpeechMode.OFFLINE
+        SpeechMode.ONLINE -> SpeechMode.ONLINE
+        SpeechMode.AUTO -> when {
+            ModelStore.isDownloaded(appContext) -> SpeechMode.OFFLINE
+            online.isAvailable() && isNetworkUp() -> SpeechMode.ONLINE
+            else -> SpeechMode.OFFLINE
+        }
+    }
+
+    fun effectiveModeLabel(): String = when (effectiveMode()) {
+        SpeechMode.OFFLINE -> "آفلاین — روی دستگاه (tinyasr)"
+        SpeechMode.ONLINE -> "آنلاین — تشخیص گفتار سیستم"
+        SpeechMode.AUTO -> "خودکار"
+    }
+
+    fun isOnlineAvailable(): Boolean = online.isAvailable()
+
+    private fun isNetworkUp(): Boolean {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    override fun isModelDownloaded(): Boolean = ModelStore.isDownloaded(appContext)
+
+    override fun startListening(listener: SpeechEngine.Listener) {
+        val delegate: SpeechEngine = when (effectiveMode()) {
+            SpeechMode.OFFLINE -> offline
+            else -> online
+        }
+        active = delegate
+        delegate.startListening(listener)
+    }
+
+    override fun stopListening() {
+        active?.stopListening()
+    }
+
+    override fun release() {
+        runCatching { offline.release() }
+        runCatching { online.release() }
     }
 }
