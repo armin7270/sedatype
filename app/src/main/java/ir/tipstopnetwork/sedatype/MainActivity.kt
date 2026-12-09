@@ -34,6 +34,7 @@ import ir.tipstopnetwork.sedatype.speech.Packs
 import ir.tipstopnetwork.sedatype.speech.SpeechMode
 import ir.tipstopnetwork.sedatype.speech.SpeechSettings
 import ir.tipstopnetwork.sedatype.speech.speechModeLabel
+import ir.tipstopnetwork.sedatype.update.UpdateChecker
 import ir.tipstopnetwork.sedatype.theme.AuroraColors
 import ir.tipstopnetwork.sedatype.theme.AuroraPalette
 
@@ -94,6 +95,8 @@ class MainActivity : Activity() {
         // v0.7 forensics: why did the previous process die?
         ExitInfo.recordPreviousExits(this)
         buildUi()
+        // v0.9: silent update check, at most once per app start.
+        UpdateChecker.checkOnStart(this)
     }
 
     override fun onResume() {
@@ -392,6 +395,12 @@ class MainActivity : Activity() {
         root.addView(dictation, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(64)
         ).apply { topMargin = dp(8) })
+
+        root.addView(pillButton("بررسی به‌روزرسانی") { UpdateChecker.checkManual(this) },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) })
 
         root.addView(TextView(this).apply {
             text = "نسخه ۰٫۹ — هفت پک آفلاین قابل دانلود با دیکته زنده و درجا؛ " +
