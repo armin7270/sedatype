@@ -15,7 +15,6 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.ExtractedTextRequest
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -50,7 +49,7 @@ import ir.tipstopnetwork.sedatype.speech.SpeechMode
  * commit the final text and AUTOMATICALLY return to the text
  * keyboard (sending is then the text keyboard's Enter, as usual).
  * The two big «ارسال»/«بازگشت» buttons are GONE (user feedback:
- * confusing). One small secondary button remains: «🗑 حذف» deletes
+ * confusing). One small secondary control remains: «⌫ پاک‌کردن» deletes
  * exactly the text dictated during THIS panel visit — tracked in
  * [sessionText] — and nothing that existed before the panel opened.
  * Tapping 🎤 opens the panel AND starts listening automatically
@@ -58,7 +57,8 @@ import ir.tipstopnetwork.sedatype.speech.SpeechMode
  *
  * v0.8: dictation STREAMS live for tinyasr, sherpa and Vosk packs
  * (partials appear while speaking), and ⌫ supports Gboard-style
- * hold-to-delete: accelerating repeats → word deletes → full wipe.
+ * hold-to-delete: accelerating repeats → word deletes, progressively
+ * (never a bulk wipe — the delete-all stage was removed in v0.9.1).
  */
 class SedaTypeInputMethodService : InputMethodService() {
 
@@ -87,7 +87,7 @@ class SedaTypeInputMethodService : InputMethodService() {
     @Volatile private var voiceGeneration = 0
     // Every character committed to the editor since the voice panel
     // opened (accumulated across endpoint segments and repeated
-    // dictations within one panel visit). The «🗑 حذف» button
+    // dictations within one panel visit). The «⌫ پاک‌کردن» control
     // deletes exactly this text — verified against the editor —
     // and never anything typed before the panel opened. Main
     // thread only (all mutations happen in posted callbacks).
@@ -95,14 +95,24 @@ class SedaTypeInputMethodService : InputMethodService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var enterButton: Button? = null
 
-    // Gboard-style hold-to-delete (v0.8): tap = 1 char; hold =
-    // accelerating char repeats → word deletes → full clear.
-    // One shared controller; only one ⌫ is visible at a time.
+    // Gboard-style hold-to-delete: tap = 1 char; hold =
+    // accelerating char repeats → word-by-word, for as long as
+    // held. NO delete-all stage (removed in v0.9.1 at the user's
+    // explicit request). One shared controller for the ⌫ keys.
     private val backspaceRepeater = BackspaceRepeater(
         mainHandler,
         onDeleteChar = { deleteOneChar() },
-        onDeleteWord = { deletePrevWord() },
-        onDeleteAll = { deleteAllText() }
+        onDeleteWord = { deletePrevWord() }
+    )
+
+    // The voice panel's word-delete control reuses the same staged
+    // repeater, but EVERY stage deletes one word of the session's
+    // dictated text (v0.9.1): tap = last word, hold = word after
+    // word, never more, never text from before the panel opened.
+    private val voiceDeleteRepeater = BackspaceRepeater(
+        mainHandler,
+        onDeleteChar = { deleteSessionWord() },
+        onDeleteWord = { deleteSessionWord() }
     )
 
     // The view most recently handed to setInputView (v0.7). Tracked
@@ -159,6 +169,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         ErrLog.log(this, "ime", "onDestroy")
         updateKeepScreenOn(false)
         backspaceRepeater.stop()
+        voiceDeleteRepeater.stop()
         engine?.release()
         engine = null
         super.onDestroy()
@@ -207,6 +218,7 @@ class SedaTypeInputMethodService : InputMethodService() {
     override fun onFinishInputView(finishingInput: Boolean) {
         updateKeepScreenOn(false)
         backspaceRepeater.stop()
+        voiceDeleteRepeater.stop()
         if (voiceListening) engine?.stopListening()
         voiceListening = false
         stopRequested = false
@@ -470,8 +482,9 @@ class SedaTypeInputMethodService : InputMethodService() {
         // one_ui_5 layout, v0.9.1 single-action: recognized-text
         // area on top, waveform bars, ONE huge blue mic circle
         // (tap = listen, tap again = stop + commit + back to the
-        // text keyboard), and ONE small «🗑 حذف» button that wipes
-        // this session's dictated text. No «ارسال», no «بازگشت».
+        // text keyboard), and ONE small «⌫ پاک‌کردن» control that
+        // deletes this session's dictated text WORD BY WORD.
+        // No «ارسال», no «بازگشت».
         val root = keyboardRoot()
         root.setPadding(dp(12), dp(16), dp(12), dp(12))
 
@@ -508,18 +521,21 @@ class SedaTypeInputMethodService : InputMethodService() {
             bottomMargin = dp(16)
         })
 
-        // The single secondary control: small, quiet, full-width.
+        // The single secondary control: small and quiet. Tap =
+        // delete the session's last dictated word; hold = repeat
+        // word-by-word (staged repeater, attached below — it
+        // replaces the click listener by design).
         val bottom = rowLayout(40)
-        bottom.addView(actionKey("🗑 حذف", special = true) {
-            onDeleteSessionDictation()
-        }, weight = 1f)
+        val del = actionKey("⌫ پاک‌کردن", special = true) {}
+        voiceDeleteRepeater.attachTo(del)
+        bottom.addView(del, weight = 1f)
         root.addView(bottom)
         return root
     }
 
     /** Opens the voice panel and starts listening right away. */
     private fun openVoicePanel() {
-        // A new panel visit = a new dictation session: the 🗑
+        // A new panel visit = a new dictation session: the ⌫
         // button must only ever reach text dictated from NOW on.
         sessionText.setLength(0)
         stopRequested = false
@@ -611,7 +627,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         acceptingResults = false
         voiceGeneration++ // invalidate any stragglers from this session
         // Commit, and remember the text as part of THIS panel
-        // session so «🗑 حذف» can remove exactly it later.
+        // session so «⌫ پاک‌کردن» can remove it word by word later.
         runCatching { currentInputConnection?.commitText(text, 1) }
         sessionText.append(text)
         voiceMicButton?.text = "🎤"
@@ -660,7 +676,7 @@ class SedaTypeInputMethodService : InputMethodService() {
     /**
      * Graceful landing after a session dies on its own (v0.9.1):
      * the live partial is finalized into the editor and counted
-     * as session text (so 🗑 can still remove it), the mic returns
+     * as session text (so ⌫ پاک‌کردن can still remove it), the mic returns
      * to its start state, and the status tells the user exactly
      * how to continue.
      */
@@ -733,44 +749,59 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     /**
-     * «🗑 حذف» (v0.9.1): delete EXACTLY the text dictated during
-     * this voice-panel visit — the live composing text plus every
-     * character committed since the panel opened ([sessionText]).
-     * The committed part is verified against the editor first: we
-     * only ever delete the longest suffix that matches the session
-     * text character-for-character, so text that existed before
-     * the panel opened can never be touched. Stays on the panel,
-     * ready to dictate again.
+     * «⌫ پاک‌کردن» (v0.9.1): SURGICAL word-wise deletion of this
+     * session's dictated text — one call removes exactly ONE word:
+     * the last word of the live composing text if there is one,
+     * otherwise the last word committed during this panel visit
+     * ([sessionText]). The committed word is verified against the
+     * editor before deleting, and the count is clamped to the
+     * session text, so text that existed before the panel opened
+     * can never be touched. No session text left → no-op.
      */
-    private fun onDeleteSessionDictation() {
-        // Discard anything still in flight from the engine.
-        if (voiceListening) engine?.stopListening()
-        voiceListening = false
-        waveformView?.listening = false
-        stopRequested = false
-        acceptingResults = false
-        voiceGeneration++
-        lastPartial = ""
-        voiceMicButton?.text = "🎤"
+    private fun deleteSessionWord() {
+        // 1) Composing (not-yet-committed) text first.
+        val comp = lastPartial
+        if (comp.isNotEmpty()) {
+            val rest = comp.dropLast(trailingWordLength(comp))
+            lastPartial = rest
+            runCatching {
+                val ic = currentInputConnection ?: return
+                ic.setComposingText(rest, 1)
+                if (rest.isEmpty()) ic.finishComposingText()
+            }
+            if (rest.isEmpty() && sessionText.isEmpty()) {
+                voiceStatus?.text = "پاک شد — دوباره بگو"
+            }
+            return
+        }
+        // 2) The session's last committed word, suffix-verified.
+        val session = sessionText.toString()
+        if (session.isEmpty()) return // nothing dictated → no-op
+        val n = trailingWordLength(session)
         runCatching {
             val ic = currentInputConnection ?: return
-            // 1) The composing (not-yet-committed) partial goes first.
-            ic.setComposingText("", 1)
-            ic.finishComposingText()
-            // 2) This session's committed characters, suffix-verified.
-            val session = sessionText.toString()
-            if (session.isNotEmpty()) {
-                val before = ic.getTextBeforeCursor(session.length, 0)
-                    ?.toString().orEmpty()
-                var n = 0
-                while (n < session.length && n < before.length &&
-                    before[before.length - 1 - n] == session[session.length - 1 - n]
-                ) n++
-                if (n > 0) ic.deleteSurroundingText(n, 0)
+            val before = ic.getTextBeforeCursor(n, 0)?.toString().orEmpty()
+            if (before == session.takeLast(n)) {
+                ic.deleteSurroundingText(n, 0)
+                sessionText.delete(sessionText.length - n, sessionText.length)
             }
         }
-        sessionText.setLength(0)
-        voiceStatus?.text = "پاک شد — دوباره بگو"
+        if (sessionText.isEmpty()) voiceStatus?.text = "پاک شد — دوباره بگو"
+    }
+
+    /**
+     * Length of the trailing "word unit" of [s]: trailing spaces
+     * plus the word before them — the same boundary rule as
+     * [deletePrevWord] (letters/digits plus ZWNJ, which joins
+     * Persian word parts). A lone trailing punctuation char is a
+     * unit of one. Never more than one word.
+     */
+    private fun trailingWordLength(s: String): Int {
+        var i = s.length
+        while (i > 0 && s[i - 1].isWhitespace()) i--
+        while (i > 0 && (s[i - 1].isLetterOrDigit() || s[i - 1] == '\u200C')) i--
+        val count = s.length - i
+        return if (count == 0 && s.isNotEmpty()) 1 else count
     }
 
     private fun openApp() {
@@ -830,33 +861,6 @@ class SedaTypeInputMethodService : InputMethodService() {
             var count = before.length - i
             if (count == 0) count = 1
             ic.deleteSurroundingText(count, 0)
-        }
-    }
-
-    /**
-     * Final hold stage (v0.8): wipe the WHOLE editor content.
-     * ExtractedText tells us exactly how much text sits before and
-     * after the cursor; editors that don't serve it get a clamped
-     * bulk delete instead.
-     */
-    private fun deleteAllText() {
-        runCatching {
-            val ic = currentInputConnection ?: return
-            val selected = ic.getSelectedText(0)
-            if (!selected.isNullOrEmpty()) ic.commitText("", 1)
-            val et = ic.getExtractedText(ExtractedTextRequest(), 0)
-            val text = et?.text
-            if (et != null && text != null) {
-                val beforeLen = et.startOffset + et.selectionStart
-                val afterLen = text.length - (et.startOffset + et.selectionEnd)
-                if (beforeLen > 0 || afterLen > 0) {
-                    ic.deleteSurroundingText(
-                        beforeLen.coerceAtLeast(0), afterLen.coerceAtLeast(0)
-                    )
-                }
-            } else {
-                ic.deleteSurroundingText(1_000_000, 1_000_000)
-            }
         }
     }
 
