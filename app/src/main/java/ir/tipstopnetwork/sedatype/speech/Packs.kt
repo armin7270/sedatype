@@ -91,7 +91,7 @@ object Packs {
         ),
         PackDef(
             ID_NEMOTRON, "نمترون فارسی (Nemotron)", "sherpa-onnx",
-            "خطای گزارش‌شده ۸٫۸۱٪ روی FLEURS؛ استریمی ولی سنگین (~۱٫۷ گیگ رم)",
+            "خطای گزارش‌شده ۸٫۸۱٪ روی FLEURS؛ استریمی ولی سنگین (~۱٫۷ گیگ رم)؛ تأخیر ذاتی حدود ۱ ثانیه (پردازش چانکی)",
             "OpenMDW-1.1", PackKind.SHERPA_ONLINE,
             listOf(
                 hf("mentisialog/sherpa-onnx-nemotron-asr-streaming-farsi-1120ms-int8", "encoder.int8.onnx", 657_573_705L),
