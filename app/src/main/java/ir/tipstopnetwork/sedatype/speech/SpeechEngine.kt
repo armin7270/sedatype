@@ -66,7 +66,11 @@ object SpeechSettings {
         }
     }
 
-    /** Ensemble (ROVER voting) toggle — lives in the app, not the keyboard. */
+    /**
+     * LEGACY (v0.4–0.7): the ROVER ensemble toggle. The ensemble was
+     * removed in v0.8; these accessors remain only so the persisted
+     * key stays harmless — nothing reads them for routing or UI.
+     */
     fun isEnsemble(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getBoolean(KEY_ENSEMBLE, false)
@@ -127,9 +131,6 @@ interface SpeechEngine {
  * a prime suspect for the "crashes after talking for a while" report.
  * Exactly ONE top-level listening session may be active process-wide;
  * a second start fails fast with a clear message instead of colliding.
- * Internal buffer transcription (ensemble → tiny.transcribeBuffer)
- * runs UNDER the session that already holds the guard and must not
- * try to acquire it again.
  */
 object EngineSessionGuard {
     private val busy = AtomicBoolean(false)
@@ -337,11 +338,11 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
     }
 
     /**
-     * Buffer transcription (v0.4): runs one recorded utterance through
-     * a fresh session and returns the final text. Used by the
-     * ensemble path, which needs every engine to hear the SAME audio.
-     * Loads the requested pack file directly (stock or lombalo),
-     * independent of the streaming session's loaded model.
+     * Buffer transcription: runs one recorded utterance through a
+     * fresh session and returns the final text. Loads the requested
+     * pack file directly (stock or lombalo), independent of the
+     * streaming session's loaded model. Retained as a utility (the
+     * v0.4 ensemble that used it was removed in v0.8).
      * Blocking — call from a background thread.
      */
     fun transcribeBuffer(samples: FloatArray, lombalo: Boolean): String? {
@@ -704,7 +705,8 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
     // load only when a session actually starts.
     private var offlineField: TinyAsrSpeechEngine? = null
     private var onlineField: OnlineSpeechEngine? = null
-    private var ensembleField: EnsembleEngine? = null
+    private var streamingVoskField: StreamingVoskEngine? = null
+    private val streamingSherpaEngines = HashMap<String, StreamingSherpaEngine>()
     private val bufferedEngines = HashMap<String, RecordedBufferEngine>()
 
     private fun offline(): TinyAsrSpeechEngine =
@@ -713,8 +715,8 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
     private fun online(): OnlineSpeechEngine =
         onlineField ?: OnlineSpeechEngine(appContext).also { onlineField = it }
 
-    private fun ensemble(): EnsembleEngine =
-        ensembleField ?: EnsembleEngine(appContext, offline()).also { ensembleField = it }
+    private fun streamingVosk(): StreamingVoskEngine =
+        streamingVoskField ?: StreamingVoskEngine(appContext).also { streamingVoskField = it }
 
     @Volatile private var active: SpeechEngine? = null
 
@@ -726,16 +728,22 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
     private fun activePackReady(): Boolean =
         Packs.isReady(appContext, Packs.byId(SpeechSettings.getActivePack(appContext)))
 
-    private fun ensembleActive(): Boolean =
-        SpeechSettings.isEnsemble(appContext) && Packs.readyPacks(appContext).size >= 2
-
-    /** The offline delegate for the current settings (v0.4 routing). */
+    /**
+     * The offline delegate for the current settings (v0.8 routing).
+     * Everything streams live except the whisper.cpp packs, which
+     * are architecturally record-then-process. (The v0.4 ROVER
+     * ensemble was removed in v0.8 — far too slow for a keyboard.)
+     */
     private fun offlineDelegate(): SpeechEngine {
-        if (ensembleActive()) return ensemble()
         val packId = SpeechSettings.getActivePack(appContext)
         return when (Packs.byId(packId).kind) {
             PackKind.TINYASR_STOCK, PackKind.TINYASR_LOMBALO -> offline()
-            else -> bufferedEngines.getOrPut(packId) {
+            PackKind.SHERPA_OFFLINE, PackKind.SHERPA_ONLINE ->
+                streamingSherpaEngines.getOrPut(packId) {
+                    StreamingSherpaEngine(appContext, packId)
+                }
+            PackKind.VOSK -> streamingVosk()
+            PackKind.WHISPER -> bufferedEngines.getOrPut(packId) {
                 RecordedBufferEngine(appContext, packId)
             }
         }
@@ -746,17 +754,15 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
         SpeechMode.OFFLINE -> SpeechMode.OFFLINE
         SpeechMode.ONLINE -> SpeechMode.ONLINE
         SpeechMode.AUTO -> when {
-            activePackReady() || ensembleActive() -> SpeechMode.OFFLINE
+            activePackReady() -> SpeechMode.OFFLINE
             online().isAvailable() && isNetworkUp() -> SpeechMode.ONLINE
             else -> SpeechMode.OFFLINE
         }
     }
 
     fun effectiveModeLabel(): String = when (effectiveMode()) {
-        SpeechMode.OFFLINE -> when {
-            ensembleActive() -> "ترکیبی — رأی‌گیری موتورها (ROVER)"
-            else -> "آفلاین — ${Packs.byId(SpeechSettings.getActivePack(appContext)).nameFa}"
-        }
+        SpeechMode.OFFLINE ->
+            "آفلاین — ${Packs.byId(SpeechSettings.getActivePack(appContext)).nameFa}"
         SpeechMode.ONLINE -> "آنلاین — تشخیص گفتار سیستم"
         SpeechMode.AUTO -> "خودکار"
     }
@@ -814,20 +820,22 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
      * native recognizer memory while the user is just typing (that
      * memory pressure is what gets IME processes killed by Android's
      * low-memory killer). The next voice session recreates delegates
-     * on demand. Also fixes the old release() bugs: it forced the
-     * lazy delegates into existence just to release them, and skipped
-     * the ensemble engine entirely if the toggle had been turned off.
+     * on demand. Also fixes the old release() bug: it forced the
+     * lazy delegates into existence just to release them.
      */
     fun releaseEngines() {
         val hadAny = offlineField != null || onlineField != null ||
-            ensembleField != null || bufferedEngines.isNotEmpty()
+            streamingVoskField != null || streamingSherpaEngines.isNotEmpty() ||
+            bufferedEngines.isNotEmpty()
         active = null
         offlineField?.let { runCatching { it.release() } }
         offlineField = null
         onlineField?.let { runCatching { it.release() } }
         onlineField = null
-        ensembleField?.let { runCatching { it.release() } }
-        ensembleField = null
+        streamingVoskField?.let { runCatching { it.release() } }
+        streamingVoskField = null
+        streamingSherpaEngines.values.forEach { runCatching { it.release() } }
+        streamingSherpaEngines.clear()
         bufferedEngines.values.forEach { runCatching { it.release() } }
         bufferedEngines.clear()
         // v0.7 heartbeat — logged only when something was actually
