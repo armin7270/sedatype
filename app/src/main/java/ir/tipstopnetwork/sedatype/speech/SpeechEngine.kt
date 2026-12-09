@@ -688,10 +688,27 @@ class OnlineSpeechEngine(context: Context) : SpeechEngine {
 class ModeSpeechEngine(context: Context) : SpeechEngine {
 
     private val appContext = context.applicationContext
-    private val offline by lazy { TinyAsrSpeechEngine(appContext) }
-    private val online by lazy { OnlineSpeechEngine(appContext) }
-    private val ensemble by lazy { EnsembleEngine(appContext, offline) }
+
+    // Resettable delegates (v0.5): the old `by lazy` vals could never
+    // be recreated after release() — a released TinyAsrSpeechEngine
+    // has a shut-down worker, so voice input silently died for the
+    // rest of the process. Delegates are now created on demand and
+    // DROPPED by releaseEngines(), so the next session builds fresh
+    // ones. Construction itself is light: native libraries and models
+    // load only when a session actually starts.
+    private var offlineField: TinyAsrSpeechEngine? = null
+    private var onlineField: OnlineSpeechEngine? = null
+    private var ensembleField: EnsembleEngine? = null
     private val bufferedEngines = HashMap<String, RecordedBufferEngine>()
+
+    private fun offline(): TinyAsrSpeechEngine =
+        offlineField ?: TinyAsrSpeechEngine(appContext).also { offlineField = it }
+
+    private fun online(): OnlineSpeechEngine =
+        onlineField ?: OnlineSpeechEngine(appContext).also { onlineField = it }
+
+    private fun ensemble(): EnsembleEngine =
+        ensembleField ?: EnsembleEngine(appContext, offline()).also { ensembleField = it }
 
     @Volatile private var active: SpeechEngine? = null
 
@@ -708,10 +725,10 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
 
     /** The offline delegate for the current settings (v0.4 routing). */
     private fun offlineDelegate(): SpeechEngine {
-        if (ensembleActive()) return ensemble
+        if (ensembleActive()) return ensemble()
         val packId = SpeechSettings.getActivePack(appContext)
         return when (Packs.byId(packId).kind) {
-            PackKind.TINYASR_STOCK, PackKind.TINYASR_LOMBALO -> offline
+            PackKind.TINYASR_STOCK, PackKind.TINYASR_LOMBALO -> offline()
             else -> bufferedEngines.getOrPut(packId) {
                 RecordedBufferEngine(appContext, packId)
             }
@@ -724,7 +741,7 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
         SpeechMode.ONLINE -> SpeechMode.ONLINE
         SpeechMode.AUTO -> when {
             activePackReady() || ensembleActive() -> SpeechMode.OFFLINE
-            online.isAvailable() && isNetworkUp() -> SpeechMode.ONLINE
+            online().isAvailable() && isNetworkUp() -> SpeechMode.ONLINE
             else -> SpeechMode.OFFLINE
         }
     }
@@ -738,11 +755,11 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
         SpeechMode.AUTO -> "خودکار"
     }
 
-    fun isOnlineAvailable(): Boolean = online.isAvailable()
+    fun isOnlineAvailable(): Boolean = online().isAvailable()
 
     /** Pre-loads the tinyasr model (if downloaded) in the background. */
     fun warmUp() {
-        runCatching { offline.warmUp() }
+        runCatching { offline().warmUp() }
     }
 
     private fun isNetworkUp(): Boolean {
@@ -756,28 +773,56 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
     override fun startListening(listener: SpeechEngine.Listener) {
         val delegate: SpeechEngine = when (effectiveMode()) {
             SpeechMode.OFFLINE -> offlineDelegate()
-            else -> online
+            else -> online()
         }
         active = delegate
         // Central post-processing: the FINAL transcript from either
         // engine is Persian-cleaned (normalization, punctuation
-        // spacing, ZWNJ rules) before any UI surface sees it.
+        // spacing, ZWNJ rules) before any UI surface sees it. Errors
+        // are also recorded centrally (v0.5 diagnostics).
         val cleaning = object : SpeechEngine.Listener by listener {
             override fun onFinalResult(text: String) {
                 listener.onFinalResult(PersianTextCleaner.clean(text))
             }
+            override fun onError(message: String) {
+                ErrLog.log(appContext, "engine", message)
+                listener.onError(message)
+            }
         }
-        delegate.startListening(cleaning)
+        try {
+            delegate.startListening(cleaning)
+        } catch (e: Exception) {
+            ErrLog.log(appContext, "engine", "startListening: ${e.message}")
+            listener.onError(e.message ?: "خطای موتور گفتار")
+        }
     }
 
     override fun stopListening() {
         active?.stopListening()
     }
 
-    override fun release() {
-        runCatching { offline.release() }
-        runCatching { online.release() }
-        if (ensembleActive()) runCatching { ensemble.release() }
+    /**
+     * Release every created delegate and FORGET it (v0.5). Safe to
+     * call at any time — e.g. the IME calls this when the input view
+     * finishes, so the process does not sit on hundreds of MB of
+     * native recognizer memory while the user is just typing (that
+     * memory pressure is what gets IME processes killed by Android's
+     * low-memory killer). The next voice session recreates delegates
+     * on demand. Also fixes the old release() bugs: it forced the
+     * lazy delegates into existence just to release them, and skipped
+     * the ensemble engine entirely if the toggle had been turned off.
+     */
+    fun releaseEngines() {
+        active = null
+        offlineField?.let { runCatching { it.release() } }
+        offlineField = null
+        onlineField?.let { runCatching { it.release() } }
+        onlineField = null
+        ensembleField?.let { runCatching { it.release() } }
+        ensembleField = null
         bufferedEngines.values.forEach { runCatching { it.release() } }
+        bufferedEngines.clear()
     }
+
+    override fun release() = releaseEngines()
 }
