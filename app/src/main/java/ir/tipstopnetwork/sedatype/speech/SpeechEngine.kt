@@ -436,6 +436,12 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
         }
         modelPtr = ptr
         loadedModelPath = activePath
+        // v0.7 heartbeat: first load of this model in the process.
+        ErrLog.log(
+            appContext, "engine",
+            "بارگذاری مدل tinyasr: ${ModelStore.activeModelFile(appContext).name}"
+        )
+        ExitInfo.logMemory(appContext, "بعد از بارگذاری tinyasr")
         return true
     }
 
@@ -813,6 +819,8 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
      * the ensemble engine entirely if the toggle had been turned off.
      */
     fun releaseEngines() {
+        val hadAny = offlineField != null || onlineField != null ||
+            ensembleField != null || bufferedEngines.isNotEmpty()
         active = null
         offlineField?.let { runCatching { it.release() } }
         offlineField = null
@@ -822,6 +830,9 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
         ensembleField = null
         bufferedEngines.values.forEach { runCatching { it.release() } }
         bufferedEngines.clear()
+        // v0.7 heartbeat — logged only when something was actually
+        // released, so the log is not flooded on every keystroke.
+        if (hadAny) ErrLog.log(appContext, "engine", "releaseEngines: موتورها آزاد شدند")
     }
 
     override fun release() = releaseEngines()
