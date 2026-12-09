@@ -16,7 +16,7 @@ object PersianKeyboardLayout {
     )
 
     /** Characters reachable from the bottom utility row. */
-    const val SPACE_LABEL = "فاصله"
+    const val SPACE_LABEL = "فارسی" // Gboard-style: space bar shows the language name
     const val COMMA = "،"
     const val PERIOD = "."
     const val QUESTION = "؟"
