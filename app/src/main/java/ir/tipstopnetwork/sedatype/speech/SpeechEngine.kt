@@ -37,6 +37,8 @@ object SpeechSettings {
     private const val KEY_FA_MODEL = "fa_model"
     private const val KEY_ACTIVE_PACK = "active_pack"
     private const val KEY_ENSEMBLE = "ensemble"
+    private const val KEY_POLISH = "polish_enabled"
+    private const val KEY_GEMINI_KEY = "gemini_api_key"
 
     const val FA_MODEL_STOCK = "stock"
     const val FA_MODEL_LOMBALO = "lombalo"
@@ -80,6 +82,34 @@ object SpeechSettings {
             .edit().putBoolean(KEY_ENSEMBLE, on).apply()
     }
 
+    // ---- Cloud polish (v0.9) -------------------------------------
+    // The user's OWN Google AI Studio key. Stored in the same
+    // app-private prefs file; never logged, never leaves the device
+    // except as the x-goog-api-key header to Google's API.
+
+    fun isPolishEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_POLISH, false)
+
+    fun setPolishEnabled(context: Context, on: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_POLISH, on).apply()
+    }
+
+    fun getGeminiKey(context: Context): String? =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_GEMINI_KEY, null)?.takeIf { it.isNotBlank() }
+
+    fun setGeminiKey(context: Context, key: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_GEMINI_KEY, key.trim()).apply()
+    }
+
+    fun clearGeminiKey(context: Context) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().remove(KEY_GEMINI_KEY).apply()
+    }
+
     fun getMode(context: Context): SpeechMode {
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString(KEY_MODE, SpeechMode.AUTO.name)
@@ -119,6 +149,16 @@ interface SpeechEngine {
         fun onFinalResult(text: String)
         fun onError(message: String)
         fun onStateChanged(state: State)
+
+        /**
+         * v0.9 cloud-polish progress for OFFLINE finals. Called with
+         * polishing=true right before the (up to ~15 s) polish call,
+         * then polishing=false with applied=true/false, immediately
+         * BEFORE onFinalResult delivers the (possibly polished) text.
+         * Default: ignored — only surfaces that show a status line
+         * override it.
+         */
+        fun onPolishingChanged(polishing: Boolean, applied: Boolean) {}
     }
 }
 
@@ -560,8 +600,38 @@ class OnlineSpeechEngine(context: Context) : SpeechEngine {
 
     private var recognizer: SpeechRecognizer? = null
     @Volatile private var listener: SpeechEngine.Listener? = null
-    @Volatile private var gotResult = false
     @Volatile private var guardHeld = false
+
+    // ---- Continuous-session state (v0.9) -------------------------
+    // The stock SpeechRecognizer stops after ONE utterance. Gboard
+    // doesn't. So a session here is a chain of single-utterance
+    // segments: each segment's final text is appended to
+    // [accumulated] and recognition restarts automatically until
+    // the user explicitly stops. onFinalResult is delivered ONCE,
+    // at true stop, with the whole accumulated transcript.
+    @Volatile private var sessionActive = false
+    @Volatile private var stopRequested = false
+    @Volatile private var segmentActive = false
+    private val accumulated = StringBuilder()
+    @Volatile private var currentPartial: String = ""
+    private var segmentCount = 0
+    private var restartCount = 0
+    private var consecutiveInstantFails = 0
+    private var segmentStartedAt = 0L
+    private var pendingRestart: Runnable? = null
+    private var stopFallback: Runnable? = null
+
+    init {
+        // Diagnostics (v0.9): which component actually serves
+        // recognition on this device (Google TTS vs vendor) — the
+        // single most useful fact when "online quality" is debated.
+        runCatching {
+            val comp = android.provider.Settings.Secure.getString(
+                appContext.contentResolver, "voice_recognition_service"
+            )
+            ErrLog.log(appContext, "online", "سرویس تشخیص پیش‌فرض سیستم: ${comp ?: "نامشخص"}")
+        }
+    }
 
     private fun releaseGuard() {
         if (guardHeld) {
@@ -588,21 +658,140 @@ class OnlineSpeechEngine(context: Context) : SpeechEngine {
             return
         }
         guardHeld = true
-        mainHandler.post {
-            try {
+        sessionActive = true
+        stopRequested = false
+        segmentActive = false
+        accumulated.setLength(0)
+        currentPartial = ""
+        segmentCount = 0
+        restartCount = 0
+        consecutiveInstantFails = 0
+        state = SpeechEngine.State.LISTENING
+        listener.onStateChanged(state)
+        mainHandler.post { startSegment(recreate = true) }
+    }
+
+    /** Start one single-utterance segment. Main thread only. */
+    private fun startSegment(recreate: Boolean) {
+        if (!sessionActive || stopRequested) return
+        cancelPendingRestart()
+        try {
+            if (recreate || recognizer == null) {
                 destroyRecognizer()
-                gotResult = false
                 recognizer = SpeechRecognizer.createSpeechRecognizer(appContext).apply {
                     setRecognitionListener(recognitionListener)
-                    startListening(recognizerIntent())
                 }
-                state = SpeechEngine.State.LISTENING
-                listener.onStateChanged(state)
-            } catch (e: Exception) {
-                releaseGuard()
-                fail(e.message ?: "شروع تشخیص آنلاین ممکن نشد")
             }
+            segmentStartedAt = System.currentTimeMillis()
+            segmentActive = true
+            recognizer?.startListening(recognizerIntent())
+        } catch (e: Exception) {
+            segmentActive = false
+            ErrLog.log(appContext, "online", "startSegment: ${e.message}")
+            scheduleRestart(RESTART_DELAY_MS, recreate = true)
         }
+    }
+
+    private fun scheduleRestart(delayMs: Long, recreate: Boolean) {
+        if (!sessionActive || stopRequested) return
+        cancelPendingRestart()
+        restartCount++
+        val r = Runnable { startSegment(recreate) }
+        pendingRestart = r
+        mainHandler.postDelayed(r, delayMs)
+    }
+
+    private fun cancelPendingRestart() {
+        pendingRestart?.let { mainHandler.removeCallbacks(it) }
+        pendingRestart = null
+    }
+
+    private fun cancelStopFallback() {
+        stopFallback?.let { mainHandler.removeCallbacks(it) }
+        stopFallback = null
+    }
+
+    private fun appendSegment(text: String) {
+        val t = text.trim()
+        if (t.isEmpty()) return
+        if (accumulated.isNotEmpty() && !accumulated.endsWith(" ")) accumulated.append(' ')
+        accumulated.append(t)
+    }
+
+    private fun displayText(): String {
+        val p = currentPartial.trim()
+        if (p.isEmpty()) return accumulated.toString()
+        return if (accumulated.isEmpty()) p else "$accumulated $p"
+    }
+
+    /** Deliver the accumulated transcript exactly once and end the session. Main thread. */
+    private fun finishSession() {
+        if (!sessionActive) return
+        sessionActive = false
+        segmentActive = false
+        cancelPendingRestart()
+        cancelStopFallback()
+        destroyRecognizer()
+        releaseGuard()
+        ErrLog.log(
+            appContext, "online",
+            "نشست آنلاین پایان یافت — $segmentCount بخش، $restartCount ری‌استارت"
+        )
+        state = SpeechEngine.State.READY
+        listener?.onStateChanged(state)
+        val text = accumulated.toString().trim()
+        if (text.isEmpty()) {
+            listener?.onError("صدایی تشخیص داده نشد — دوباره تلاش کنید")
+        } else {
+            listener?.onFinalResult(text)
+        }
+    }
+
+    /** Fatal error: deliver accumulated text if we have any, else surface the error. Main thread. */
+    private fun failSession(message: String) {
+        if (!sessionActive) return
+        val hasText = accumulated.toString().trim().isNotEmpty()
+        sessionActive = false
+        segmentActive = false
+        cancelPendingRestart()
+        cancelStopFallback()
+        destroyRecognizer()
+        releaseGuard()
+        ErrLog.log(
+            appContext, "online",
+            "نشست آنلاین با خطا پایان یافت: $message — $segmentCount بخش، $restartCount ری‌استارت"
+        )
+        if (hasText) {
+            state = SpeechEngine.State.READY
+            listener?.onStateChanged(state)
+            listener?.onFinalResult(accumulated.toString().trim())
+        } else {
+            lastError = message
+            state = SpeechEngine.State.ERROR
+            listener?.onStateChanged(state)
+            listener?.onError(message)
+        }
+    }
+
+    /**
+     * Count a failure as "instant" if it arrived < 800 ms after the
+     * segment started — that pattern means the recognizer is
+     * rejecting us outright (busy loop / dead service), and endless
+     * restarts would just spin. Cap at 5, then surface the error.
+     * Returns true if the session was failed by the cap.
+     */
+    private fun noteFailureAndCheckCap(): Boolean {
+        val elapsed = System.currentTimeMillis() - segmentStartedAt
+        consecutiveInstantFails = if (elapsed < INSTANT_FAIL_WINDOW_MS) {
+            consecutiveInstantFails + 1
+        } else {
+            0
+        }
+        if (consecutiveInstantFails >= MAX_INSTANT_FAILS) {
+            failSession("سرویس گفتار پاسخ نمی‌دهد — چند لحظه دیگر تلاش کنید")
+            return true
+        }
+        return false
     }
 
     private fun recognizerIntent(): Intent =
@@ -614,50 +803,83 @@ class OnlineSpeechEngine(context: Context) : SpeechEngine {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "fa-IR")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
+            // Best-effort segment lengthening; vendors may ignore.
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L
+            )
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                1200L
+            )
+            // No EXTRA_PREFER_OFFLINE: Persian has no Google on-device
+            // pack, and online quality is the whole point here.
         }
 
     private val recognitionListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {}
-        override fun onBeginningOfSpeech() {}
+        override fun onBeginningOfSpeech() {
+            // Real speech started: any later failure is not "instant".
+            consecutiveInstantFails = 0
+        }
         override fun onRmsChanged(rmsdB: Float) {}
         override fun onBufferReceived(buffer: ByteArray?) {}
         override fun onEndOfSpeech() {}
         override fun onPartialResults(partialResults: Bundle?) {
-            firstText(partialResults)?.let { listener?.onPartialResult(it) }
+            if (!sessionActive || stopRequested) return
+            currentPartial = firstText(partialResults) ?: ""
+            listener?.onPartialResult(displayText())
         }
         override fun onEvent(eventType: Int, params: Bundle?) {}
         override fun onResults(results: Bundle?) {
-            gotResult = true
-            releaseGuard()
-            state = SpeechEngine.State.READY
-            listener?.onStateChanged(state)
-            val text = firstText(results)
-            if (text.isNullOrBlank()) {
-                listener?.onError("صدایی تشخیص داده نشد — دوباره تلاش کنید")
+            if (!sessionActive) return
+            segmentActive = false
+            segmentCount++
+            consecutiveInstantFails = 0
+            firstText(results)?.let { appendSegment(it) }
+            currentPartial = ""
+            if (stopRequested) {
+                finishSession()
             } else {
-                listener?.onFinalResult(text)
+                // Next segment — the session continues until the
+                // user explicitly stops.
+                scheduleRestart(RESTART_DELAY_MS, recreate = false)
             }
         }
         override fun onError(error: Int) {
-            if (gotResult) return
-            releaseGuard()
-            fail(
-                when (error) {
-                    SpeechRecognizer.ERROR_NO_MATCH,
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
-                        "صدایی تشخیص داده نشد — دوباره تلاش کنید"
-                    SpeechRecognizer.ERROR_NETWORK,
-                    SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
-                        "خطای شبکه — اتصال اینترنت را بررسی کنید"
-                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
-                        "مجوز میکروفون داده نشده است"
-                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
-                        "سرویس گفتار مشغول است — چند لحظه دیگر تلاش کنید"
-                    SpeechRecognizer.ERROR_AUDIO -> "خطای ضبط صدا"
-                    else -> "خطای تشخیص گفتار سیستم (کد $error)"
+            if (!sessionActive) return
+            segmentActive = false
+            currentPartial = ""
+            if (stopRequested) {
+                // We were flushing the last segment; whatever we
+                // accumulated is the final transcript.
+                finishSession()
+                return
+            }
+            when (error) {
+                SpeechRecognizer.ERROR_NO_MATCH,
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                    // Normal segment end with no speech: keep going.
+                    if (!noteFailureAndCheckCap()) {
+                        scheduleRestart(RESTART_DELAY_MS, recreate = false)
+                    }
                 }
-            )
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                    // Service needs a beat and usually a fresh
+                    // recognizer instance.
+                    if (!noteFailureAndCheckCap()) {
+                        scheduleRestart(BUSY_RESTART_DELAY_MS, recreate = true)
+                    }
+                }
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                    failSession("مجوز میکروفون داده نشده است")
+                SpeechRecognizer.ERROR_CLIENT ->
+                    failSession("خطای تشخیص گفتار سیستم (کد $error)")
+                SpeechRecognizer.ERROR_NETWORK,
+                SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                    failSession("خطای شبکه — اتصال اینترنت را بررسی کنید")
+                SpeechRecognizer.ERROR_AUDIO -> failSession("خطای ضبط صدا")
+                else -> failSession("خطای تشخیص گفتار سیستم (کد $error)")
+            }
         }
     }
 
@@ -672,19 +894,48 @@ class OnlineSpeechEngine(context: Context) : SpeechEngine {
     }
 
     private fun destroyRecognizer() {
+        try { recognizer?.cancel() } catch (_: Exception) {}
         try { recognizer?.destroy() } catch (_: Exception) {}
         recognizer = null
     }
 
     override fun stopListening() {
+        if (!sessionActive) return
+        stopRequested = true
         mainHandler.post {
-            try { recognizer?.stopListening() } catch (_: Exception) {}
+            cancelPendingRestart()
+            if (segmentActive) {
+                // Flush the in-flight segment; its onResults/onError
+                // will call finishSession().
+                try { recognizer?.stopListening() } catch (_: Exception) {}
+                // Some vendor recognizers never call back after
+                // stopListening — don't hang the UI (or the IME's
+                // pending-send) forever.
+                cancelStopFallback()
+                val r = Runnable { if (sessionActive && stopRequested) finishSession() }
+                stopFallback = r
+                mainHandler.postDelayed(r, STOP_FALLBACK_MS)
+            } else {
+                finishSession()
+            }
         }
     }
 
     override fun release() {
+        sessionActive = false
+        stopRequested = true
+        cancelPendingRestart()
+        cancelStopFallback()
         releaseGuard()
         mainHandler.post { destroyRecognizer() }
+    }
+
+    private companion object {
+        const val RESTART_DELAY_MS = 150L
+        const val BUSY_RESTART_DELAY_MS = 450L
+        const val STOP_FALLBACK_MS = 2_500L
+        const val INSTANT_FAIL_WINDOW_MS = 800L
+        const val MAX_INSTANT_FAILS = 5
     }
 }
 
@@ -783,7 +1034,8 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
     override fun isModelDownloaded(): Boolean = activePackReady()
 
     override fun startListening(listener: SpeechEngine.Listener) {
-        val delegate: SpeechEngine = when (effectiveMode()) {
+        val mode = effectiveMode()
+        val delegate: SpeechEngine = when (mode) {
             SpeechMode.OFFLINE -> offlineDelegate()
             else -> online()
         }
@@ -792,9 +1044,25 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
         // engine is Persian-cleaned (normalization, punctuation
         // spacing, ZWNJ rules) before any UI surface sees it. Errors
         // are also recorded centrally (v0.5 diagnostics).
+        //
+        // v0.9: OFFLINE finals additionally go through the optional
+        // cloud polish (Gemini text correction, user's own key)
+        // BEFORE delivery — the IME must never have text replaced
+        // after commit, so polishing happens here, upstream of every
+        // surface. Online finals are already Google's; polishing
+        // them again would be waste.
         val cleaning = object : SpeechEngine.Listener by listener {
             override fun onFinalResult(text: String) {
-                listener.onFinalResult(PersianTextCleaner.clean(text))
+                val cleaned = PersianTextCleaner.clean(text)
+                if (mode == SpeechMode.OFFLINE && TextPolisher.shouldPolish(appContext, cleaned)) {
+                    listener.onPolishingChanged(true, false)
+                    TextPolisher.polish(appContext, cleaned) { result, applied ->
+                        listener.onPolishingChanged(false, applied)
+                        listener.onFinalResult(result)
+                    }
+                } else {
+                    listener.onFinalResult(cleaned)
+                }
             }
             override fun onError(message: String) {
                 ErrLog.log(appContext, "engine", message)
