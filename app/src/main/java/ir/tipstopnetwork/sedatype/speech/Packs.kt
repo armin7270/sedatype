@@ -6,8 +6,6 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.zip.ZipInputStream
 
 /**
@@ -40,9 +38,12 @@ data class PackDef(
     val noteFa: String,
     val licenseFa: String,
     val kind: PackKind,
-    val files: List<PackFile>
+    val files: List<PackFile>,
+    /** Shown size for packs whose files live outside [files] (tinyasr family). */
+    val displayBytes: Long = 0L
 ) {
     val totalBytes: Long get() = files.sumOf { it.bytes }
+    val shownBytes: Long get() = if (displayBytes > 0L) displayBytes else totalBytes
 }
 
 private fun hf(repo: String, file: String, bytes: Long) =
@@ -67,12 +68,15 @@ object Packs {
         PackDef(
             ID_TINYASR, "tinyasr استاندارد (فارسی+انگلیسی)", "tinyasr",
             "سبک و سریع؛ خطای گزارش‌شده ۵٫۸۷٪ روی FLEURS (بنچمارک سازنده)",
-            "GPL-3.0", PackKind.TINYASR_STOCK, emptyList()
+            "GPL-3.0", PackKind.TINYASR_STOCK, emptyList(),
+            // en-fa.tzf.gz (30,111,631) + silero_vad.onnx.gz (1,936,861)
+            displayBytes = 32_048_492L
         ),
         PackDef(
             ID_LOMBALO, "lombalo دقیق‌تر", "tinyasr",
             "ریزتنظیم فارسی؛ خطای گزارش‌شده ۴٫۹۹٪ روی Neyshekar (داده آزمایشی سازنده)",
-            "GPL-3.0", PackKind.TINYASR_LOMBALO, emptyList()
+            "GPL-3.0", PackKind.TINYASR_LOMBALO, emptyList(),
+            displayBytes = 34_619_127L
         ),
         PackDef(
             ID_SHENAVA, "شنوا کوچیک (Shenava-Koochik)", "sherpa-onnx",
@@ -126,6 +130,10 @@ object Packs {
     )
 
     fun byId(id: String): PackDef = ALL.first { it.id == id }
+
+    /** Packs whose last successful download came via the HF mirror (in-memory note). */
+    private val mirrorUsed = HashMap<String, Boolean>()
+    fun usedMirror(id: String): Boolean = mirrorUsed[id] == true
 
     fun dir(context: Context, def: PackDef): File =
         File(context.filesDir, "packs/${def.id}").apply { if (!exists()) mkdirs() }
@@ -187,23 +195,32 @@ object Packs {
     fun download(context: Context, def: PackDef, onProgress: (Int) -> Unit): Result<Unit> {
         return try {
             when (def.kind) {
-                PackKind.TINYASR_STOCK ->
-                    return ModelStore.download(context, onProgress).map { }
-                PackKind.TINYASR_LOMBALO ->
-                    return ModelStore.downloadLombalo(context, onProgress).map { }
+                PackKind.TINYASR_STOCK -> {
+                    val r = ModelStore.download(context, onProgress).map { }
+                    if (r.isSuccess) mirrorUsed[def.id] = Downloader.lastSuccessUsedMirror
+                    return r
+                }
+                PackKind.TINYASR_LOMBALO -> {
+                    val r = ModelStore.downloadLombalo(context, onProgress).map { }
+                    if (r.isSuccess) mirrorUsed[def.id] = Downloader.lastSuccessUsedMirror
+                    return r
+                }
                 else -> Unit
             }
             val dir = dir(context, def)
             val total = def.totalBytes.coerceAtLeast(1L)
             var doneBefore = 0L
+            var mirror = false
             for (pf in def.files) {
                 val tmp = File(dir, pf.rel + ".tmp")
-                downloadToFile(pf.url, tmp, pf.bytes) { frac ->
-                    onProgress(((doneBefore + (frac * pf.bytes).toLong()) * 100 / total).toInt())
-                }
+                if (Downloader.fetch(pf.url, tmp, pf.bytes) { frac ->
+                        onProgress(((doneBefore + (frac * pf.bytes).toLong()) * 100 / total).toInt())
+                    }
+                ) mirror = true
                 if (!sizeOk(tmp.length(), pf.bytes)) {
+                    val got = tmp.length()
                     tmp.delete()
-                    throw IOException("حجم فایل ${pf.rel} با مخزن مطابقت ندارد (${tmp.length()})")
+                    throw IOException("حجم فایل ${pf.rel} با مخزن مطابقت ندارد ($got)")
                 }
                 if (pf.rel.endsWith(".onnx")) checkOnnxMagic(tmp)
                 val target = File(dir, pf.rel)
@@ -219,6 +236,7 @@ object Packs {
                 }
             }
             if (!isReady(context, def)) throw IOException("راستی‌آزمایی پک کامل نشد")
+            mirrorUsed[def.id] = mirror
             onProgress(100)
             Result.success(Unit)
         } catch (e: Exception) {
@@ -259,36 +277,4 @@ object Packs {
         }
     }
 
-    private fun downloadToFile(
-        url: String, dest: File, expectedTotal: Long,
-        onFraction: ((Float) -> Unit)?
-    ) {
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 20_000
-            readTimeout = 60_000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "SedaType-Android/0.4")
-        }
-        try {
-            val code = conn.responseCode
-            if (code !in 200..299) throw IOException("HTTP $code")
-            val total = conn.contentLengthLong.takeIf { it > 0 } ?: expectedTotal
-            var done = 0L
-            BufferedInputStream(conn.inputStream, 64 * 1024).use { input ->
-                FileOutputStream(dest).use { fos ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        fos.write(buf, 0, n)
-                        done += n
-                        onFraction?.invoke((done.toFloat() / total).coerceIn(0f, 1f))
-                    }
-                    fos.flush()
-                }
-            }
-        } finally {
-            conn.disconnect()
-        }
-    }
 }
