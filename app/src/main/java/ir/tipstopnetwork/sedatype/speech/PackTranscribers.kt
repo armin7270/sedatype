@@ -178,7 +178,7 @@ object PackTranscribers {
             }
             // A short silence tail flushes the final segment.
             recognizer.acceptWaveForm(ByteArray(16000), 16000)
-            val json = recognizer.finalResult()
+            val json = recognizer.getFinalResult()
             return JSONObject(json).optString("text").takeIf { it.isNotEmpty() }
         } finally {
             recognizer.close()
