@@ -20,6 +20,7 @@ import android.widget.TextView
 import android.widget.Toast
 import ir.tipstopnetwork.sedatype.MainActivity
 import ir.tipstopnetwork.sedatype.speech.ErrLog
+import ir.tipstopnetwork.sedatype.speech.ExitInfo
 import ir.tipstopnetwork.sedatype.speech.ModeSpeechEngine
 import ir.tipstopnetwork.sedatype.speech.SpeechEngine
 import ir.tipstopnetwork.sedatype.speech.SpeechMode
@@ -77,6 +78,17 @@ class SedaTypeInputMethodService : InputMethodService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var enterButton: Button? = null
 
+    // The view most recently handed to setInputView (v0.7). Tracked
+    // so onStartInputView can skip a redundant re-attach when the
+    // text keyboard is already showing (focus churn on every field
+    // change was a needless source of lifecycle pressure).
+    private var shownView: View? = null
+
+    private fun showView(v: View) {
+        shownView = v
+        setInputView(v)
+    }
+
     override fun onCreate() {
         super.onCreate()
         // Initialize the palette HERE, not only in onCreateInputView:
@@ -85,9 +97,14 @@ class SedaTypeInputMethodService : InputMethodService() {
         // UninitializedPropertyAccessException (v0.5 audit).
         palette = if (isNightMode()) GboardPalette.Dark else GboardPalette.Light
         engine = ModeSpeechEngine(this)
+        // v0.7 forensics: record why the PREVIOUS process died
+        // (crash / low-memory / ANR…) and mark this process's birth.
+        ExitInfo.recordPreviousExits(this)
+        ErrLog.log(this, "ime", "onCreate")
     }
 
     override fun onDestroy() {
+        ErrLog.log(this, "ime", "onDestroy")
         engine?.release()
         engine = null
         super.onDestroy()
@@ -103,10 +120,11 @@ class SedaTypeInputMethodService : InputMethodService() {
             emojiPanelView = null
             symbolsPanelView = null
             enterButton = null
-            textKeyboard()
+            shownView = null
+            textKeyboard().also { shownView = it }
         } catch (e: Throwable) {
             ErrLog.log(this, "ime", "onCreateInputView fallback: $e")
-            buildFallbackKeyboard()
+            buildFallbackKeyboard().also { shownView = it }
         }
     }
 
@@ -119,11 +137,15 @@ class SedaTypeInputMethodService : InputMethodService() {
             pendingSend = false
             acceptingResults = false
             voiceGeneration++
-            setInputView(textKeyboard())
+            // v0.7: skip the re-attach when the text keyboard is
+            // already the shown view — swapping to the identical
+            // view on every focus change is pure churn.
+            val tk = textKeyboard()
+            if (shownView !== tk) showView(tk)
             updateEnterLabel(info)
         } catch (e: Throwable) {
             ErrLog.log(this, "ime", "onStartInputView fallback: $e")
-            try { setInputView(buildFallbackKeyboard()) } catch (_: Throwable) {}
+            try { showView(buildFallbackKeyboard()) } catch (_: Throwable) {}
         }
     }
 
@@ -231,7 +253,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         root.addView(keyRow("؟!@#٪&*()_+-="))
         root.addView(keyRow(".,:;'\"/\\|~<>"))
         val back = rowLayout()
-        back.addView(actionKey("ابج", special = true) { setInputView(textKeyboard()) }, weight = 1.4f)
+        back.addView(actionKey("ابج", special = true) { showView(textKeyboard()) }, weight = 1.4f)
         back.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 3.5f)
         back.addView(actionKey("⌫", special = true) { sendBackspace() }, weight = 1.2f)
         root.addView(back)
@@ -247,7 +269,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         // EVENLY across the width — no spacer, no big empty gaps.
         val toolbar = rowLayout(dp(TOOLBAR_HEIGHT_DP))
         toolbar.addView(iconKey("🎤") { openVoicePanel() }, weight = 1f)
-        toolbar.addView(iconKey("😊") { setInputView(emojiPanel()) }, weight = 1f)
+        toolbar.addView(iconKey("😊") { showView(emojiPanel()) }, weight = 1f)
         toolbar.addView(iconKey("⚙") { openApp() }, weight = 1f)
         toolbar.addView(iconKey("⌨") { showPicker() }, weight = 1f)
         root.addView(toolbar)
@@ -286,7 +308,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         }, weight = 1f)
         val period = textKey(PersianKeyboardLayout.PERIOD)
         period.setOnLongClickListener {
-            setInputView(symbolsPanel())
+            showView(symbolsPanel())
             true
         }
         util.addView(period, weight = 0.8f)
@@ -352,7 +374,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         val back = rowLayout()
         back.addView(actionKey("⌫", alt = true) { sendBackspace() }, weight = 1f)
         back.addView(actionKey("بازگشت به کیبورد", alt = true) {
-            setInputView(textKeyboard())
+            showView(textKeyboard())
         }, weight = 4f)
         root.addView(back)
         return root
@@ -408,7 +430,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             pendingSend = false
             acceptingResults = false
             voiceGeneration++
-            setInputView(textKeyboard())
+            showView(textKeyboard())
         }, weight = 1f)
         bottom.addView(actionKey("ارسال", accent = true) { onSendPressed() }, weight = 1f)
         root.addView(bottom)
@@ -417,7 +439,7 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     /** Opens the voice panel and starts listening right away. */
     private fun openVoicePanel() {
-        setInputView(voicePanel())
+        showView(voicePanel())
         startListeningIfPossible()
     }
 
@@ -531,7 +553,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         runCatching { currentInputConnection?.finishComposingText() }
         performSendAction()
         voiceMicButton?.text = "🎤"
-        setInputView(textKeyboard())
+        showView(textKeyboard())
     }
 
     private fun onVoiceMicPressed() {
@@ -577,7 +599,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         }
         runCatching { currentInputConnection?.finishComposingText() }
         performSendAction()
-        setInputView(textKeyboard())
+        showView(textKeyboard())
     }
 
     private fun openApp() {
