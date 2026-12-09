@@ -42,6 +42,9 @@ class DictationActivity : Activity() {
         super.onCreate(savedInstanceState)
         palette = if (isNightMode()) AuroraColors.Dark else AuroraColors.Light
         engine = ModeSpeechEngine(this)
+        // Warm the offline model up NOW (background) so the first
+        // dictation does not pay the model-load cost.
+        engine?.warmUp()
         buildUi()
     }
 
