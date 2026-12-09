@@ -1,8 +1,11 @@
 package ir.tipstopnetwork.sedatype
 
+import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
@@ -12,31 +15,44 @@ import android.view.View
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import ir.tipstopnetwork.sedatype.speech.PlaceholderSpeechEngine
-import ir.tipstopnetwork.sedatype.speech.SpeechEngine
+import ir.tipstopnetwork.sedatype.speech.ModelStore
+import ir.tipstopnetwork.sedatype.speech.SpeechMode
+import ir.tipstopnetwork.sedatype.speech.SpeechSettings
+import ir.tipstopnetwork.sedatype.speech.speechModeLabel
 import ir.tipstopnetwork.sedatype.theme.AuroraColors
 import ir.tipstopnetwork.sedatype.theme.AuroraPalette
 
 /**
  * Home / Setup screen (Stitch: «خانه و راه‌اندازی», dark + light).
  *
- * Persian RTL. Shows the 3-step setup checklist with *real* status for
- * steps 1–2 (read from system IME settings) and an honest placeholder
- * for step 3 (offline model download arrives with tinyasr in v0.2).
- * UI is built in code (same framework-only pattern as Nino Companion)
- * so both Aurora palettes can be applied without duplicating layouts.
+ * v0.2: real statuses everywhere —
+ *  steps 1-2 from system IME settings, step 3 = the actual tinyasr
+ *  en-fa Persian pack download (progress, delete, re-download),
+ *  a speech-mode selector (خودکار / آفلاین / آنلاین), a microphone
+ *  permission card, and a button that opens the system settings for
+ *  the system recognizer's own Persian pack.
  */
 class MainActivity : Activity() {
 
-    private val speechEngine: SpeechEngine = PlaceholderSpeechEngine()
     private lateinit var palette: AuroraPalette
 
     private lateinit var step1Status: TextView
     private lateinit var step2Status: TextView
     private lateinit var step3Status: TextView
+    private lateinit var downloadProgress: ProgressBar
+    private lateinit var downloadPercent: TextView
+    private lateinit var downloadButton: Button
+    private lateinit var deleteModelButton: Button
+    private lateinit var micStatus: TextView
+    private lateinit var micButton: Button
+    private lateinit var modeButtons: Map<SpeechMode, Button>
+    private lateinit var modeDescription: TextView
+
+    @Volatile private var downloading = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -46,7 +62,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        refreshChecklist()
+        refreshAll()
     }
 
     private fun isNightMode(): Boolean =
@@ -70,7 +86,7 @@ class MainActivity : Activity() {
             setTextColor(palette.onSurface)
         })
         root.addView(TextView(this).apply {
-            text = "تایپ صوتی فارسی — کاملاً آفلاین و خصوصی"
+            text = "تایپ صوتی فارسی — آفلاین (روی دستگاه) یا آنلاین (سیستم)"
             textSize = 14f
             setTextColor(palette.onSurfaceVariant)
             setPadding(0, dp(4), 0, dp(20))
@@ -79,14 +95,13 @@ class MainActivity : Activity() {
         step1Status = TextView(this)
         step2Status = TextView(this)
         step3Status = TextView(this)
+        micStatus = TextView(this)
 
         root.addView(stepCard(
             title = "۱) فعال‌کردن کیبورد صداتایپ",
             statusView = step1Status,
             buttonText = "بازکردن تنظیمات کیبورد",
-            onClick = {
-                startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
-            }
+            onClick = { startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }
         ))
         root.addView(stepCard(
             title = "۲) انتخاب صداتایپ به‌عنوان کیبورد پیش‌فرض",
@@ -94,41 +109,122 @@ class MainActivity : Activity() {
             buttonText = "انتخاب کیبورد",
             onClick = { showInputMethodPicker() }
         ))
-        root.addView(stepCard(
-            title = "۳) دانلود مدل آفلاین فارسی (حدود ۲۹ مگابایت)",
-            statusView = step3Status,
-            buttonText = "دانلود مدل — به‌زودی",
-            onClick = {
-                Toast.makeText(
-                    this,
-                    "دانلود مدل با موتور tinyasr در نسخه ۰٫۲ می‌آید",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-        ))
 
-        // Big glowing mic test button (hero component in DESIGN.md).
-        // v0.1: placeholder only — no recording, no fake recognition.
-        val mic = Button(this).apply {
+        // Step 3 — the Persian language pack (tinyasr en-fa).
+        val card3 = cardContainer()
+        card3.addView(cardTitle("۳) دانلود پکیج زبان فارسی (آفلاین)"))
+        step3Status.apply { textSize = 13f; setPadding(0, dp(6), 0, dp(8)) }
+        card3.addView(step3Status)
+        card3.addView(TextView(this).apply {
+            text = "مدل tinyasr فارسی + انگلیسی — ۲۸٫۷ مگابایت (از مخزن رسمی tinyasr در گیت‌هاب)"
+            textSize = 12f
+            setTextColor(palette.onSurfaceVariant)
+            setPadding(0, 0, 0, dp(8))
+        })
+        downloadProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+            .apply {
+                max = 100
+                progress = 0
+                visibility = View.GONE
+            }
+        card3.addView(downloadProgress, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(4) })
+        downloadPercent = TextView(this).apply {
+            textSize = 12f
+            setTextColor(palette.tertiary)
+            visibility = View.GONE
+            setPadding(0, 0, 0, dp(8))
+        }
+        card3.addView(downloadPercent)
+        val dlRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        downloadButton = pillButton("دانلود پکیج زبان فارسی") { startModelDownload() }
+        dlRow.addView(downloadButton, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ).apply { marginEnd = dp(8) })
+        deleteModelButton = pillButton("حذف مدل") {
+            ModelStore.delete(this@MainActivity)
+            refreshAll()
+            Toast.makeText(this@MainActivity, "مدل حذف شد", Toast.LENGTH_SHORT).show()
+        }
+        dlRow.addView(deleteModelButton, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ))
+        card3.addView(dlRow)
+        card3.addView(TextView(this).apply {
+            text = "برای حالت آنلاین: پک فارسیِ تشخیص گفتار سیستم را خودِ اندروید/گوگل مدیریت می‌کند:"
+            textSize = 12f
+            setTextColor(palette.onSurfaceVariant)
+            setPadding(0, dp(12), 0, dp(6))
+        })
+        card3.addView(pillButton("دانلود پک فارسیِ تشخیص گفتار سیستم") {
+            openSystemVoiceSettings()
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        root.addView(card3)
+
+        // Microphone permission card.
+        val micCard = cardContainer()
+        micCard.addView(cardTitle("مجوز میکروفون"))
+        micStatus.apply { textSize = 13f; setPadding(0, dp(6), 0, dp(10)) }
+        micCard.addView(micStatus)
+        micButton = pillButton("درخواست مجوز میکروفون") {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
+        }
+        micCard.addView(micButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        root.addView(micCard)
+
+        // Speech mode selector.
+        val modeCard = cardContainer()
+        modeCard.addView(cardTitle("حالت تشخیص گفتار"))
+        val modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(0, dp(10), 0, dp(8))
+        }
+        val created = mutableMapOf<SpeechMode, Button>()
+        for (mode in SpeechMode.entries) {
+            val b = pillButton(speechModeLabel(mode)) {
+                SpeechSettings.setMode(this@MainActivity, mode)
+                refreshModeUi()
+            }
+            created[mode] = b
+            modeRow.addView(b, LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { marginStart = dp(3); marginEnd = dp(3) })
+        }
+        modeButtons = created
+        modeCard.addView(modeRow)
+        modeDescription = TextView(this).apply {
+            textSize = 12f
+            setTextColor(palette.onSurfaceVariant)
+        }
+        modeCard.addView(modeDescription)
+        root.addView(modeCard)
+
+        // Hero: open the dictation test screen.
+        val dictation = Button(this).apply {
             text = "🎤  تست دیکته"
             textSize = 18f
             setTextColor(android.graphics.Color.WHITE)
             background = roundedFill(palette.primaryContainer, 999)
             setOnClickListener {
-                Toast.makeText(
-                    this@MainActivity,
-                    "تشخیص گفتار آفلاین هنوز فعال نیست — به‌زودی (نسخه ۰٫۲)",
-                    Toast.LENGTH_LONG
-                ).show()
+                startActivity(Intent(this@MainActivity, DictationActivity::class.java))
             }
         }
-        root.addView(mic, LinearLayout.LayoutParams(
+        root.addView(dictation, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(64)
-        ).apply { topMargin = dp(20) })
+        ).apply { topMargin = dp(8) })
 
         root.addView(TextView(this).apply {
-            text = "نسخه ۰٫۱ — اسکلت اولیه؛ کیبورد متنی فارسی کار می‌کند، " +
-                "موتور گفتار (tinyasr) در نسخه ۰٫۲ وصل می‌شود."
+            text = "نسخه ۰٫۲ — موتور آفلاین tinyasr (فارسی) + حالت آنلاین سیستم؛ " +
+                "صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(palette.outline)
             gravity = Gravity.CENTER
@@ -141,51 +237,110 @@ class MainActivity : Activity() {
         })
     }
 
+    private fun cardContainer(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        layoutDirection = View.LAYOUT_DIRECTION_RTL
+        background = roundedFill(palette.surfaceContainerLow, 24, palette.glassEdge)
+        setPadding(dp(16), dp(14), dp(16), dp(14))
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(12) }
+    }
+
+    private fun cardTitle(title: String): TextView = TextView(this).apply {
+        text = title
+        textSize = 16f
+        setTypeface(typeface, android.graphics.Typeface.BOLD)
+        setTextColor(palette.onSurface)
+    }
+
     private fun stepCard(
         title: String,
         statusView: TextView,
         buttonText: String,
         onClick: () -> Unit
     ): View {
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-            background = roundedFill(palette.surfaceContainerLow, 24, palette.glassEdge)
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-        }
-        card.addView(TextView(this).apply {
-            text = title
-            textSize = 16f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setTextColor(palette.onSurface)
-        })
-        statusView.apply {
-            textSize = 13f
-            setPadding(0, dp(6), 0, dp(10))
-        }
+        val card = cardContainer()
+        card.addView(cardTitle(title))
+        statusView.apply { textSize = 13f; setPadding(0, dp(6), 0, dp(10)) }
         card.addView(statusView)
-        card.addView(Button(this).apply {
-            text = buttonText
-            setTextColor(palette.primary)
-            background = roundedFill(palette.surfaceContainerHigh, 999, palette.glassEdge)
-            setOnClickListener { onClick() }
-        }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
+        card.addView(pillButton(buttonText, onClick), LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
-        val lp = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(12) }
-        // Returned view gets its LayoutParams when added by the caller via
-        // addView(view) — set them here through a wrapper-free approach:
-        card.layoutParams = lp
         return card
+    }
+
+    private fun pillButton(label: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label
+        isAllCaps = false
+        singleLine = true
+        maxLines = 1
+        setTextColor(palette.primary)
+        background = roundedFill(palette.surfaceContainerHigh, 999, palette.glassEdge)
+        setOnClickListener { onClick() }
+    }
+
+    // --------------------------------------------------------- actions
+
+    private fun startModelDownload() {
+        if (downloading) return
+        downloading = true
+        downloadProgress.visibility = View.VISIBLE
+        downloadPercent.visibility = View.VISIBLE
+        downloadProgress.progress = 0
+        downloadButton.isEnabled = false
+        Thread {
+            val result = ModelStore.download(this) { pct ->
+                runOnUiThread {
+                    downloadProgress.progress = pct
+                    downloadPercent.text = "در حال دانلود پکیج فارسی… $pct٪"
+                }
+            }
+            runOnUiThread {
+                downloading = false
+                downloadButton.isEnabled = true
+                downloadProgress.visibility = View.GONE
+                downloadPercent.visibility = View.GONE
+                result.fold(
+                    onSuccess = {
+                        Toast.makeText(this, "پکیج زبان فارسی آماده است ✅", Toast.LENGTH_LONG).show()
+                    },
+                    onFailure = { e ->
+                        Toast.makeText(
+                            this, "دانلود ناموفق: ${e.message}", Toast.LENGTH_LONG
+                        ).show()
+                    }
+                )
+                refreshAll()
+            }
+        }.start()
+    }
+
+    private fun openSystemVoiceSettings() {
+        // Honest label: this opens the SYSTEM voice-input settings; the
+        // system/Google fa-IR pack is downloaded there, not by SedaType.
+        try {
+            startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+        } catch (e: ActivityNotFoundException) {
+            try {
+                startActivity(Intent(Settings.ACTION_SETTINGS))
+            } catch (e2: ActivityNotFoundException) {
+                Toast.makeText(this, "تنظیمات سیستم باز نشد", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_MIC) refreshAll()
     }
 
     // --------------------------------------------------------- status
 
-    private fun refreshChecklist() {
+    private fun refreshAll() {
         if (!::step1Status.isInitialized) return
 
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
@@ -197,12 +352,50 @@ class MainActivity : Activity() {
 
         setStatus(step1Status, enabled, "فعال است ✅", "هنوز فعال نشده")
         setStatus(step2Status, isDefault, "کیبورد پیش‌فرض است ✅", "هنوز انتخاب نشده")
-        setStatus(
-            step3Status,
-            speechEngine.isModelDownloaded(),
-            "مدل روی دستگاه است ✅",
-            "مدل دانلود نشده — دانلود در نسخه ۰٫۲ فعال می‌شود"
-        )
+
+        val hasModel = ModelStore.isDownloaded(this)
+        if (hasModel) {
+            val mb = ModelStore.downloadedSize(this) / (1024.0 * 1024.0)
+            setStatus(
+                step3Status, true,
+                "پکیج فارسی روی دستگاه است ✅ (%.1f مگابایت)".format(mb),
+                ""
+            )
+        } else {
+            setStatus(step3Status, false, "", "پکیج دانلود نشده — برای دیکته آفلاین لازم است")
+        }
+        downloadButton.text = if (hasModel) "دانلود مجدد پکیج" else "دانلود پکیج زبان فارسی"
+        deleteModelButton.visibility = if (hasModel) View.VISIBLE else View.GONE
+
+        val micGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        setStatus(micStatus, micGranted, "مجوز داده شده ✅", "هنوز داده نشده — برای دیکته لازم است")
+        micButton.visibility = if (micGranted) View.GONE else View.VISIBLE
+
+        refreshModeUi()
+    }
+
+    private fun refreshModeUi() {
+        if (!::modeButtons.isInitialized) return
+        val current = SpeechSettings.getMode(this)
+        for ((mode, button) in modeButtons) {
+            val selected = mode == current
+            button.background = roundedFill(
+                if (selected) palette.primaryContainer else palette.surfaceContainerHigh,
+                999, palette.glassEdge
+            )
+            button.setTextColor(
+                if (selected) android.graphics.Color.WHITE else palette.primary
+            )
+        }
+        modeDescription.text = when (current) {
+            SpeechMode.OFFLINE ->
+                "آفلاین: همه‌چیز روی دستگاه با tinyasr — بدون اینترنت، کاملاً خصوصی."
+            SpeechMode.ONLINE ->
+                "آنلاین: تشخیص گفتار سیستم اندروید (fa-IR) — معمولاً دقیق‌تر، ولی نیازمند اینترنت و صدا به سرویس سیستم می‌رود."
+            SpeechMode.AUTO ->
+                "خودکار: اگر پکیج فارسی دانلود شده باشد آفلاین کار می‌کند؛ وگرنه اگر اینترنت و سرویس سیستم باشد، آنلاین."
+        }
     }
 
     private fun setStatus(view: TextView, done: Boolean, doneText: String, todoText: String) {
@@ -226,4 +419,6 @@ class MainActivity : Activity() {
             setColor(color)
             if (strokeColor != null) setStroke(dp(1), strokeColor)
         }
+
+    private companion object { const val REQ_MIC = 102 }
 }
