@@ -60,6 +60,13 @@ object ModelStore {
     fun delete(context: Context) {
         modelFile(context).delete()
         vadFile(context).delete()
+        // Also drop partials, or the UI would keep showing a
+        // resumable "partial download" for a deleted pack (v0.7).
+        val dir = modelsDir(context)
+        File(dir, "$MODEL_ID.tzf.gz.tmp").delete()
+        File(dir, "$MODEL_ID.tzf.tmp").delete()
+        File(dir, "silero_vad.onnx.gz.tmp").delete()
+        File(dir, "silero_vad.onnx.tmp").delete()
     }
 
     /**
@@ -76,14 +83,14 @@ object ModelStore {
         return try {
             // 1) VAD (small, needed by tinyasr_load).
             onProgress(1)
-            Downloader.fetch(VAD_GZ_URL, vadGzTmp, VAD_GZ_BYTES, onFraction = null)
+            Downloader.fetch(context, VAD_GZ_URL, vadGzTmp, VAD_GZ_BYTES, onFraction = null)
             gunzip(vadGzTmp, vadTmp)
             vadGzTmp.delete()
             replace(vadTmp, vadFile(context))
             onProgress(5)
 
             // 2) The Persian pack itself.
-            Downloader.fetch(MODEL_GZ_URL, gzTmp, MODEL_GZ_BYTES) { frac ->
+            Downloader.fetch(context, MODEL_GZ_URL, gzTmp, MODEL_GZ_BYTES) { frac ->
                 onProgress(5 + (frac * 80).toInt())
             }
             onProgress(88)
@@ -139,12 +146,12 @@ object ModelStore {
         return try {
             if (!vadFile(context).exists()) {
                 onProgress(1)
-                Downloader.fetch(VAD_GZ_URL, vadGzTmp, VAD_GZ_BYTES, onFraction = null)
+                Downloader.fetch(context, VAD_GZ_URL, vadGzTmp, VAD_GZ_BYTES, onFraction = null)
                 gunzip(vadGzTmp, vadTmp)
                 vadGzTmp.delete()
                 replace(vadTmp, vadFile(context))
             }
-            Downloader.fetch(LOMBALO_URL, tmp, LOMBALO_BYTES) { frac ->
+            Downloader.fetch(context, LOMBALO_URL, tmp, LOMBALO_BYTES) { frac ->
                 onProgress(5 + (frac * 90).toInt())
             }
             val size = tmp.length()
@@ -172,6 +179,7 @@ object ModelStore {
 
     fun deleteLombalo(context: Context) {
         lombaloFile(context).delete()
+        File(modelsDir(context), "lombalo.tzf.tmp").delete()
         if (SpeechSettings.getFaModel(context) == SpeechSettings.FA_MODEL_LOMBALO) {
             SpeechSettings.setFaModel(context, SpeechSettings.FA_MODEL_STOCK)
         }
