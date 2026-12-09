@@ -27,7 +27,8 @@ object TinyAsrNative {
         modelPtr: Long,
         langs: String?,
         startLang: String?,
-        beam: Int
+        beam: Int,
+        lowCpu: Int
     ): Long
     external fun nativeSessionPush(sessionPtr: Long, pcm: FloatArray, length: Int): ByteArray?
     external fun nativeSessionFinish(sessionPtr: Long): ByteArray?
