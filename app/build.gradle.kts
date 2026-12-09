@@ -13,6 +13,11 @@ android {
         targetSdk = 35
         versionCode = 4
         versionName = "0.4.0"
+        // Keep only the ABIs our native engines are built for; this
+        // also drops the stray armeabi/mips JNA libs Vosk would ship.
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        }
     }
 
     buildTypes {
