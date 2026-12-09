@@ -118,6 +118,26 @@ interface SpeechEngine {
     }
 }
 
+/**
+ * Process-wide single-session guard (v0.4.1).
+ *
+ * The IME and DictationActivity each own a separate ModeSpeechEngine
+ * (and therefore separate delegate engines). Without this guard two
+ * surfaces could run two AudioRecords / two native sessions at once —
+ * a prime suspect for the "crashes after talking for a while" report.
+ * Exactly ONE top-level listening session may be active process-wide;
+ * a second start fails fast with a clear message instead of colliding.
+ * Internal buffer transcription (ensemble → tiny.transcribeBuffer)
+ * runs UNDER the session that already holds the guard and must not
+ * try to acquire it again.
+ */
+object EngineSessionGuard {
+    private val busy = AtomicBoolean(false)
+    fun tryAcquire(): Boolean = busy.compareAndSet(false, true)
+    fun release() { busy.set(false) }
+    const val BUSY_MESSAGE = "موتور دیگری در حال استفاده است — چند ثانیه صبر کنید"
+}
+
 // =====================================================================
 // Offline engine — tinyasr
 // =====================================================================
@@ -158,7 +178,17 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
             return
         }
         if (!listening.compareAndSet(false, true)) return
-        worker.execute { runSession() }
+        if (!EngineSessionGuard.tryAcquire()) {
+            listening.set(false)
+            fail(EngineSessionGuard.BUSY_MESSAGE)
+            return
+        }
+        try {
+            worker.execute { runSession() }
+        } catch (e: Exception) { // engine already released
+            EngineSessionGuard.release()
+            listening.set(false)
+        }
     }
 
     @SuppressLint("MissingPermission") // caller checks RECORD_AUDIO first
@@ -215,11 +245,18 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
             val floatBuf = FloatArray(chunk)
 
             rec.startRecording()
+            // Soft cap: 5 minutes of continuous streaming, then the
+            // session finishes gracefully and delivers what it has
+            // instead of running unbounded (v0.4.1 hardening).
+            val deadlineMs = android.os.SystemClock.elapsedRealtime() + 5 * 60_000L
             while (listening.get()) {
+                if (android.os.SystemClock.elapsedRealtime() >= deadlineMs) break
                 val read = rec.read(shortBuf, 0, shortBuf.size)
                 if (read > 0) {
                     for (i in 0 until read) floatBuf[i] = shortBuf[i] / 32768.0f
-                    val events = TinyAsrNative.nativeSessionPush(sp, floatBuf, read)
+                    val events = runCatching {
+                        TinyAsrNative.nativeSessionPush(sp, floatBuf, read)
+                    }.getOrNull()
                     if (events != null && events.isNotEmpty()) {
                         lastPartial = dispatch(events, committed, lastPartial)
                         listener?.onPartialResult(joinDisplay(committed, lastPartial))
@@ -239,7 +276,9 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
             runCatching {
                 TinyAsrNative.nativeSessionPush(sp, FloatArray(4800), 4800)
             }
-            val finalEvents = TinyAsrNative.nativeSessionFinish(sp)
+            val finalEvents = runCatching {
+                TinyAsrNative.nativeSessionFinish(sp)
+            }.getOrNull()
             if (finalEvents != null && finalEvents.isNotEmpty()) {
                 lastPartial = dispatch(finalEvents, committed, lastPartial)
             }
@@ -263,6 +302,7 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
             releaseEffects()
             cleanupSession()
             listening.set(false)
+            EngineSessionGuard.release()
         }
     }
 
@@ -478,12 +518,18 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
 
     override fun release() {
         stopListening()
-        worker.execute {
-            cleanupSession()
-            if (modelPtr != 0L) {
-                runCatching { TinyAsrNative.nativeFreeModel(modelPtr) }
-                modelPtr = 0L
-                loadedModelPath = null
+        // Native frees are DEFERRED onto the owning worker queue: the
+        // in-flight session drains first, then the session/model are
+        // freed on the same thread that used them — never from the
+        // caller's (main) thread (v0.4.1 hardening).
+        runCatching {
+            worker.execute {
+                cleanupSession()
+                if (modelPtr != 0L) {
+                    runCatching { TinyAsrNative.nativeFreeModel(modelPtr) }
+                    modelPtr = 0L
+                    loadedModelPath = null
+                }
             }
         }
         worker.shutdown()
@@ -508,6 +554,14 @@ class OnlineSpeechEngine(context: Context) : SpeechEngine {
     private var recognizer: SpeechRecognizer? = null
     @Volatile private var listener: SpeechEngine.Listener? = null
     @Volatile private var gotResult = false
+    @Volatile private var guardHeld = false
+
+    private fun releaseGuard() {
+        if (guardHeld) {
+            guardHeld = false
+            EngineSessionGuard.release()
+        }
+    }
 
     fun isAvailable(): Boolean =
         runCatching { SpeechRecognizer.isRecognitionAvailable(appContext) }.getOrDefault(false)
@@ -522,6 +576,11 @@ class OnlineSpeechEngine(context: Context) : SpeechEngine {
             listener.onError("تشخیص گفتار آنلاین سیستم روی این دستگاه در دسترس نیست")
             return
         }
+        if (!EngineSessionGuard.tryAcquire()) {
+            fail(EngineSessionGuard.BUSY_MESSAGE)
+            return
+        }
+        guardHeld = true
         mainHandler.post {
             try {
                 destroyRecognizer()
@@ -533,6 +592,7 @@ class OnlineSpeechEngine(context: Context) : SpeechEngine {
                 state = SpeechEngine.State.LISTENING
                 listener.onStateChanged(state)
             } catch (e: Exception) {
+                releaseGuard()
                 fail(e.message ?: "شروع تشخیص آنلاین ممکن نشد")
             }
         }
@@ -562,6 +622,7 @@ class OnlineSpeechEngine(context: Context) : SpeechEngine {
         override fun onEvent(eventType: Int, params: Bundle?) {}
         override fun onResults(results: Bundle?) {
             gotResult = true
+            releaseGuard()
             state = SpeechEngine.State.READY
             listener?.onStateChanged(state)
             val text = firstText(results)
@@ -573,6 +634,7 @@ class OnlineSpeechEngine(context: Context) : SpeechEngine {
         }
         override fun onError(error: Int) {
             if (gotResult) return
+            releaseGuard()
             fail(
                 when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
@@ -614,6 +676,7 @@ class OnlineSpeechEngine(context: Context) : SpeechEngine {
     }
 
     override fun release() {
+        releaseGuard()
         mainHandler.post { destroyRecognizer() }
     }
 }
