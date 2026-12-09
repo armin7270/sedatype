@@ -43,12 +43,17 @@ import ir.tipstopnetwork.sedatype.speech.SpeechMode
  * enter]. The symbols page opens by long-pressing [.]. The smart
  * Enter performs the editor's SEND action when defined.
  *
- * Voice panel (one_ui_5): recognized text on top, animated
- * waveform bars, ONE huge blue mic circle, and «ارسال» / «بازگشت»
- * buttons. Tapping 🎤 opens the panel AND starts listening with
- * the mode saved in the app's Settings. Dictation alone never
- * sends; sending is the explicit «ارسال» tap (pending-send state
- * machine waits for the final transcript first).
+ * Voice panel (one_ui_5, simplified in v0.9.1): recognized text
+ * on top, animated waveform bars, and ONE huge blue mic circle —
+ * the ONLY control that matters: tap to listen, tap again to stop,
+ * commit the final text and AUTOMATICALLY return to the text
+ * keyboard (sending is then the text keyboard's Enter, as usual).
+ * The two big «ارسال»/«بازگشت» buttons are GONE (user feedback:
+ * confusing). One small secondary button remains: «🗑 حذف» deletes
+ * exactly the text dictated during THIS panel visit — tracked in
+ * [sessionText] — and nothing that existed before the panel opened.
+ * Tapping 🎤 opens the panel AND starts listening automatically
+ * with the mode saved in the app's Settings.
  *
  * v0.8: dictation STREAMS live for tinyasr, sherpa and Vosk packs
  * (partials appear while speaking), and ⌫ supports Gboard-style
@@ -70,16 +75,22 @@ class SedaTypeInputMethodService : InputMethodService() {
     private var waveformView: WaveformView? = null
     @Volatile private var voiceListening = false
 
-    // Pending-send state machine (v0.4.1, BUG: «ارسال» race).
-    // Engine results are ASYNC: the final transcript can arrive
-    // after «ارسال» was tapped. If send is pressed while the engine
-    // is still listening/processing, we do NOT send immediately —
-    // we stop the engine, wait for its final result, commit it, and
-    // only then perform the send. Stale callbacks from a finished
-    // session are dropped via [acceptingResults] + [voiceGeneration].
-    @Volatile private var pendingSend = false
+    // Voice-panel state (v0.9.1 single-action design). Engine
+    // results are ASYNC: the final transcript arrives after the
+    // mic tap that stopped listening, so [stopRequested] remembers
+    // WHY we stopped — when the final lands we commit it and return
+    // to the text keyboard. Stale callbacks from a finished session
+    // are dropped via [acceptingResults] + [voiceGeneration].
+    @Volatile private var stopRequested = false
     @Volatile private var acceptingResults = false
     @Volatile private var voiceGeneration = 0
+    // Every character committed to the editor since the voice panel
+    // opened (accumulated across endpoint segments and repeated
+    // dictations within one panel visit). The «🗑 حذف» button
+    // deletes exactly this text — verified against the editor —
+    // and never anything typed before the panel opened. Main
+    // thread only (all mutations happen in posted callbacks).
+    private val sessionText = StringBuilder()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var enterButton: Button? = null
 
@@ -150,7 +161,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             // The keyboard ALWAYS opens in text mode — never the voice panel.
             if (voiceListening) engine?.stopListening()
             voiceListening = false
-            pendingSend = false
+            stopRequested = false
             acceptingResults = false
             voiceGeneration++
             // v0.7: skip the re-attach when the text keyboard is
@@ -169,7 +180,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         backspaceRepeater.stop()
         if (voiceListening) engine?.stopListening()
         voiceListening = false
-        pendingSend = false
+        stopRequested = false
         acceptingResults = false
         voiceGeneration++
         // Memory discipline (v0.5): the session is over — release
@@ -266,10 +277,10 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     private fun buildSymbolsPanel(): View {
         val root = keyboardRoot()
-        root.addView(keyRow(PersianKeyboardLayout.NUMBER_ROW))
+        root.addView(numberRow())
         root.addView(keyRow("؟!@#٪&*()_+-="))
         root.addView(keyRow(".,:;'\"/\\|~<>"))
-        val back = rowLayout()
+        val back = rowLayout(BOTTOM_ROW_HEIGHT_DP)
         back.addView(actionKey("ابج", special = true) { showView(textKeyboard()) }, weight = 1.4f)
         back.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 3.5f)
         val del = actionKey("⌫", special = true) { sendBackspace() }
@@ -284,24 +295,20 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun buildTextKeyboard(): View {
         val root = keyboardRoot()
 
-        // One UI toolbar strip: the four icons are distributed
-        // EVENLY across the width — no spacer, no big empty gaps.
-        val toolbar = rowLayout(dp(TOOLBAR_HEIGHT_DP))
+        // One UI toolbar strip (v0.9.1): the four icons are
+        // distributed EVENLY across the full width — equal weights,
+        // identical 48dp hit areas, vertically centered, one icon
+        // size. No clustering, no awkward gaps.
+        val toolbar = rowLayout(TOOLBAR_HEIGHT_DP)
         toolbar.addView(iconKey("🎤") { openVoicePanel() }, weight = 1f)
         toolbar.addView(iconKey("😊") { showView(emojiPanel()) }, weight = 1f)
         toolbar.addView(iconKey("⚙") { openApp() }, weight = 1f)
         toolbar.addView(iconKey("⌨") { showPicker() }, weight = 1f)
         root.addView(toolbar)
 
-        // Number row: shorter (36dp) with smaller labels (one_ui_2).
-        val numRow = rowLayout(NUMBER_ROW_HEIGHT_DP)
-        for (ch in PersianKeyboardLayout.NUMBER_ROW) {
-            numRow.addView(
-                keyButton(ch.toString(), smallLabel = true) { commit(ch.toString()) },
-                weight = 1f
-            )
-        }
-        root.addView(numRow)
+        // Number row: Persian digits ONLY (۱..۰) — exactly ten
+        // equal-width keys, 36dp, uniform digit labels (one_ui_2).
+        root.addView(numberRow())
         PersianKeyboardLayout.LETTER_ROWS.forEachIndexed { index, row ->
             if (index == PersianKeyboardLayout.LETTER_ROWS.lastIndex) {
                 // Third row carries ⌫ at its (visual) end (one_ui_2),
@@ -334,7 +341,11 @@ class SedaTypeInputMethodService : InputMethodService() {
             true
         }
         util.addView(period, weight = 0.8f)
-        // Blue ROUNDED-RECTANGLE enter (one_ui_2), 56×44dp.
+        // Blue ROUNDED-RECTANGLE enter (one_ui_2). v0.9.1: the
+        // enter now flows through the SAME weighted layout as every
+        // other key (uniform 2dp side margins, full row height) —
+        // the old fixed 56×44dp box with one-off margins sat
+        // slightly off-grid and unbalanced the row.
         val enter = Button(this).apply {
             text = "↵"
             textSize = 20f
@@ -349,12 +360,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             setOnClickListener { sendEnter() }
         }
         enterButton = enter
-        val enterLp = LinearLayout.LayoutParams(dp(56), dp(44)).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            marginStart = dp(4)
-            marginEnd = dp(2)
-        }
-        util.addView(enter, enterLp)
+        util.addView(enter, weight = 1.2f)
 
         return root
     }
@@ -375,6 +381,28 @@ class SedaTypeInputMethodService : InputMethodService() {
         return row
     }
 
+    /**
+     * The Persian-digit row (v0.9.1): exactly the ten digits of
+     * [PersianKeyboardLayout.NUMBER_ROW] (۱..۰) and NOTHING else —
+     * ten equal-weight keys on the shared 36dp row with one uniform
+     * digit label size. Used by BOTH the text and symbols panels so
+     * the row can never drift between panels. (The leftmost glyph
+     * is ۰, which renders dot-like at small sizes — the uniform
+     * 15sp digit size makes it read as a digit.)
+     */
+    private fun numberRow(): View {
+        val row = rowLayout(NUMBER_ROW_HEIGHT_DP)
+        for (ch in PersianKeyboardLayout.NUMBER_ROW) {
+            row.addView(
+                keyButton(ch.toString(), smallLabel = false, textSizeSp = DIGIT_TEXT_SIZE_SP) {
+                    commit(ch.toString())
+                },
+                weight = 1f
+            )
+        }
+        return row
+    }
+
     // ------------------------------------------------------ emoji page
 
     private fun buildEmojiPanel(): View {
@@ -389,11 +417,14 @@ class SedaTypeInputMethodService : InputMethodService() {
         for (emojis in rows) {
             val row = rowLayout()
             for (emoji in emojis) {
-                row.addView(actionKey(emoji, alt = true) { commit(emoji) }, weight = 1f)
+                row.addView(
+                    actionKey(emoji, alt = true, textSizeSp = EMOJI_TEXT_SIZE_SP) { commit(emoji) },
+                    weight = 1f
+                )
             }
             root.addView(row)
         }
-        val back = rowLayout()
+        val back = rowLayout(BOTTOM_ROW_HEIGHT_DP)
         val del = actionKey("⌫", alt = true) { sendBackspace() }
         backspaceRepeater.attachTo(del)
         back.addView(del, weight = 1f)
@@ -407,9 +438,11 @@ class SedaTypeInputMethodService : InputMethodService() {
     // ------------------------------------------------------ voice mode
 
     private fun buildVoicePanel(): View {
-        // one_ui_5 layout: recognized-text area on top, waveform
-        // bars, ONE huge blue mic circle, and a bottom row of two
-        // buttons — white «بازگشت» + blue filled «ارسال».
+        // one_ui_5 layout, v0.9.1 single-action: recognized-text
+        // area on top, waveform bars, ONE huge blue mic circle
+        // (tap = listen, tap again = stop + commit + back to the
+        // text keyboard), and ONE small «🗑 حذف» button that wipes
+        // this session's dictated text. No «ارسال», no «بازگشت».
         val root = keyboardRoot()
         root.setPadding(dp(12), dp(16), dp(12), dp(12))
 
@@ -446,23 +479,21 @@ class SedaTypeInputMethodService : InputMethodService() {
             bottomMargin = dp(16)
         })
 
-        val bottom = rowLayout(dp(52))
-        bottom.addView(actionKey("بازگشت") {
-            if (voiceListening) engine?.stopListening()
-            voiceListening = false
-            waveformView?.listening = false
-            pendingSend = false
-            acceptingResults = false
-            voiceGeneration++
-            showView(textKeyboard())
+        // The single secondary control: small, quiet, full-width.
+        val bottom = rowLayout(40)
+        bottom.addView(actionKey("🗑 حذف", special = true) {
+            onDeleteSessionDictation()
         }, weight = 1f)
-        bottom.addView(actionKey("ارسال", accent = true) { onSendPressed() }, weight = 1f)
         root.addView(bottom)
         return root
     }
 
     /** Opens the voice panel and starts listening right away. */
     private fun openVoicePanel() {
+        // A new panel visit = a new dictation session: the 🗑
+        // button must only ever reach text dictated from NOW on.
+        sessionText.setLength(0)
+        stopRequested = false
         showView(voicePanel())
         startListeningIfPossible()
     }
@@ -488,7 +519,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             return
         }
         voiceGeneration++
-        pendingSend = false
+        stopRequested = false
         acceptingResults = true
         e.startListening(voiceListener)
     }
@@ -530,53 +561,55 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     private fun handlePartial(text: String) {
-        // Drop stale partials and anything arriving while a
-        // pending send is being finalized.
-        if (!acceptingResults || pendingSend || !voiceListening) return
+        // Drop stale partials (session over / being deleted).
+        if (!acceptingResults || !voiceListening) return
         runCatching { currentInputConnection?.setComposingText(text, 1) }
         // Live partial in the status line too — user SEES it working.
         if (text.isNotBlank()) voiceStatus?.text = text.take(90)
     }
 
     private fun handleFinal(text: String) {
-        if (!acceptingResults && !pendingSend) return // stale callback
+        if (!acceptingResults) return // stale callback
         voiceListening = false
         waveformView?.listening = false
-        val send = pendingSend
-        pendingSend = false
         acceptingResults = false
         voiceGeneration++ // invalidate any stragglers from this session
+        // Commit, and remember the text as part of THIS panel
+        // session so «🗑 حذف» can remove exactly it later.
         runCatching { currentInputConnection?.commitText(text, 1) }
-        if (send) {
-            completeSend()
+        sessionText.append(text)
+        voiceMicButton?.text = "🎤"
+        if (stopRequested) {
+            // The user tapped the mic to stop: text is in place —
+            // go straight back to the text keyboard. No choices.
+            stopRequested = false
+            showView(textKeyboard())
         } else {
-            // Stay in the voice panel — sending is a separate, explicit tap.
+            // The engine ended on its own (endpoint / max length):
+            // stay on the panel, ready to dictate again or delete.
             voiceStatus?.text = if (polishApplied) {
-                "متن وارد شد ✅ (پالایش شد ✓) — برای فرستادن، «ارسال» را بزنید"
+                "متن وارد شد ✅ (پالایش شد ✓)"
             } else {
-                "متن وارد شد ✅ — برای فرستادن، «ارسال» را بزنید"
+                "متن وارد شد ✅"
             }
-            voiceMicButton?.text = "🎤"
         }
         polishApplied = false
     }
 
     private fun handleError(message: String) {
         waveformView?.listening = false
-        if (pendingSend) {
-            // Even on error, honor the send: whatever text is
-            // already in the field gets sent.
-            pendingSend = false
-            acceptingResults = false
-            voiceListening = false
-            voiceGeneration++
-            completeSend()
-            return
-        }
         if (!acceptingResults) return // stale callback
         acceptingResults = false
         voiceListening = false
         runCatching { currentInputConnection?.finishComposingText() }
+        if (stopRequested) {
+            // Stopped via the mic but recognition failed: nothing
+            // to commit — still honor the tap and go back.
+            stopRequested = false
+            voiceMicButton?.text = "🎤"
+            showView(textKeyboard())
+            return
+        }
         voiceStatus?.text = message
         voiceMicButton?.text = "🎤"
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
@@ -592,58 +625,79 @@ class SedaTypeInputMethodService : InputMethodService() {
         }
     }
 
-    /** Shared tail of a send: drop composing remnants, fire the editor action, back to text panel. */
-    private fun completeSend() {
-        runCatching { currentInputConnection?.finishComposingText() }
-        performSendAction()
-        voiceMicButton?.text = "🎤"
-        showView(textKeyboard())
-    }
-
+    /**
+     * The mic is the voice panel's single control (v0.9.1).
+     *
+     * Idle → start listening. Listening → stop: the engine's final
+     * result is committed by [handleFinal], which sees
+     * [stopRequested] and returns to the text keyboard. The final
+     * is ASYNC, so we never switch views here — a late transcript
+     * must never pop into a field after we've left (the v0.4.1
+     * race). Safety net: if the engine never calls back, unlock
+     * the panel after 8 s so the user is never trapped on it.
+     */
     private fun onVoiceMicPressed() {
         if (voiceListening) {
+            stopRequested = true
+            acceptingResults = true // the pending final is still ours
             engine?.stopListening()
             waveformView?.listening = false
             voiceStatus?.text = "در حال پردازش…"
+            val gen = voiceGeneration
+            mainHandler.postDelayed({
+                if (stopRequested && voiceGeneration == gen) {
+                    stopRequested = false
+                    acceptingResults = false
+                    voiceListening = false
+                    voiceGeneration++
+                    runCatching { currentInputConnection?.finishComposingText() }
+                    voiceMicButton?.text = "🎤"
+                    showView(textKeyboard())
+                }
+            }, 8_000)
             return
         }
         startListeningIfPossible()
     }
 
     /**
-     * «ارسال» (v0.4.1 state machine).
-     *
-     * If the engine is still LISTENING or PROCESSING (voiceListening
-     * stays true until the final/error callback), do NOT send yet:
-     * the final transcript hasn't been committed, and sending now
-     * both loses it and lets it pop back into the cleared field when
-     * it arrives late (the exact reported bug). Instead: mark
-     * pendingSend, stop the engine, and let onFinalResult/onError
-     * complete the send. Otherwise send immediately.
+     * «🗑 حذف» (v0.9.1): delete EXACTLY the text dictated during
+     * this voice-panel visit — the live composing text plus every
+     * character committed since the panel opened ([sessionText]).
+     * The committed part is verified against the editor first: we
+     * only ever delete the longest suffix that matches the session
+     * text character-for-character, so text that existed before
+     * the panel opened can never be touched. Stays on the panel,
+     * ready to dictate again.
      */
-    private fun onSendPressed() {
-        if (voiceListening) {
-            pendingSend = true
-            acceptingResults = true
-            engine?.stopListening()
-            voiceStatus?.text = "در حال ارسال…"
-            // Safety net: if the engine never calls back, send
-            // whatever is in the field after 20 s.
-            val gen = voiceGeneration
-            mainHandler.postDelayed({
-                if (pendingSend && voiceGeneration == gen) {
-                    pendingSend = false
-                    acceptingResults = false
-                    voiceListening = false
-                    voiceGeneration++
-                    completeSend()
-                }
-            }, 20_000)
-            return
+    private fun onDeleteSessionDictation() {
+        // Discard anything still in flight from the engine.
+        if (voiceListening) engine?.stopListening()
+        voiceListening = false
+        waveformView?.listening = false
+        stopRequested = false
+        acceptingResults = false
+        voiceGeneration++
+        voiceMicButton?.text = "🎤"
+        runCatching {
+            val ic = currentInputConnection ?: return
+            // 1) The composing (not-yet-committed) partial goes first.
+            ic.setComposingText("", 1)
+            ic.finishComposingText()
+            // 2) This session's committed characters, suffix-verified.
+            val session = sessionText.toString()
+            if (session.isNotEmpty()) {
+                val before = ic.getTextBeforeCursor(session.length, 0)
+                    ?.toString().orEmpty()
+                var n = 0
+                while (n < session.length && n < before.length &&
+                    before[before.length - 1 - n] == session[session.length - 1 - n]
+                ) n++
+                if (n > 0) ic.deleteSurroundingText(n, 0)
+            }
         }
-        runCatching { currentInputConnection?.finishComposingText() }
-        performSendAction()
-        showView(textKeyboard())
+        sessionText.setLength(0)
+        voiceStatus?.text = "پاک شد — دوباره بگو"
     }
 
     private fun openApp() {
@@ -785,7 +839,11 @@ class SedaTypeInputMethodService : InputMethodService() {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
             setBackgroundColor(bg)
-            setPadding(dp(4), dp(6), dp(4), dp(6))
+            // v0.9.1 uniform-4dp grid: 4dp frame on top/sides, and
+            // every row's own 4dp bottom margin supplies the gaps
+            // between rows AND the bottom edge — so all vertical
+            // and horizontal gaps are exactly 4dp everywhere.
+            setPadding(dp(4), dp(4), dp(4), 0)
         }
 
     private fun rowLayout(heightDp: Int = KEY_HEIGHT_DP): LinearLayout =
@@ -800,8 +858,10 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun textKey(label: String): Button = keyButton(label, smallLabel = false) { commit(label) }
 
     private fun iconKey(label: String, onClick: () -> Unit): Button =
-        keyButton(label, smallLabel = false, special = true, flat = true, onClick = onClick)
-            .apply { setTextColor(palette.statusText) }
+        keyButton(
+            label, smallLabel = false, special = true, flat = true,
+            textSizeSp = TOOLBAR_ICON_SIZE_SP, onClick = onClick
+        ).apply { setTextColor(palette.statusText) }
 
     private fun actionKey(
         label: String,
@@ -809,8 +869,12 @@ class SedaTypeInputMethodService : InputMethodService() {
         special: Boolean = false,
         accent: Boolean = false,
         alt: Boolean = false,
+        textSizeSp: Float? = null,
         onClick: () -> Unit
-    ): Button = keyButton(label, smallLabel, special, accent, flat = false, alt = alt, onClick = onClick)
+    ): Button = keyButton(
+        label, smallLabel, special, accent, flat = false, alt = alt,
+        textSizeSp = textSizeSp, onClick = onClick
+    )
 
     /** Borderless One UI key face: flat color, 10dp corners, NO stroke (v0.6). */
     private fun keyBackground(color: Int): GradientDrawable = GradientDrawable().apply {
@@ -826,10 +890,14 @@ class SedaTypeInputMethodService : InputMethodService() {
         accent: Boolean = false,
         flat: Boolean = false,
         alt: Boolean = false,
+        textSizeSp: Float? = null,
         onClick: () -> Unit
     ): Button = Button(this).apply {
         text = label
-        textSize = if (smallLabel) 12f else 17f
+        // v0.9.1: one consistent label scale — 17sp letters/symbols,
+        // 15sp digits, 20sp toolbar icons/emoji, 12sp only for the
+        // long «نیم‌فاصله» word key. Explicit size wins when given.
+        textSize = textSizeSp ?: if (smallLabel) 12f else 17f
         isAllCaps = false
         setSingleLine(true)
         maxLines = 1
@@ -871,12 +939,17 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     private companion object {
-        // One UI geometry (one_ui_2): letter/bottom rows 44dp,
-        // number row 36dp, slim toolbar.
+        // One UI geometry (one_ui_2), v0.9.1 grid: letter rows
+        // 44dp, digit row 36dp, bottom/utility rows 48dp, toolbar
+        // 48dp (full 48dp touch targets), 4dp gaps everywhere,
+        // 10dp key radius, one elevation for all keys.
         const val KEY_HEIGHT_DP = 44
         const val NUMBER_ROW_HEIGHT_DP = 36
-        const val TOOLBAR_HEIGHT_DP = 36
+        const val TOOLBAR_HEIGHT_DP = 48
         const val BOTTOM_ROW_HEIGHT_DP = 48
+        const val DIGIT_TEXT_SIZE_SP = 15f
+        const val TOOLBAR_ICON_SIZE_SP = 20f
+        const val EMOJI_TEXT_SIZE_SP = 20f
         const val SPACE_LABEL = "فارسی"
     }
 }
