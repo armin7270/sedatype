@@ -13,6 +13,7 @@ import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.ExtractedTextRequest
 import android.widget.Button
@@ -113,6 +114,31 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun showView(v: View) {
         shownView = v
         setInputView(v)
+        val isVoice = v === voicePanelView
+        // Belt & braces (v0.9.1): the view-level flag too — it is
+        // only honoured while this exact view is on screen.
+        runCatching { v.keepScreenOn = isVoice }
+        updateKeepScreenOn(isVoice)
+    }
+
+    // FLAG_KEEP_SCREEN_ON while the voice panel is up (v0.9.1):
+    // on MIUI the screen sleeps on its normal timeout in the
+    // middle of a long dictation and the session dies with it.
+    // Gboard keeps the screen awake while voice typing — so do
+    // we, but ONLY for the voice panel; every other panel and
+    // every lifecycle exit clears the flag again. All calls are
+    // guarded: a window-flag hiccup must never crash the IME.
+    private var keepScreenOn = false
+    private fun updateKeepScreenOn(on: Boolean) {
+        if (keepScreenOn == on) return // act + log on transitions only
+        keepScreenOn = on
+        runCatching {
+            val win = window?.window
+            if (on) win?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            else win?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        ErrLog.log(this, "ime",
+            if (on) "keepScreenOn: set (voice panel)" else "keepScreenOn: cleared")
     }
 
     override fun onCreate() {
@@ -131,6 +157,7 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     override fun onDestroy() {
         ErrLog.log(this, "ime", "onDestroy")
+        updateKeepScreenOn(false)
         backspaceRepeater.stop()
         engine?.release()
         engine = null
@@ -148,6 +175,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             symbolsPanelView = null
             enterButton = null
             shownView = null
+            updateKeepScreenOn(false)
             textKeyboard().also { shownView = it }
         } catch (e: Throwable) {
             ErrLog.log(this, "ime", "onCreateInputView fallback: $e")
@@ -177,6 +205,7 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        updateKeepScreenOn(false)
         backspaceRepeater.stop()
         if (voiceListening) engine?.stopListening()
         voiceListening = false
@@ -552,6 +581,11 @@ class SedaTypeInputMethodService : InputMethodService() {
     /** v0.9: cloud polish runs upstream of commit — show it, and remember if it applied. */
     private var polishApplied = false
 
+    // The latest live partial (== the editor's current composing
+    // text). Kept so an unexpectedly dying session can preserve
+    // it as real session text instead of losing it (v0.9.1).
+    private var lastPartial = ""
+
     private fun handlePolishing(polishing: Boolean, applied: Boolean) {
         if (polishing) {
             voiceStatus?.text = "در حال پالایش ابری…"
@@ -563,6 +597,7 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun handlePartial(text: String) {
         // Drop stale partials (session over / being deleted).
         if (!acceptingResults || !voiceListening) return
+        lastPartial = text
         runCatching { currentInputConnection?.setComposingText(text, 1) }
         // Live partial in the status line too — user SEES it working.
         if (text.isNotBlank()) voiceStatus?.text = text.take(90)
@@ -570,6 +605,7 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     private fun handleFinal(text: String) {
         if (!acceptingResults) return // stale callback
+        lastPartial = "" // the final supersedes the composing partial
         voiceListening = false
         waveformView?.listening = false
         acceptingResults = false
@@ -601,7 +637,12 @@ class SedaTypeInputMethodService : InputMethodService() {
         if (!acceptingResults) return // stale callback
         acceptingResults = false
         voiceListening = false
+        // Preserve any live partial as committed session text
+        // (exactly once — landInterrupted then finds none left).
+        val p = lastPartial
+        lastPartial = ""
         runCatching { currentInputConnection?.finishComposingText() }
+        if (p.isNotBlank()) sessionText.append(p)
         if (stopRequested) {
             // Stopped via the mic but recognition failed: nothing
             // to commit — still honor the tap and go back.
@@ -610,9 +651,30 @@ class SedaTypeInputMethodService : InputMethodService() {
             showView(textKeyboard())
             return
         }
-        voiceStatus?.text = message
+        // Unexpected death (v0.9.1): land in the recoverable state,
+        // partial text preserved — never stuck on «در حال گوش‌دادن…».
+        ErrLog.log(this, "ime", "voice error: $message")
+        landInterrupted()
+    }
+
+    /**
+     * Graceful landing after a session dies on its own (v0.9.1):
+     * the live partial is finalized into the editor and counted
+     * as session text (so 🗑 can still remove it), the mic returns
+     * to its start state, and the status tells the user exactly
+     * how to continue.
+     */
+    private fun landInterrupted() {
+        voiceListening = false
+        waveformView?.listening = false
+        acceptingResults = false
+        voiceGeneration++
+        val p = lastPartial
+        lastPartial = ""
+        runCatching { currentInputConnection?.finishComposingText() }
+        if (p.isNotBlank()) sessionText.append(p)
         voiceMicButton?.text = "🎤"
-        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        voiceStatus?.text = "قطع شد — برای ادامه روی میکروفون بزن"
     }
 
     private fun handleState(state: SpeechEngine.State) {
@@ -622,6 +684,16 @@ class SedaTypeInputMethodService : InputMethodService() {
             waveformView?.listening = true
             voiceStatus?.text = "در حال گوش‌دادن…"
             voiceMicButton?.text = "⏹"
+            return
+        }
+        // Session-death via state callback (v0.9.1): the engine
+        // left LISTENING without a final and without the user
+        // asking to stop (e.g. it fell back to READY / ERROR /
+        // UNAVAILABLE mid-dictation) — recover gracefully instead
+        // of leaving the panel pretending to listen.
+        if (voiceListening && !stopRequested) {
+            ErrLog.log(this, "ime", "voice session died via state: $state")
+            landInterrupted()
         }
     }
 
@@ -678,6 +750,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         stopRequested = false
         acceptingResults = false
         voiceGeneration++
+        lastPartial = ""
         voiceMicButton?.text = "🎤"
         runCatching {
             val ic = currentInputConnection ?: return
