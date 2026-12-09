@@ -11,8 +11,8 @@ android {
         applicationId = "ir.tipstopnetwork.sedatype"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 4
+        versionName = "0.4.0"
     }
 
     buildTypes {
@@ -31,8 +31,17 @@ android {
     }
 }
 
-// No third-party dependencies: v0.2 still uses only the Android
-// framework (Activity + InputMethodService + SpeechRecognizer +
-// org.json). The speech engine is native: tinyasr (GPL-3.0) is built
-// from source in CI into jniLibs/ behind the SpeechEngine interface
-// (see .github/workflows/build-debug.yml and docs/CREDITS.md).
+dependencies {
+    // sherpa-onnx (Apache-2.0): the AAR is NOT committed; CI downloads
+    // it, extracts classes.jar to app/libs/ and its .so files into
+    // jniLibs/ (see .github/workflows/build-debug.yml).
+    implementation(files("libs/sherpa-onnx-classes.jar"))
+    // Vosk (Apache-2.0) — official Android AAR from Maven Central.
+    implementation("com.alphacephei:vosk-android:0.3.47")
+}
+
+// Native engines (all built/downloaded in CI, none committed):
+//  - tinyasr (GPL-3.0) from Rust source -> libtinyasr_jni.so
+//  - whisper.cpp (MIT) static -> libwhisper_jni.so
+//  - sherpa-onnx (Apache-2.0) prebuilt AAR -> .so + classes.jar
+// Model packs are downloaded in-app at runtime, never bundled.

@@ -17,9 +17,11 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
-import ir.tipstopnetwork.sedatype.speech.ModelStore
+import ir.tipstopnetwork.sedatype.speech.PackDef
+import ir.tipstopnetwork.sedatype.speech.Packs
 import ir.tipstopnetwork.sedatype.speech.SpeechMode
 import ir.tipstopnetwork.sedatype.speech.SpeechSettings
 import ir.tipstopnetwork.sedatype.speech.speechModeLabel
@@ -27,15 +29,12 @@ import ir.tipstopnetwork.sedatype.theme.AuroraColors
 import ir.tipstopnetwork.sedatype.theme.AuroraPalette
 
 /**
- * Home / Setup screen (Stitch: «خانه و راه‌اندازی», dark + light).
+ * Home / Setup screen.
  *
- * v0.3: mode selector moved here under a «تنظیمات» header (it is no
- * longer in the keyboard). Real statuses everywhere —
- *  steps 1-2 from system IME settings, step 3 = the actual tinyasr
- *  en-fa Persian pack download (progress, delete, re-download),
- *  a speech-mode selector (خودکار / آفلاین / آنلاین), a microphone
- *  permission card, and a button that opens the system settings for
- *  the system recognizer's own Persian pack.
+ * v0.4: step 3 became a full Pack Manager («پکیج‌های آفلاین») listing
+ * every downloadable engine pack (tinyasr, lombalo, Shenava-Koochik,
+ * Nemotron, givia Whisper, Nava, Vosk) with download/delete/select,
+ * plus the ensemble (ROVER) card. Mode selector stays in Settings.
  */
 class MainActivity : Activity() {
 
@@ -43,19 +42,19 @@ class MainActivity : Activity() {
 
     private lateinit var step1Status: TextView
     private lateinit var step2Status: TextView
-    private lateinit var step3Status: TextView
-    private lateinit var downloadProgress: ProgressBar
-    private lateinit var downloadPercent: TextView
-    private lateinit var downloadButton: Button
-    private lateinit var deleteModelButton: Button
     private lateinit var micStatus: TextView
     private lateinit var micButton: Button
-    private lateinit var lombaloStatus: TextView
-    private lateinit var lombaloButton: Button
-    private lateinit var lombaloDeleteButton: Button
-    private lateinit var faModelButtons: Map<String, Button>
+    private lateinit var packProgress: ProgressBar
+    private lateinit var packPercent: TextView
+    private lateinit var storageText: TextView
+    private lateinit var ensembleCounter: TextView
+    private lateinit var ensembleSwitch: Switch
+    private lateinit var ensembleNote: TextView
     private lateinit var modeButtons: Map<SpeechMode, Button>
     private lateinit var modeDescription: TextView
+
+    private class PackViews(val status: TextView, val download: Button, val delete: Button, val select: Button)
+    private val packViews = HashMap<String, PackViews>()
 
     @Volatile private var downloading = false
 
@@ -99,7 +98,6 @@ class MainActivity : Activity() {
 
         step1Status = TextView(this)
         step2Status = TextView(this)
-        step3Status = TextView(this)
         micStatus = TextView(this)
 
         root.addView(stepCard(
@@ -115,126 +113,84 @@ class MainActivity : Activity() {
             onClick = { showInputMethodPicker() }
         ))
 
-        // Step 3 — the Persian language pack (tinyasr en-fa).
-        val card3 = cardContainer()
-        card3.addView(cardTitle("۳) دانلود پکیج زبان فارسی (آفلاین)"))
-        step3Status.apply { textSize = 13f; setPadding(0, dp(6), 0, dp(8)) }
-        card3.addView(step3Status)
-        card3.addView(TextView(this).apply {
-            text = "مدل tinyasr فارسی + انگلیسی — ۲۸٫۷ مگابایت (از مخزن رسمی tinyasr در گیت‌هاب)"
+        // ---- Step 3: Pack Manager --------------------------------
+        val packsCard = cardContainer()
+        packsCard.addView(cardTitle("۳) پکیج‌های آفلاین"))
+        packsCard.addView(TextView(this).apply {
+            text = "هر پک یک موتور تشخیص گفتار کامل است که روی دستگاه دانلود و اجرا می‌شود. " +
+                "عددهای خطا از منابع سازنده‌هاست و روی مجموعه‌های آزمایشی متفاوت اندازه‌گیری شده‌اند؛ " +
+                "مقایسه دقیق فقط با تست خودتان ممکن است."
             textSize = 12f
             setTextColor(palette.onSurfaceVariant)
-            setPadding(0, 0, 0, dp(8))
+            setPadding(0, dp(6), 0, dp(10))
         })
-        downloadProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
-            .apply {
-                max = 100
-                progress = 0
-                visibility = View.GONE
-            }
-        card3.addView(downloadProgress, LinearLayout.LayoutParams(
+        packProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+            .apply { max = 100; progress = 0; visibility = View.GONE }
+        packsCard.addView(packProgress, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(4) })
-        downloadPercent = TextView(this).apply {
+        packPercent = TextView(this).apply {
             textSize = 12f
             setTextColor(palette.tertiary)
             visibility = View.GONE
             setPadding(0, 0, 0, dp(8))
         }
-        card3.addView(downloadPercent)
-        val dlRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        packsCard.addView(packPercent)
+
+        for (def in Packs.ALL) {
+            packsCard.addView(packRow(def))
         }
-        downloadButton = pillButton("دانلود پکیج زبان فارسی") { startModelDownload() }
-        dlRow.addView(downloadButton, LinearLayout.LayoutParams(
-            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
-        ).apply { marginEnd = dp(8) })
-        deleteModelButton = pillButton("حذف مدل") {
-            ModelStore.delete(this@MainActivity)
-            refreshAll()
-            Toast.makeText(this@MainActivity, "مدل حذف شد", Toast.LENGTH_SHORT).show()
+
+        storageText = TextView(this).apply {
+            textSize = 12f
+            setTextColor(palette.onSurfaceVariant)
+            setPadding(0, dp(10), 0, dp(8))
         }
-        dlRow.addView(deleteModelButton, LinearLayout.LayoutParams(
-            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
-        ))
-        card3.addView(dlRow)
-        card3.addView(TextView(this).apply {
+        packsCard.addView(storageText)
+        packsCard.addView(TextView(this).apply {
             text = "برای حالت آنلاین: پک فارسیِ تشخیص گفتار سیستم را خودِ اندروید/گوگل مدیریت می‌کند:"
             textSize = 12f
             setTextColor(palette.onSurfaceVariant)
-            setPadding(0, dp(12), 0, dp(6))
+            setPadding(0, dp(4), 0, dp(6))
         })
-        card3.addView(pillButton("دانلود پک فارسیِ تشخیص گفتار سیستم") {
+        packsCard.addView(pillButton("دانلود پک فارسیِ تشخیص گفتار سیستم") {
             openSystemVoiceSettings()
         }, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
+        root.addView(packsCard)
 
-        // Optional higher-accuracy pack: lombalo (TZF3, same format).
-        card3.addView(TextView(this).apply {
-            text = "مدل دقیق‌تر فارسی (lombalo — آزمایشی)"
-            textSize = 15f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setTextColor(palette.onSurface)
-            setPadding(0, dp(16), 0, dp(4))
-        })
-        card3.addView(TextView(this).apply {
-            text = "نسخه ریزتنظیم‌شده روی گفتار فارسی (۳۴٫۶ مگابایت)؛ خطای گزارش‌شده " +
-                "سازنده‌اش روی داده آزمایشی Neyshekar: ‏۴٫۹۹٪ در برابر ۱۰٫۹۶٪ مدل استاندارد. " +
-                "اگر دانلودش کنید می‌توانید از همین‌جا بین دو مدل جابه‌جا شوید."
+        // ---- Ensemble card ---------------------------------------
+        val ensCard = cardContainer()
+        ensCard.addView(cardTitle("🧠 حالت ترکیبی موتورها"))
+        ensCard.addView(TextView(this).apply {
+            text = "همه موتورهای دانلودشده به یک صدا گوش می‌دهند و روی متن رأی‌گیری می‌شود " +
+                "(روش ROVER) تا خطا کمتر شود. کندتر، ولی دقیق‌تر."
             textSize = 12f
             setTextColor(palette.onSurfaceVariant)
-            setPadding(0, 0, 0, dp(8))
+            setPadding(0, dp(6), 0, dp(8))
         })
-        lombaloStatus = TextView(this).apply {
-            textSize = 13f
-            setPadding(0, 0, 0, dp(8))
-        }
-        card3.addView(lombaloStatus)
-        val lombaloRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-        }
-        lombaloButton = pillButton("دانلود مدل دقیق‌تر") { startLombaloDownload() }
-        lombaloRow.addView(lombaloButton, LinearLayout.LayoutParams(
-            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
-        ).apply { marginEnd = dp(8) })
-        lombaloDeleteButton = pillButton("حذف مدل دقیق‌تر") {
-            ModelStore.deleteLombalo(this@MainActivity)
-            refreshAll()
-            Toast.makeText(this@MainActivity, "مدل دقیق‌تر حذف شد", Toast.LENGTH_SHORT).show()
-        }
-        lombaloRow.addView(lombaloDeleteButton, LinearLayout.LayoutParams(
-            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
-        ))
-        card3.addView(lombaloRow)
-        val faRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-            setPadding(0, dp(10), 0, 0)
-        }
-        val faCreated = mutableMapOf<String, Button>()
-        for ((id, label) in listOf(
-            ir.tipstopnetwork.sedatype.speech.SpeechSettings.FA_MODEL_STOCK to "مدل استاندارد",
-            ir.tipstopnetwork.sedatype.speech.SpeechSettings.FA_MODEL_LOMBALO to "مدل دقیق‌تر"
-        )) {
-            val b = pillButton(label) {
-                ir.tipstopnetwork.sedatype.speech.SpeechSettings.setFaModel(
-                    this@MainActivity, id
-                )
+        ensembleCounter = TextView(this).apply { textSize = 13f; setPadding(0, 0, 0, dp(8)) }
+        ensCard.addView(ensembleCounter)
+        ensembleSwitch = Switch(this).apply {
+            text = "فعال‌کردن حالت ترکیبی"
+            textSize = 14f
+            setTextColor(palette.onSurface)
+            setOnCheckedChangeListener { _, isChecked ->
+                SpeechSettings.setEnsemble(this@MainActivity, isChecked)
                 refreshAll()
             }
-            faCreated[id] = b
-            faRow.addView(b, LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
-            ).apply { marginStart = dp(3); marginEnd = dp(3) })
         }
-        faModelButtons = faCreated
-        card3.addView(faRow)
-        root.addView(card3)
+        ensCard.addView(ensembleSwitch)
+        ensembleNote = TextView(this).apply {
+            textSize = 12f
+            setTextColor(palette.tertiary)
+            setPadding(0, dp(6), 0, 0)
+        }
+        ensCard.addView(ensembleNote)
+        root.addView(ensCard)
 
-        // Microphone permission card.
+        // ---- Microphone permission card --------------------------
         val micCard = cardContainer()
         micCard.addView(cardTitle("مجوز میکروفون"))
         micStatus.apply { textSize = 13f; setPadding(0, dp(6), 0, dp(10)) }
@@ -247,8 +203,7 @@ class MainActivity : Activity() {
         ))
         root.addView(micCard)
 
-        // ---- Settings section: the speech-mode selector lives ONLY
-        // here in the app (v0.3) — the keyboard reads it silently.
+        // ---- Settings: speech mode -------------------------------
         root.addView(TextView(this).apply {
             text = "تنظیمات"
             textSize = 20f
@@ -283,7 +238,7 @@ class MainActivity : Activity() {
         modeCard.addView(modeDescription)
         root.addView(modeCard)
 
-        // Hero: open the dictation test screen.
+        // Hero: dictation test screen.
         val dictation = Button(this).apply {
             text = "🎤  تست دیکته"
             textSize = 18f
@@ -298,7 +253,7 @@ class MainActivity : Activity() {
         ).apply { topMargin = dp(8) })
 
         root.addView(TextView(this).apply {
-            text = "نسخه ۰٫۳ — کیبورد به سبک Gboard؛ انتخاب حالت آفلاین/آنلاین فقط از همین بخش تنظیمات؛ " +
+            text = "نسخه ۰٫۴ — هفت پک آفلاین قابل دانلود + حالت ترکیبی موتورها؛ " +
                 "صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(palette.outline)
@@ -310,6 +265,64 @@ class MainActivity : Activity() {
             setBackgroundColor(palette.background)
             addView(root)
         })
+    }
+
+    private fun packRow(def: PackDef): View {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            background = roundedFill(palette.surfaceContainer, 16, palette.glassEdge)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        box.addView(TextView(this).apply {
+            text = def.nameFa
+            textSize = 14f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTextColor(palette.onSurface)
+        })
+        box.addView(TextView(this).apply {
+            val mb = def.totalBytes / (1024.0 * 1024.0)
+            text = "موتور: ${def.familyFa} — حجم: %.0f مگابایت — مجوز: ${def.licenseFa}\n${def.noteFa}".format(mb)
+            textSize = 11.5f
+            setTextColor(palette.onSurfaceVariant)
+            setPadding(0, dp(3), 0, dp(6))
+        })
+        if (def.id == Packs.ID_NEMOTRON) {
+            box.addView(TextView(this).apply {
+                text = "مدل Nemotron تحت مجوز OpenMDW-1.1 است؛ برای استفاده تجاری شرایط آن را بخوانید."
+                textSize = 11f
+                setTextColor(palette.tertiary)
+                setPadding(0, 0, 0, dp(6))
+            })
+        }
+        val status = TextView(this).apply { textSize = 12f; setPadding(0, 0, 0, dp(6)) }
+        box.addView(status)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val dl = pillButton("دانلود") { startPackDownload(def) }
+        val del = pillButton("حذف") {
+            Packs.delete(this@MainActivity, def)
+            refreshAll()
+            Toast.makeText(this@MainActivity, "پک حذف شد", Toast.LENGTH_SHORT).show()
+        }
+        val sel = pillButton("انتخاب به‌عنوان موتور آفلاین") {
+            SpeechSettings.setActivePack(this@MainActivity, def.id)
+            refreshAll()
+        }
+        for (b in listOf(dl, del, sel)) {
+            row.addView(b, LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { marginStart = dp(3); marginEnd = dp(3) })
+        }
+        box.addView(row)
+        packViews[def.id] = PackViews(status, dl, del, sel)
+        return box
     }
 
     private fun cardContainer(): LinearLayout = LinearLayout(this).apply {
@@ -331,10 +344,7 @@ class MainActivity : Activity() {
     }
 
     private fun stepCard(
-        title: String,
-        statusView: TextView,
-        buttonText: String,
-        onClick: () -> Unit
+        title: String, statusView: TextView, buttonText: String, onClick: () -> Unit
     ): View {
         val card = cardContainer()
         card.addView(cardTitle(title))
@@ -358,70 +368,29 @@ class MainActivity : Activity() {
 
     // --------------------------------------------------------- actions
 
-    private fun startModelDownload() {
+    private fun startPackDownload(def: PackDef) {
         if (downloading) return
         downloading = true
-        downloadProgress.visibility = View.VISIBLE
-        downloadPercent.visibility = View.VISIBLE
-        downloadProgress.progress = 0
-        downloadButton.isEnabled = false
+        packProgress.visibility = View.VISIBLE
+        packPercent.visibility = View.VISIBLE
+        packProgress.progress = 0
         Thread {
-            val result = ModelStore.download(this) { pct ->
+            val result = Packs.download(this, def) { pct ->
                 runOnUiThread {
-                    downloadProgress.progress = pct
-                    downloadPercent.text = "در حال دانلود پکیج فارسی… $pct٪"
+                    packProgress.progress = pct
+                    packPercent.text = "در حال دانلود «${def.nameFa}»… $pct٪"
                 }
             }
             runOnUiThread {
                 downloading = false
-                downloadButton.isEnabled = true
-                downloadProgress.visibility = View.GONE
-                downloadPercent.visibility = View.GONE
+                packProgress.visibility = View.GONE
+                packPercent.visibility = View.GONE
                 result.fold(
                     onSuccess = {
-                        Toast.makeText(this, "پکیج زبان فارسی آماده است ✅", Toast.LENGTH_LONG).show()
+                        Toast.makeText(this, "پک «${def.nameFa}» آماده است ✅", Toast.LENGTH_LONG).show()
                     },
                     onFailure = { e ->
-                        Toast.makeText(
-                            this, "دانلود ناموفق: ${e.message}", Toast.LENGTH_LONG
-                        ).show()
-                    }
-                )
-                refreshAll()
-            }
-        }.start()
-    }
-
-    private fun startLombaloDownload() {
-        if (downloading) return
-        downloading = true
-        downloadProgress.visibility = View.VISIBLE
-        downloadPercent.visibility = View.VISIBLE
-        downloadProgress.progress = 0
-        lombaloButton.isEnabled = false
-        Thread {
-            val result = ModelStore.downloadLombalo(this) { pct ->
-                runOnUiThread {
-                    downloadProgress.progress = pct
-                    downloadPercent.text = "در حال دانلود مدل دقیق‌تر… $pct٪"
-                }
-            }
-            runOnUiThread {
-                downloading = false
-                lombaloButton.isEnabled = true
-                downloadProgress.visibility = View.GONE
-                downloadPercent.visibility = View.GONE
-                result.fold(
-                    onSuccess = {
-                        Toast.makeText(
-                            this, "مدل دقیق‌تر آماده است ✅ — از دکمه «مدل دقیق‌تر» فعالش کنید",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    },
-                    onFailure = { e ->
-                        Toast.makeText(
-                            this, "دانلود ناموفق: ${e.message}", Toast.LENGTH_LONG
-                        ).show()
+                        Toast.makeText(this, "دانلود ناموفق: ${e.message}", Toast.LENGTH_LONG).show()
                     }
                 )
                 refreshAll()
@@ -430,8 +399,6 @@ class MainActivity : Activity() {
     }
 
     private fun openSystemVoiceSettings() {
-        // Honest label: this opens the SYSTEM voice-input settings; the
-        // system/Google fa-IR pack is downloaded there, not by SedaType.
         try {
             startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
         } catch (e: ActivityNotFoundException) {
@@ -461,52 +428,39 @@ class MainActivity : Activity() {
         val isDefault = Settings.Secure.getString(
             contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD
         ) == myId
-
         setStatus(step1Status, enabled, "فعال است ✅", "هنوز فعال نشده")
         setStatus(step2Status, isDefault, "کیبورد پیش‌فرض است ✅", "هنوز انتخاب نشده")
 
-        val hasModel = ModelStore.isDownloaded(this)
-        if (hasModel) {
-            val mb = ModelStore.downloadedSize(this) / (1024.0 * 1024.0)
+        val activeId = SpeechSettings.getActivePack(this)
+        var readyCount = 0
+        for (def in Packs.ALL) {
+            val v = packViews[def.id] ?: continue
+            val ready = Packs.isReady(this, def)
+            if (ready) readyCount++
+            val active = def.id == activeId
             setStatus(
-                step3Status, true,
-                "پکیج فارسی روی دستگاه است ✅ (%.1f مگابایت)".format(mb),
-                ""
+                v.status, ready,
+                if (active) "دانلود شده ✅ — موتور آفلاین فعال" else "دانلود شده ✅",
+                "دانلود نشده"
             )
-        } else {
-            setStatus(step3Status, false, "", "پکیج دانلود نشده — برای دیکته آفلاین لازم است")
+            v.download.text = if (ready) "دانلود مجدد" else "دانلود"
+            v.download.isEnabled = !downloading
+            v.delete.visibility = if (ready) View.VISIBLE else View.GONE
+            v.select.visibility = if (ready && !active) View.VISIBLE else View.GONE
         }
-        downloadButton.text = if (hasModel) "دانلود مجدد پکیج" else "دانلود پکیج زبان فارسی"
-        deleteModelButton.visibility = if (hasModel) View.VISIBLE else View.GONE
+        val totalMb = Packs.totalDiskSize(this) / (1024.0 * 1024.0)
+        storageText.text = "فضای اشغال‌شده توسط پک‌ها: %.0f مگابایت".format(totalMb)
 
-        val hasLombalo = ModelStore.isLombaloDownloaded(this)
-        if (hasLombalo) {
-            val mb = ModelStore.lombaloFile(this).length() / (1024.0 * 1024.0)
-            setStatus(
-                lombaloStatus, true,
-                "مدل دقیق‌تر روی دستگاه است ✅ (%.1f مگابایت)".format(mb), ""
-            )
-        } else {
-            setStatus(lombaloStatus, false, "", "مدل دقیق‌تر دانلود نشده (اختیاری)")
+        ensembleCounter.text =
+            "$readyCount از ${Packs.ALL.size} پک دانلود شده — برای ترکیب حداقل ۲ پک لازم است"
+        val ensOn = SpeechSettings.isEnsemble(this)
+        if (ensembleSwitch.isChecked != ensOn) ensembleSwitch.isChecked = ensOn
+        ensembleNote.text = when {
+            ensOn && readyCount >= 2 -> "حالت ترکیبی فعال است: دیکته با همه پک‌های دانلودشده انجام و رأی‌گیری می‌شود."
+            ensOn -> "حالت ترکیبی روشن است ولی پک کافی نیست؛ فعلاً موتور تکی فعال کار می‌کند."
+            else -> ""
         }
-        lombaloButton.text = if (hasLombalo) "دانلود مجدد مدل دقیق‌تر" else "دانلود مدل دقیق‌تر"
-        lombaloDeleteButton.visibility = if (hasLombalo) View.VISIBLE else View.GONE
-        if (::faModelButtons.isInitialized) {
-            val activeFa = ir.tipstopnetwork.sedatype.speech.SpeechSettings.getFaModel(this)
-            for ((id, button) in faModelButtons) {
-                val selected = id == activeFa
-                button.background = roundedFill(
-                    if (selected) palette.primaryContainer else palette.surfaceContainerHigh,
-                    999, palette.glassEdge
-                )
-                button.setTextColor(
-                    if (selected) android.graphics.Color.WHITE else palette.primary
-                )
-                button.isEnabled =
-                    id == ir.tipstopnetwork.sedatype.speech.SpeechSettings.FA_MODEL_STOCK ||
-                        hasLombalo
-            }
-        }
+        ensembleNote.visibility = if (ensembleNote.text.isEmpty()) View.GONE else View.VISIBLE
 
         val micGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
@@ -525,17 +479,15 @@ class MainActivity : Activity() {
                 if (selected) palette.primaryContainer else palette.surfaceContainerHigh,
                 999, palette.glassEdge
             )
-            button.setTextColor(
-                if (selected) android.graphics.Color.WHITE else palette.primary
-            )
+            button.setTextColor(if (selected) android.graphics.Color.WHITE else palette.primary)
         }
         modeDescription.text = when (current) {
             SpeechMode.OFFLINE ->
-                "آفلاین: همه‌چیز روی دستگاه با tinyasr — بدون اینترنت، کاملاً خصوصی."
+                "آفلاین: موتور انتخاب‌شده در بخش پکیج‌ها (یا حالت ترکیبی) روی دستگاه کار می‌کند — بدون اینترنت، کاملاً خصوصی."
             SpeechMode.ONLINE ->
                 "آنلاین: تشخیص گفتار سیستم اندروید (fa-IR) — معمولاً دقیق‌تر، ولی نیازمند اینترنت و صدا به سرویس سیستم می‌رود."
             SpeechMode.AUTO ->
-                "خودکار: اگر پکیج فارسی دانلود شده باشد آفلاین کار می‌کند؛ وگرنه اگر اینترنت و سرویس سیستم باشد، آنلاین."
+                "خودکار: اگر پک آفلاین آماده باشد از آن استفاده می‌شود؛ وگرنه اگر اینترنت و سرویس سیستم باشد، آنلاین."
         }
     }
 
@@ -548,8 +500,6 @@ class MainActivity : Activity() {
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         imm.showInputMethodPicker()
     }
-
-    // --------------------------------------------------------- helpers
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 

@@ -35,6 +35,8 @@ object SpeechSettings {
     private const val PREFS = "sedatype_speech"
     private const val KEY_MODE = "mode"
     private const val KEY_FA_MODEL = "fa_model"
+    private const val KEY_ACTIVE_PACK = "active_pack"
+    private const val KEY_ENSEMBLE = "ensemble"
 
     const val FA_MODEL_STOCK = "stock"
     const val FA_MODEL_LOMBALO = "lombalo"
@@ -47,6 +49,31 @@ object SpeechSettings {
     fun setFaModel(context: Context, id: String) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putString(KEY_FA_MODEL, id).apply()
+    }
+
+    /** The pack used as THE offline engine when not in ensemble mode. */
+    fun getActivePack(context: Context): String =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_ACTIVE_PACK, Packs.ID_TINYASR) ?: Packs.ID_TINYASR
+
+    fun setActivePack(context: Context, packId: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_ACTIVE_PACK, packId).apply()
+        // Keep the tinyasr-family sub-choice in sync for the old path.
+        when (packId) {
+            Packs.ID_LOMBALO -> setFaModel(context, FA_MODEL_LOMBALO)
+            Packs.ID_TINYASR -> setFaModel(context, FA_MODEL_STOCK)
+        }
+    }
+
+    /** Ensemble (ROVER voting) toggle — lives in the app, not the keyboard. */
+    fun isEnsemble(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_ENSEMBLE, false)
+
+    fun setEnsemble(context: Context, on: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_ENSEMBLE, on).apply()
     }
 
     fun getMode(context: Context): SpeechMode {
@@ -117,7 +144,10 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
     @Volatile private var listener: SpeechEngine.Listener? = null
     @Volatile private var pinnedBigCores = 0
 
-    override fun isModelDownloaded(): Boolean = ModelStore.isDownloaded(appContext)
+    override fun isModelDownloaded(): Boolean =
+        ModelStore.isDownloaded(appContext) ||
+            (SpeechSettings.getFaModel(appContext) == SpeechSettings.FA_MODEL_LOMBALO &&
+                ModelStore.isLombaloDownloaded(appContext))
 
     override fun startListening(listener: SpeechEngine.Listener) {
         this.listener = listener
@@ -264,6 +294,68 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
     private fun releaseEffects() {
         for (fx in audioEffects) runCatching { fx.release() }
         audioEffects.clear()
+    }
+
+    /**
+     * Buffer transcription (v0.4): runs one recorded utterance through
+     * a fresh session and returns the final text. Used by the
+     * ensemble path, which needs every engine to hear the SAME audio.
+     * Loads the requested pack file directly (stock or lombalo),
+     * independent of the streaming session's loaded model.
+     * Blocking — call from a background thread.
+     */
+    fun transcribeBuffer(samples: FloatArray, lombalo: Boolean): String? {
+        val modelFile = if (lombalo) ModelStore.lombaloFile(appContext)
+        else ModelStore.modelFile(appContext)
+        if (!modelFile.exists() || !ModelStore.vadFile(appContext).exists()) return null
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var result: String? = null
+        worker.execute {
+            result = runCatching {
+                val errOut = arrayOfNulls<String>(1)
+                val ptr = TinyAsrNative.nativeLoadFromFiles(
+                    modelFile.absolutePath,
+                    ModelStore.vadFile(appContext).absolutePath,
+                    2, errOut
+                )
+                if (ptr == 0L) return@runCatching null
+                try {
+                    val sp = TinyAsrNative.nativeSessionNew(ptr, "fa,en", "fa", 4)
+                    if (sp == 0L) return@runCatching null
+                    try {
+                        val committed = StringBuilder()
+                        var partial = ""
+                        var offset = 0
+                        val chunk = 1600
+                        while (offset < samples.size) {
+                            val len = minOf(chunk, samples.size - offset)
+                            val slice = samples.copyOfRange(offset, offset + len)
+                            val ev = TinyAsrNative.nativeSessionPush(sp, slice, len)
+                            if (ev != null && ev.isNotEmpty()) {
+                                partial = dispatch(ev, committed, partial)
+                            }
+                            offset += len
+                        }
+                        val tail = TinyAsrNative.nativeSessionPush(sp, FloatArray(4800), 4800)
+                        if (tail != null && tail.isNotEmpty()) {
+                            partial = dispatch(tail, committed, partial)
+                        }
+                        val fin = TinyAsrNative.nativeSessionFinish(sp)
+                        if (fin != null && fin.isNotEmpty()) {
+                            dispatch(fin, committed, partial)
+                        }
+                        committed.toString().trim().ifEmpty { null }
+                    } finally {
+                        runCatching { TinyAsrNative.nativeSessionFree(sp) }
+                    }
+                } finally {
+                    runCatching { TinyAsrNative.nativeFreeModel(ptr) }
+                }
+            }.getOrNull()
+            latch.countDown()
+        }
+        latch.await(180, java.util.concurrent.TimeUnit.SECONDS)
+        return result
     }
 
     /** Pre-loads the model on the worker so the first dictation is instant. */
@@ -535,6 +627,8 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
     private val appContext = context.applicationContext
     private val offline by lazy { TinyAsrSpeechEngine(appContext) }
     private val online by lazy { OnlineSpeechEngine(appContext) }
+    private val ensemble by lazy { EnsembleEngine(appContext, offline) }
+    private val bufferedEngines = HashMap<String, RecordedBufferEngine>()
 
     @Volatile private var active: SpeechEngine? = null
 
@@ -543,26 +637,47 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
     override val lastError: String?
         get() = active?.lastError
 
+    private fun activePackReady(): Boolean =
+        Packs.isReady(appContext, Packs.byId(SpeechSettings.getActivePack(appContext)))
+
+    private fun ensembleActive(): Boolean =
+        SpeechSettings.isEnsemble(appContext) && Packs.readyPacks(appContext).size >= 2
+
+    /** The offline delegate for the current settings (v0.4 routing). */
+    private fun offlineDelegate(): SpeechEngine {
+        if (ensembleActive()) return ensemble
+        val packId = SpeechSettings.getActivePack(appContext)
+        return when (Packs.byId(packId).kind) {
+            PackKind.TINYASR_STOCK, PackKind.TINYASR_LOMBALO -> offline
+            else -> bufferedEngines.getOrPut(packId) {
+                RecordedBufferEngine(appContext, packId)
+            }
+        }
+    }
+
     /** The engine a new listening session would actually use right now. */
     fun effectiveMode(): SpeechMode = when (SpeechSettings.getMode(appContext)) {
         SpeechMode.OFFLINE -> SpeechMode.OFFLINE
         SpeechMode.ONLINE -> SpeechMode.ONLINE
         SpeechMode.AUTO -> when {
-            ModelStore.isDownloaded(appContext) -> SpeechMode.OFFLINE
+            activePackReady() || ensembleActive() -> SpeechMode.OFFLINE
             online.isAvailable() && isNetworkUp() -> SpeechMode.ONLINE
             else -> SpeechMode.OFFLINE
         }
     }
 
     fun effectiveModeLabel(): String = when (effectiveMode()) {
-        SpeechMode.OFFLINE -> "آفلاین — روی دستگاه (tinyasr)"
+        SpeechMode.OFFLINE -> when {
+            ensembleActive() -> "ترکیبی — رأی‌گیری موتورها (ROVER)"
+            else -> "آفلاین — ${Packs.byId(SpeechSettings.getActivePack(appContext)).nameFa}"
+        }
         SpeechMode.ONLINE -> "آنلاین — تشخیص گفتار سیستم"
         SpeechMode.AUTO -> "خودکار"
     }
 
     fun isOnlineAvailable(): Boolean = online.isAvailable()
 
-    /** Pre-loads the offline model (if downloaded) in the background. */
+    /** Pre-loads the tinyasr model (if downloaded) in the background. */
     fun warmUp() {
         runCatching { offline.warmUp() }
     }
@@ -573,11 +688,11 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
-    override fun isModelDownloaded(): Boolean = ModelStore.isDownloaded(appContext)
+    override fun isModelDownloaded(): Boolean = activePackReady()
 
     override fun startListening(listener: SpeechEngine.Listener) {
         val delegate: SpeechEngine = when (effectiveMode()) {
-            SpeechMode.OFFLINE -> offline
+            SpeechMode.OFFLINE -> offlineDelegate()
             else -> online
         }
         active = delegate
@@ -599,5 +714,7 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
     override fun release() {
         runCatching { offline.release() }
         runCatching { online.release() }
+        if (ensembleActive()) runCatching { ensemble.release() }
+        bufferedEngines.values.forEach { runCatching { it.release() } }
     }
 }

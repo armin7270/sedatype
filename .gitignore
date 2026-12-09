@@ -4,3 +4,6 @@ app/build/
 local.properties
 *.iml
 .idea/
+# Native runtimes are built/downloaded in CI, never committed:
+app/src/main/jniLibs/
+app/libs/
