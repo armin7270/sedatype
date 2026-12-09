@@ -45,6 +45,9 @@ class AudioBufferRecorder {
         }
         val pcm = ByteArrayOutputStream()
         val buf = ShortArray(1600)
+        // 180 s hard cap, ENFORCED by the loop condition below: at
+        // the cap the loop exits cleanly and the caller transcribes
+        // whatever was captured (verified v0.4.1).
         val maxSamples = sampleRate * 180
         var total = 0
         recording.set(true)
@@ -107,8 +110,15 @@ abstract class BufferSpeechEngine(context: Context) : SpeechEngine {
             return
         }
         if (sessionActive) return
+        if (!EngineSessionGuard.tryAcquire()) {
+            state = SpeechEngine.State.ERROR
+            listener.onStateChanged(state)
+            listener.onError(EngineSessionGuard.BUSY_MESSAGE)
+            return
+        }
         sessionActive = true
-        worker.execute {
+        try {
+            worker.execute {
             try {
                 state = SpeechEngine.State.LISTENING
                 listener.onStateChanged(state)
@@ -134,11 +144,19 @@ abstract class BufferSpeechEngine(context: Context) : SpeechEngine {
                 fail(e.message ?: "خطای موتور گفتار")
             } finally {
                 sessionActive = false
+                EngineSessionGuard.release()
             }
+            }
+        } catch (e: Exception) { // worker already shut down (released)
+            sessionActive = false
+            EngineSessionGuard.release()
         }
     }
 
     protected open fun onProcessingStart(listener: SpeechEngine.Listener) {}
+
+    /** Runs on the worker AFTER all queued session work has drained. */
+    protected open fun onWorkerDrained() {}
 
     protected fun fail(message: String) {
         lastError = message
@@ -153,6 +171,11 @@ abstract class BufferSpeechEngine(context: Context) : SpeechEngine {
 
     override fun release() {
         recorder.stop()
+        // Close ordering (v0.4.1): stop flag first, then the drain
+        // hook runs ON the worker after in-flight transcription
+        // finishes — native handles are closed there, never from the
+        // caller's thread while a session might still use them.
+        runCatching { worker.execute { runCatching { onWorkerDrained() } } }
         worker.shutdown()
     }
 }
@@ -169,6 +192,10 @@ class RecordedBufferEngine(context: Context, private val packId: String) :
 
     override fun transcribe(samples: FloatArray): String? =
         PackTranscribers.transcribe(appContext, Packs.byId(packId), samples)
+
+    override fun onWorkerDrained() {
+        PackTranscribers.closePack(packId)
+    }
 }
 
 /**
@@ -212,5 +239,9 @@ class EnsembleEngine(
         if (hypotheses.isEmpty()) return null
         if (hypotheses.size == 1) return hypotheses.values.first()
         return RoverCombiner.combine(hypotheses).ifEmpty { null }
+    }
+
+    override fun onWorkerDrained() {
+        PackTranscribers.closeAll()
     }
 }
