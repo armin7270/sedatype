@@ -7,6 +7,8 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
+import android.os.Handler
+import android.os.Looper
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
@@ -53,10 +55,24 @@ class SedaTypeInputMethodService : InputMethodService() {
     private var textKeyboardView: View? = null
     private var voicePanelView: View? = null
     private var emojiPanelView: View? = null
+    private var symbolsPanelView: View? = null
 
     private var voiceStatus: TextView? = null
     private var voiceMicButton: Button? = null
     @Volatile private var voiceListening = false
+
+    // Pending-send state machine (v0.4.1, BUG: «ارسال» race).
+    // Engine results are ASYNC: the final transcript can arrive
+    // after «ارسال» was tapped. If send is pressed while the engine
+    // is still listening/processing, we do NOT send immediately —
+    // we stop the engine, wait for its final result, commit it, and
+    // only then perform the send. Stale callbacks from a finished
+    // session are dropped via [acceptingResults] + [voiceGeneration].
+    @Volatile private var pendingSend = false
+    @Volatile private var acceptingResults = false
+    @Volatile private var voiceGeneration = 0
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var enterButton: Button? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -74,6 +90,8 @@ class SedaTypeInputMethodService : InputMethodService() {
         textKeyboardView = null
         voicePanelView = null
         emojiPanelView = null
+        symbolsPanelView = null
+        enterButton = null
         return textKeyboard()
     }
 
@@ -82,13 +100,31 @@ class SedaTypeInputMethodService : InputMethodService() {
         // The keyboard ALWAYS opens in text mode — never the voice panel.
         if (voiceListening) engine?.stopListening()
         voiceListening = false
+        pendingSend = false
+        acceptingResults = false
+        voiceGeneration++
         setInputView(textKeyboard())
+        updateEnterLabel(info)
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
         if (voiceListening) engine?.stopListening()
         voiceListening = false
+        pendingSend = false
+        acceptingResults = false
+        voiceGeneration++
         super.onFinishInputView(finishingInput)
+    }
+
+    /** Gboard-style: the round enter key shows ➜ for SEND/SEARCH editors, ↵ otherwise. */
+    private fun updateEnterLabel(info: EditorInfo?) {
+        val b = enterButton ?: return
+        val options = info?.imeOptions ?: 0
+        val action = options and EditorInfo.IME_MASK_ACTION
+        val noEnterAction = options and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0
+        b.text = if (!noEnterAction &&
+            (action == EditorInfo.IME_ACTION_SEND || action == EditorInfo.IME_ACTION_SEARCH)
+        ) "➜" else "↵"
     }
 
     private fun isNightMode(): Boolean =
@@ -104,43 +140,103 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun emojiPanel(): View =
         emojiPanelView ?: buildEmojiPanel().also { emojiPanelView = it }
 
+    private fun symbolsPanel(): View =
+        symbolsPanelView ?: buildSymbolsPanel().also { symbolsPanelView = it }
+
+    // ------------------------------------------------------ symbols page (؟۱۲۳)
+
+    private fun buildSymbolsPanel(): View {
+        val root = keyboardRoot()
+        root.addView(keyRow(PersianKeyboardLayout.NUMBER_ROW))
+        root.addView(keyRow("؟!@#٪&*()_+-="))
+        root.addView(keyRow(".,:;'\"/\\|~<>"))
+        val back = rowLayout()
+        back.addView(actionKey("ابج", special = true) { setInputView(textKeyboard()) }, weight = 1.4f)
+        back.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 3.5f)
+        back.addView(actionKey("⌫", special = true) { sendBackspace() }, weight = 1.2f)
+        root.addView(back)
+        return root
+    }
+
     // ------------------------------------------------------ text mode
 
     private fun buildTextKeyboard(): View {
         val root = keyboardRoot()
 
-        // Compact Gboard-style toolbar: mic, spacer, settings, switcher.
+        // Gboard-style suggestion strip (~42dp): the four toolbar
+        // icons are distributed EVENLY across the width — no spacer,
+        // no big empty gaps (v0.4.1).
         val toolbar = rowLayout(dp(TOOLBAR_HEIGHT_DP))
         toolbar.addView(iconKey("🎤") { openVoicePanel() }, weight = 1f)
-        toolbar.addView(spacer(), weight = 5f)
+        toolbar.addView(iconKey("😊") { setInputView(emojiPanel()) }, weight = 1f)
         toolbar.addView(iconKey("⚙") { openApp() }, weight = 1f)
-        toolbar.addView(iconKey("⌨") {
-            val imm = getSystemService(INPUT_METHOD_SERVICE)
-                as android.view.inputmethod.InputMethodManager
-            imm.showInputMethodPicker()
-        }, weight = 1f)
+        toolbar.addView(iconKey("⌨") { showPicker() }, weight = 1f)
         root.addView(toolbar)
 
         root.addView(keyRow(PersianKeyboardLayout.NUMBER_ROW))
-        for (row in PersianKeyboardLayout.LETTER_ROWS) {
-            root.addView(keyRow(row))
+        PersianKeyboardLayout.LETTER_ROWS.forEachIndexed { index, row ->
+            if (index == PersianKeyboardLayout.LETTER_ROWS.lastIndex) {
+                // Third row carries ⌫ at its (visual) end, like Gboard.
+                val r = rowLayout()
+                for (ch in row) r.addView(textKey(ch.toString()), weight = 1f)
+                r.addView(actionKey("⌫", special = true) { sendBackspace() }, weight = 1.3f)
+                root.addView(r)
+            } else {
+                root.addView(keyRow(row))
+            }
         }
 
-        // Bottom row, Gboard style.
-        val util = rowLayout()
-        util.addView(actionKey("⌫", special = true) { sendBackspace() }, weight = 1.2f)
-        util.addView(textKey(PersianKeyboardLayout.COMMA), weight = 1f)
-        util.addView(actionKey("نیم‌فاصله", smallLabel = true) {
+        // Bottom row, mirroring Gboard:
+        // [؟۱۲۳] [😊+،] [🌐] [space «فارسی»] [نیم‌فاصله] [.] [➜ blue circle]
+        val util = rowLayout(BOTTOM_ROW_HEIGHT_DP)
+        util.addView(actionKey("؟۱۲۳", smallLabel = true, special = true) {
+            setInputView(symbolsPanel())
+        }, weight = 1.2f)
+        val emojiComma = actionKey("😊،", special = true) {
+            commit(PersianKeyboardLayout.COMMA)
+        }
+        emojiComma.setOnLongClickListener {
+            setInputView(emojiPanel())
+            true
+        }
+        util.addView(emojiComma, weight = 1f)
+        util.addView(actionKey("🌐", special = true) { showPicker() }, weight = 1f)
+        util.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 3.6f)
+        util.addView(actionKey("نیم‌فاصله", smallLabel = true, special = true) {
             commit(PersianKeyboardLayout.ZWNJ)
-        }, weight = 1.5f)
-        util.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 3.5f)
-        util.addView(textKey(PersianKeyboardLayout.PERIOD), weight = 1f)
-        util.addView(textKey(PersianKeyboardLayout.QUESTION), weight = 1f)
-        util.addView(actionKey("😊", special = true) { setInputView(emojiPanel()) }, weight = 1f)
-        util.addView(actionKey("↵", special = true) { sendEnter() }, weight = 1.2f)
-        root.addView(util)
+        }, weight = 0.9f)
+        util.addView(textKey(PersianKeyboardLayout.PERIOD), weight = 0.8f)
+        // Prominent BLUE CIRCLE enter (Gboard-style), ~52dp.
+        val enter = Button(this).apply {
+            text = "↵"
+            textSize = 20f
+            setTextColor(Color.WHITE)
+            isAllCaps = false
+            setSingleLine(true)
+            includeFontPadding = false
+            minHeight = 0; minimumHeight = 0; minWidth = 0; minimumWidth = 0
+            stateListAnimator = null
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(palette.accent)
+            }
+            setOnClickListener { sendEnter() }
+        }
+        enterButton = enter
+        val enterLp = LinearLayout.LayoutParams(dp(52), dp(52)).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            marginStart = dp(4)
+            marginEnd = dp(2)
+        }
+        util.addView(enter, enterLp)
 
         return root
+    }
+
+    private fun showPicker() {
+        val imm = getSystemService(INPUT_METHOD_SERVICE)
+            as android.view.inputmethod.InputMethodManager
+        imm.showInputMethodPicker()
     }
 
     private fun keyRow(chars: String): View {
@@ -214,6 +310,9 @@ class SedaTypeInputMethodService : InputMethodService() {
         backRow.addView(actionKey("بازگشت به کیبورد متنی") {
             if (voiceListening) engine?.stopListening()
             voiceListening = false
+            pendingSend = false
+            acceptingResults = false
+            voiceGeneration++
             setInputView(textKeyboard())
         }, weight = 1f)
         root.addView(backRow)
@@ -246,23 +345,50 @@ class SedaTypeInputMethodService : InputMethodService() {
             voiceStatus?.text = "تشخیص گفتار آنلاین سیستم روی این دستگاه در دسترس نیست"
             return
         }
+        voiceGeneration++
+        pendingSend = false
+        acceptingResults = true
         e.startListening(voiceListener)
     }
 
     private val voiceListener = object : SpeechEngine.Listener {
         override fun onPartialResult(text: String) {
+            // Drop stale partials and anything arriving while a
+            // pending send is being finalized.
+            if (!acceptingResults || pendingSend || !voiceListening) return
             currentInputConnection?.setComposingText(text, 1)
             // Live partial in the status line too — user SEES it working.
             if (text.isNotBlank()) voiceStatus?.text = text.take(90)
         }
         override fun onFinalResult(text: String) {
+            if (!acceptingResults && !pendingSend) return // stale callback
             voiceListening = false
+            val send = pendingSend
+            pendingSend = false
+            acceptingResults = false
+            voiceGeneration++ // invalidate any stragglers from this session
             currentInputConnection?.commitText(text, 1)
-            // Stay in the voice panel — sending is a separate, explicit tap.
-            voiceStatus?.text = "متن وارد شد ✅ — برای فرستادن، «ارسال» را بزنید"
-            voiceMicButton?.text = "🎤"
+            if (send) {
+                completeSend()
+            } else {
+                // Stay in the voice panel — sending is a separate, explicit tap.
+                voiceStatus?.text = "متن وارد شد ✅ — برای فرستادن، «ارسال» را بزنید"
+                voiceMicButton?.text = "🎤"
+            }
         }
         override fun onError(message: String) {
+            if (pendingSend) {
+                // Even on error, honor the send: whatever text is
+                // already in the field gets sent.
+                pendingSend = false
+                acceptingResults = false
+                voiceListening = false
+                voiceGeneration++
+                completeSend()
+                return
+            }
+            if (!acceptingResults) return // stale callback
+            acceptingResults = false
             voiceListening = false
             currentInputConnection?.finishComposingText()
             voiceStatus?.text = message
@@ -278,6 +404,14 @@ class SedaTypeInputMethodService : InputMethodService() {
         }
     }
 
+    /** Shared tail of a send: drop composing remnants, fire the editor action, back to text panel. */
+    private fun completeSend() {
+        currentInputConnection?.finishComposingText()
+        performSendAction()
+        voiceMicButton?.text = "🎤"
+        setInputView(textKeyboard())
+    }
+
     private fun onVoiceMicPressed() {
         if (voiceListening) {
             engine?.stopListening()
@@ -288,12 +422,36 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     /**
-     * «ارسال» — commit any pending (composing) text, trigger the
-     * editor's send action, then return to the text panel.
+     * «ارسال» (v0.4.1 state machine).
+     *
+     * If the engine is still LISTENING or PROCESSING (voiceListening
+     * stays true until the final/error callback), do NOT send yet:
+     * the final transcript hasn't been committed, and sending now
+     * both loses it and lets it pop back into the cleared field when
+     * it arrives late (the exact reported bug). Instead: mark
+     * pendingSend, stop the engine, and let onFinalResult/onError
+     * complete the send. Otherwise send immediately.
      */
     private fun onSendPressed() {
-        if (voiceListening) engine?.stopListening()
-        voiceListening = false
+        if (voiceListening) {
+            pendingSend = true
+            acceptingResults = true
+            engine?.stopListening()
+            voiceStatus?.text = "در حال ارسال…"
+            // Safety net: if the engine never calls back, send
+            // whatever is in the field after 20 s.
+            val gen = voiceGeneration
+            mainHandler.postDelayed({
+                if (pendingSend && voiceGeneration == gen) {
+                    pendingSend = false
+                    acceptingResults = false
+                    voiceListening = false
+                    voiceGeneration++
+                    completeSend()
+                }
+            }, 20_000)
+            return
+        }
         currentInputConnection?.finishComposingText()
         performSendAction()
         setInputView(textKeyboard())
@@ -336,10 +494,21 @@ class SedaTypeInputMethodService : InputMethodService() {
         val noEnterAction = options and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0
         if (ei != null && !noEnterAction &&
             action != EditorInfo.IME_ACTION_NONE &&
-            action != EditorInfo.IME_ACTION_UNSPECIFIED &&
-            ic.performEditorAction(action)
+            action != EditorInfo.IME_ACTION_UNSPECIFIED
         ) {
-            return true
+            if (ic.performEditorAction(action)) {
+                // After a successful SEND/SEARCH, drop any composing
+                // remnants so nothing lingers in the field (v0.4.1).
+                if (action == EditorInfo.IME_ACTION_SEND ||
+                    action == EditorInfo.IME_ACTION_SEARCH
+                ) {
+                    ic.finishComposingText()
+                }
+                return true
+            }
+            // A SEND action was attempted: never fall back to a raw
+            // ENTER afterwards (it could insert a newline or re-send).
+            if (action == EditorInfo.IME_ACTION_SEND) return true
         }
         ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
         ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
@@ -369,8 +538,6 @@ class SedaTypeInputMethodService : InputMethodService() {
             ).apply { bottomMargin = dp(4) }
         }
 
-    private fun spacer(): View = View(this)
-
     private fun textKey(label: String): Button = keyButton(label, smallLabel = false) { commit(label) }
 
     private fun iconKey(label: String, onClick: () -> Unit): Button =
@@ -384,11 +551,11 @@ class SedaTypeInputMethodService : InputMethodService() {
         onClick: () -> Unit
     ): Button = keyButton(label, smallLabel, special, accent, flat = false, onClick = onClick)
 
+    /** Borderless Gboard-style key face: flat color, 6dp corners, NO stroke (v0.4.1). */
     private fun keyBackground(color: Int): GradientDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
-        cornerRadius = dp(5).toFloat()
+        cornerRadius = dp(6).toFloat()
         setColor(color)
-        if (palette.keyBorder != Color.TRANSPARENT) setStroke(dp(1), palette.keyBorder)
     }
 
     private fun keyButton(
@@ -411,6 +578,9 @@ class SedaTypeInputMethodService : InputMethodService() {
         minWidth = 0
         minimumWidth = 0
         stateListAnimator = null // no elevation animation — instant taps
+        // Subtle static shadow only (Gboard keys have no borders);
+        // toolbar icons (flat) get none.
+        elevation = if (flat) 0f else dp(1).toFloat()
         setPadding(dp(2), 0, dp(2), 0)
         setTextColor(
             when {
@@ -439,7 +609,8 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     private companion object {
         const val KEY_HEIGHT_DP = 48
-        const val TOOLBAR_HEIGHT_DP = 40
+        const val TOOLBAR_HEIGHT_DP = 42
+        const val BOTTOM_ROW_HEIGHT_DP = 56
         const val SPACE_LABEL = "فارسی"
     }
 }
@@ -455,11 +626,13 @@ private data class GboardPalette(
     val accent: Int
 ) {
     companion object {
+        // v0.4.1 Gboard match: light-gray board, white borderless
+        // keys, gray-tinted special keys.
         val Light = GboardPalette(
-            background = Color.parseColor("#FFFFFF"),
+            background = Color.parseColor("#F0F1F3"),
             key = Color.parseColor("#FFFFFF"),
-            keyBorder = Color.parseColor("#DADCE0"),
-            specialKey = Color.parseColor("#DADCE0"),
+            keyBorder = Color.TRANSPARENT,
+            specialKey = Color.parseColor("#D8DBDF"),
             onSurface = Color.parseColor("#202124"),
             statusText = Color.parseColor("#5F6368"),
             accent = Color.parseColor("#1A73E8")
@@ -468,7 +641,7 @@ private data class GboardPalette(
             background = Color.parseColor("#202124"),
             key = Color.parseColor("#3C4043"),
             keyBorder = Color.TRANSPARENT,
-            specialKey = Color.parseColor("#2D2E30"),
+            specialKey = Color.parseColor("#2E3134"),
             onSurface = Color.parseColor("#E8EAED"),
             statusText = Color.parseColor("#9AA0A6"),
             accent = Color.parseColor("#1A73E8")
