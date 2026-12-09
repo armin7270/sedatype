@@ -115,22 +115,22 @@ class DictationActivity : Activity() {
             layoutDirection = View.LAYOUT_DIRECTION_RTL
             setPadding(0, dp(14), 0, 0)
         }
-        actions.addView(actionButton("کپی") {
+        actions.addView(actionButton("کپی", 1f) {
             val text = transcript.text.toString()
             if (text.isNotBlank()) {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("sedatype", text))
                 Toast.makeText(this, "کپی شد", Toast.LENGTH_SHORT).show()
             }
-        }, 1f)
-        actions.addView(actionButton("پاک کردن") {
+        })
+        actions.addView(actionButton("پاک کردن", 1f) {
             transcript.text = ""
             statusLabel.text = "برای شروع، دکمه میکروفون را بزنید"
-        }, 1f)
-        actions.addView(actionButton("تلاش مجدد") {
+        })
+        actions.addView(actionButton("تلاش مجدد", 1f) {
             transcript.text = ""
             onMicTapped()
-        }, 1f)
+        })
         root.addView(actions)
 
         setContentView(ScrollView(this).apply {
@@ -140,7 +140,7 @@ class DictationActivity : Activity() {
         refreshModeLabel()
     }
 
-    private fun actionButton(label: String, onClick: () -> Unit, weight: Float): Button =
+    private fun actionButton(label: String, weight: Float, onClick: () -> Unit): Button =
         Button(this).apply {
             text = label
             setTextColor(palette.primary)
