@@ -274,7 +274,7 @@ class MainActivity : Activity() {
     private fun pillButton(label: String, onClick: () -> Unit): Button = Button(this).apply {
         text = label
         isAllCaps = false
-        singleLine = true
+        setSingleLine(true)
         maxLines = 1
         setTextColor(palette.primary)
         background = roundedFill(palette.surfaceContainerHigh, 999, palette.glassEdge)
