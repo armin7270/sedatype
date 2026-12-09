@@ -1,8 +1,12 @@
 package ir.tipstopnetwork.sedatype.ime
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -11,26 +15,48 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
-import ir.tipstopnetwork.sedatype.speech.PlaceholderSpeechEngine
+import ir.tipstopnetwork.sedatype.MainActivity
+import ir.tipstopnetwork.sedatype.speech.ModeSpeechEngine
 import ir.tipstopnetwork.sedatype.speech.SpeechEngine
+import ir.tipstopnetwork.sedatype.speech.SpeechMode
+import ir.tipstopnetwork.sedatype.speech.SpeechSettings
+import ir.tipstopnetwork.sedatype.speech.speechModeLabel
 import ir.tipstopnetwork.sedatype.theme.AuroraColors
 import ir.tipstopnetwork.sedatype.theme.AuroraPalette
 
 /**
- * SedaType keyboard (IME) — v0.1 skeleton.
+ * SedaType keyboard (IME) — v0.2.
  *
- * What works: a real Persian text keyboard (standard fa-IR layout +
- * Persian digits) that commits characters through the InputConnection,
- * backspace, enter, ZWNJ (نیم‌فاصله), and a mode switch to the voice panel.
+ * Text mode (ALWAYS the default on open): standard fa-IR layout +
+ * Persian digits, backspace, enter, ZWNJ (نیم‌فاصله). All keys share
+ * one uniform height and single-line labels (v0.1 bug fix: the
+ * نیم‌فاصله key overflowed its row and wrapped to two lines).
  *
- * What is placeholder: the voice panel. Its mic button honestly shows
- * «به‌زودی» — no audio is recorded and nothing is faked. The real engine
- * (tinyasr, GPL-3.0) plugs into [SpeechEngine] in v0.2.
+ * Voice panel: mode selector (خودکار/آفلاین/آنلاین) + visible active
+ * mode, and real recognition through [ModeSpeechEngine] — offline
+ * tinyasr or the online system recognizer. Final text is committed
+ * into the editor; partials show as composing text. Missing model /
+ * missing mic permission produce explicit states, never silent fails.
  */
 class SedaTypeInputMethodService : InputMethodService() {
 
-    private val speechEngine: SpeechEngine = PlaceholderSpeechEngine()
+    private var engine: ModeSpeechEngine? = null
     private lateinit var palette: AuroraPalette
+
+    private var voiceStatus: TextView? = null
+    private var voiceMicButton: Button? = null
+    @Volatile private var voiceListening = false
+
+    override fun onCreate() {
+        super.onCreate()
+        engine = ModeSpeechEngine(this)
+    }
+
+    override fun onDestroy() {
+        engine?.release()
+        engine = null
+        super.onDestroy()
+    }
 
     override fun onCreateInputView(): View {
         palette = if (isNightMode()) AuroraColors.Dark else AuroraColors.Light
@@ -39,8 +65,16 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        // Always come up in text mode in v0.1.
+        // The keyboard ALWAYS opens in text mode — never the voice panel.
+        if (voiceListening) engine?.stopListening()
+        voiceListening = false
         setInputView(buildTextKeyboard())
+    }
+
+    override fun onFinishInputView(finishingInput: Boolean) {
+        if (voiceListening) engine?.stopListening()
+        voiceListening = false
+        super.onFinishInputView(finishingInput)
     }
 
     private fun isNightMode(): Boolean =
@@ -52,30 +86,26 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun buildTextKeyboard(): View {
         val root = keyboardRoot()
 
-        // Top toolbar: voice mode + keyboard switcher.
         val toolbar = rowLayout()
         toolbar.addView(actionKey("🎤 صوتی") { setInputView(buildVoicePanel()) }, weight = 2f)
         toolbar.addView(actionKey("⌨️") {
-            // Offer the system keyboard picker so the user can switch away.
-            val imm = getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+            val imm = getSystemService(INPUT_METHOD_SERVICE)
+                as android.view.inputmethod.InputMethodManager
             imm.showInputMethodPicker()
         }, weight = 1f)
         root.addView(toolbar)
 
         root.addView(keyRow(PersianKeyboardLayout.NUMBER_ROW))
-
         for (row in PersianKeyboardLayout.LETTER_ROWS) {
             root.addView(keyRow(row))
         }
 
-        // Utility row: backspace, comma, ZWNJ (نیم‌فاصله), SPACE,
-        // period, question mark, enter.
         val util = rowLayout()
         util.addView(actionKey("⌫") { sendBackspace() }, weight = 1.2f)
         util.addView(textKey(PersianKeyboardLayout.COMMA), weight = 1f)
-        util.addView(actionKey("نیم‌فاصله") {
+        util.addView(actionKey("نیم‌فاصله", smallLabel = true) {
             commit(PersianKeyboardLayout.ZWNJ)
-        }, weight = 1.4f)
+        }, weight = 1.5f)
         util.addView(actionKey(PersianKeyboardLayout.SPACE_LABEL) {
             commit(" ")
         }, weight = 3f)
@@ -99,66 +129,144 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     private fun buildVoicePanel(): View {
         val root = keyboardRoot()
-        root.gravity = Gravity.CENTER_HORIZONTAL
-        root.setPadding(dp(20), dp(20), dp(20), dp(20))
+        root.setPadding(dp(12), dp(12), dp(12), dp(12))
+        val e = engine ?: ModeSpeechEngine(this).also { engine = it }
+
+        // Mode selector — same three modes as the app, persisted.
+        val current = SpeechSettings.getMode(this)
+        val modeRow = rowLayout()
+        for (mode in SpeechMode.entries) {
+            val selected = mode == current
+            val b = Button(this).apply {
+                text = speechModeLabel(mode)
+                textSize = 13f
+                isAllCaps = false
+                singleLine = true
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setTextColor(
+                    if (selected) android.graphics.Color.WHITE else palette.onSurface
+                )
+                background = keyBackground(
+                    if (selected) palette.primaryContainer else palette.surfaceContainerHigh
+                )
+                setOnClickListener {
+                    SpeechSettings.setMode(this@SedaTypeInputMethodService, mode)
+                    setInputView(buildVoicePanel())
+                }
+            }
+            val lp = LinearLayout.LayoutParams(0, dp(KEY_HEIGHT_DP), 1f).apply {
+                marginStart = dp(3); marginEnd = dp(3)
+            }
+            modeRow.addView(b, lp)
+        }
+        root.addView(modeRow)
+
+        // Active engine, always visible.
+        root.addView(TextView(this).apply {
+            text = "حالت فعال: ${e.effectiveModeLabel()}"
+            textSize = 13f
+            setTextColor(palette.tertiary)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(2), 0, dp(8))
+        })
 
         val mic = Button(this).apply {
             text = "🎤"
-            textSize = 34f
+            textSize = 32f
             setTextColor(android.graphics.Color.WHITE)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                // Brand blue -> violet gradient (DESIGN.md hero component)
                 gradientType = GradientDrawable.LINEAR_GRADIENT
                 colors = intArrayOf(palette.primaryContainer, palette.secondaryContainer)
             }
-            setOnClickListener { onMicPressed() }
+            setOnClickListener { onVoiceMicPressed() }
         }
-        root.addView(mic, LinearLayout.LayoutParams(dp(76), dp(76)).apply {
+        voiceMicButton = mic
+        root.addView(mic, LinearLayout.LayoutParams(dp(72), dp(72)).apply {
             gravity = Gravity.CENTER_HORIZONTAL
+            bottomMargin = dp(8)
         })
 
-        root.addView(TextView(this).apply {
-            text = "دیکته آفلاین فارسی — به‌زودی"
-            textSize = 16f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setTextColor(palette.onSurface)
-            gravity = Gravity.CENTER
-            setPadding(0, dp(12), 0, dp(4))
-        })
-        root.addView(TextView(this).apply {
-            text = "موتور tinyasr و مدل فارسی در نسخه ۰٫۲ اضافه می‌شود؛ " +
-                "در این نسخه صدایی ضبط نمی‌شود."
-            textSize = 12f
+        val status = TextView(this).apply {
+            textSize = 13f
             setTextColor(palette.onSurfaceVariant)
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, dp(12))
-        })
+            setPadding(0, 0, 0, dp(10))
+            text = voiceHintText(e)
+        }
+        voiceStatus = status
+        root.addView(status)
 
         root.addView(actionKey("بازگشت به کیبورد متنی") {
+            if (voiceListening) engine?.stopListening()
+            voiceListening = false
             setInputView(buildTextKeyboard())
         }, weight = 0f)
         return root
     }
 
-    private fun onMicPressed() {
-        // Route through the SpeechEngine seam even in v0.1: the placeholder
-        // reports MODEL_MISSING, and we surface that honestly to the user.
-        speechEngine.startListening(object : SpeechEngine.Listener {
-            override fun onPartialResult(text: String) {}
-            override fun onFinalResult(text: String) {}
+    private fun voiceHintText(e: ModeSpeechEngine): String = when {
+        e.effectiveMode() == SpeechMode.OFFLINE && !e.isModelDownloaded() ->
+            "پکیج زبان فارسی دانلود نشده — برنامه صداتایپ را باز کنید و از مرحله ۳ دانلود کنید"
+        checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED ->
+            "مجوز میکروفون لازم است — برنامه صداتایپ را باز کنید و مجوز بدهید"
+        e.effectiveMode() == SpeechMode.ONLINE && !e.isOnlineAvailable() ->
+            "تشخیص گفتار آنلاین سیستم روی این دستگاه در دسترس نیست"
+        else -> "برای دیکته، میکروفون را بزنید و صحبت کنید؛ دوباره بزنید تا متن وارد شود"
+    }
+
+    private fun onVoiceMicPressed() {
+        val e = engine ?: return
+        if (voiceListening) {
+            e.stopListening()
+            voiceStatus?.text = "در حال پردازش…"
+            return
+        }
+        if (e.effectiveMode() == SpeechMode.OFFLINE && !e.isModelDownloaded()) {
+            voiceStatus?.text =
+                "پکیج زبان فارسی دانلود نشده — برنامه صداتایپ را باز کنید و از مرحله ۳ دانلود کنید"
+            openApp()
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            voiceStatus?.text = "مجوز میکروفون لازم است — برنامه را باز کنید و مجوز بدهید"
+            openApp()
+            return
+        }
+        e.startListening(object : SpeechEngine.Listener {
+            override fun onPartialResult(text: String) {
+                currentInputConnection?.setComposingText(text, 1)
+            }
+            override fun onFinalResult(text: String) {
+                voiceListening = false
+                currentInputConnection?.commitText(text, 1)
+                voiceStatus?.text = "متن وارد شد ✅"
+                voiceMicButton?.text = "🎤"
+            }
             override fun onError(message: String) {
+                voiceListening = false
+                currentInputConnection?.finishComposingText()
+                voiceStatus?.text = message
+                voiceMicButton?.text = "🎤"
                 Toast.makeText(this@SedaTypeInputMethodService, message, Toast.LENGTH_SHORT).show()
             }
             override fun onStateChanged(state: SpeechEngine.State) {
-                if (state == SpeechEngine.State.MODEL_MISSING) {
-                    Toast.makeText(
-                        this@SedaTypeInputMethodService,
-                        "مدل فارسی دانلود نشده است — تشخیص گفتار از نسخه ۰٫۲",
-                        Toast.LENGTH_LONG
-                    ).show()
+                if (state == SpeechEngine.State.LISTENING) {
+                    voiceListening = true
+                    voiceStatus?.text = "در حال گوش‌دادن…"
+                    voiceMicButton?.text = "⏹"
                 }
             }
+        })
+    }
+
+    private fun openApp() {
+        startActivity(Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         })
     }
 
@@ -180,8 +288,7 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     private fun sendEnter() {
         val ic = currentInputConnection ?: return
-        val editorInfo = currentInputEditorInfo
-        val action = editorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION)
+        val action = currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION)
         if (action != null && action != EditorInfo.IME_ACTION_NONE &&
             action != EditorInfo.IME_ACTION_UNSPECIFIED
         ) {
@@ -210,33 +317,46 @@ class SedaTypeInputMethodService : InputMethodService() {
         ).apply { bottomMargin = dp(6) }
     }
 
-    private fun textKey(label: String): Button = keyButton(label) { commit(label) }
+    private fun textKey(label: String): Button = keyButton(label, smallLabel = false) { commit(label) }
 
-    private fun actionKey(label: String, onClick: () -> Unit): Button = keyButton(label, onClick)
+    private fun actionKey(
+        label: String,
+        smallLabel: Boolean = false,
+        onClick: () -> Unit
+    ): Button = keyButton(label, smallLabel, onClick)
 
-    private fun keyButton(label: String, onClick: () -> Unit): Button = Button(this).apply {
-        text = label
-        textSize = 17f
-        isAllCaps = false
-        minHeight = dp(48)
-        setTextColor(palette.onSurface)
-        background = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(12).toFloat()
-            setColor(palette.surfaceContainerHigh)
-            setStroke(dp(1), palette.glassEdge)
-        }
-        setOnClickListener { onClick() }
+    private fun keyBackground(color: Int): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(12).toFloat()
+        setColor(color)
+        setStroke(dp(1), palette.glassEdge)
     }
 
-    /** Adds the button to a row with a LinearLayout weight. */
+    private fun keyButton(label: String, smallLabel: Boolean, onClick: () -> Unit): Button =
+        Button(this).apply {
+            text = label
+            // Uniform, single-line keys — the v0.2 layout fix.
+            textSize = if (smallLabel) 12.5f else 17f
+            isAllCaps = false
+            singleLine = true
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            includeFontPadding = false
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(2), 0, dp(2), 0)
+            setTextColor(palette.onSurface)
+            background = keyBackground(palette.surfaceContainerHigh)
+            setOnClickListener { onClick() }
+        }
+
+    /** Adds the button to a row with a weight and the uniform key height. */
     private fun LinearLayout.addView(button: Button, weight: Float) {
         val lp = if (weight > 0f) {
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, weight)
+            LinearLayout.LayoutParams(0, dp(KEY_HEIGHT_DP), weight)
         } else {
             LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(KEY_HEIGHT_DP)
             )
         }
         lp.marginStart = dp(3)
@@ -245,4 +365,6 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private companion object { const val KEY_HEIGHT_DP = 52 }
 }
