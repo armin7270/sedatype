@@ -256,7 +256,7 @@ class MainActivity : Activity() {
         ).apply { topMargin = dp(8) })
 
         root.addView(TextView(this).apply {
-            text = "نسخه ۰٫۴٫۱ — هفت پک آفلاین قابل دانلود + حالت ترکیبی موتورها؛ " +
+            text = "نسخه ۰٫۴٫۲ — هفت پک آفلاین قابل دانلود + حالت ترکیبی موتورها؛ " +
                 "صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(palette.outline)
