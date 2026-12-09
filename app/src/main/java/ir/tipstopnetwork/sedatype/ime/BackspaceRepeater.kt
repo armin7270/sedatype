@@ -6,14 +6,19 @@ import android.view.MotionEvent
 import android.view.View
 
 /**
- * Gboard-style hold-to-delete controller for the ⌫ key (v0.8).
+ * Gboard-style hold-to-delete controller (v0.8, revised v0.9.1).
  *
- * A plain tap deletes once. Holding escalates through stages:
+ * A plain tap deletes exactly once. Holding escalates through
+ * PROGRESSIVE stages only — like Gboard:
  *  - t = 0: one char delete immediately (the tap itself),
  *  - t ≥ 350 ms: char delete repeats every 55 ms,
  *  - t ≥ 1.2 s: each tick deletes a whole WORD (90 ms ticks),
- *  - t ≥ 3.5 s: the ENTIRE editor content is deleted at once
- *    and repeating stops (nothing left to delete).
+ *    and keeps deleting word-by-word for as long as held.
+ *
+ * There is deliberately NO delete-all stage: the user explicitly
+ * rejected the old "hold 3.5 s → wipe everything" behaviour
+ * (v0.9.1 — «با نگه‌داشتن کل متن پاک نشه، پله‌پله بره جلو»).
+ * No tick ever deletes more than one word.
  *
  * Releasing, cancelling, or the view detaching stops everything.
  * Pure Handler scheduling on the main looper — no threads.
@@ -25,8 +30,7 @@ import android.view.View
 class BackspaceRepeater(
     private val handler: Handler,
     private val onDeleteChar: () -> Unit,
-    private val onDeleteWord: () -> Unit,
-    private val onDeleteAll: () -> Unit
+    private val onDeleteWord: () -> Unit
 ) {
 
     private var downAtMs = 0L
@@ -36,24 +40,17 @@ class BackspaceRepeater(
         override fun run() {
             if (!active) return
             val elapsed = SystemClock.elapsedRealtime() - downAtMs
-            when {
-                elapsed >= DELETE_ALL_MS -> {
-                    active = false
-                    onDeleteAll()
-                }
-                elapsed >= WORD_STAGE_MS -> {
-                    onDeleteWord()
-                    handler.postDelayed(this, WORD_TICK_MS)
-                }
-                else -> {
-                    onDeleteChar()
-                    handler.postDelayed(this, CHAR_TICK_MS)
-                }
+            if (elapsed >= WORD_STAGE_MS) {
+                onDeleteWord()
+                handler.postDelayed(this, WORD_TICK_MS)
+            } else {
+                onDeleteChar()
+                handler.postDelayed(this, CHAR_TICK_MS)
             }
         }
     }
 
-    /** Wire this repeater to a ⌫ button (removes its click listener). */
+    /** Wire this repeater to a delete button (removes its click listener). */
     fun attachTo(view: View) {
         view.setOnClickListener(null)
         view.setOnTouchListener { v, ev ->
@@ -97,6 +94,5 @@ class BackspaceRepeater(
         const val CHAR_TICK_MS = 55L
         const val WORD_STAGE_MS = 1200L
         const val WORD_TICK_MS = 90L
-        const val DELETE_ALL_MS = 3500L
     }
 }
