@@ -18,6 +18,11 @@ import kotlin.math.sin
  * Deliberately cheap: fifteen round-rects redrawn on the
  * animation frame clock only while listening — no threads, no
  * allocations in onDraw.
+ *
+ * v0.9.12: the bars are drawn inside a fixed 36dp band centred
+ * vertically, WHATEVER height the layout hands this view — the
+ * 0.9.11 panel let the view fill its tall flexible area and the
+ * bars rendered as huge stretched blocks.
  */
 class WaveformView(context: Context, barColor: Int) : View(context) {
 
@@ -46,6 +51,9 @@ class WaveformView(context: Context, barColor: Int) : View(context) {
         val n = baseHeights.size
         val gap = 5 * density
         val barW = (width - (n - 1) * gap) / n
+        // v0.9.12: bar heights scale to a slim 36dp band, centred
+        // vertically — never to a taller-than-36dp view height.
+        val bandH = minOf(height.toFloat(), MAX_BAND_DP * density)
         val midY = height / 2f
         val t = SystemClock.elapsedRealtime().toDouble()
         var x = 0f
@@ -61,7 +69,7 @@ class WaveformView(context: Context, barColor: Int) : View(context) {
                 wave = wave * wave * (3f - 2f * wave) // smoothstep easing
                 scale = REST_SCALE + (1f - REST_SCALE) * wave
             }
-            val h = height * baseHeights[i] * scale
+            val h = bandH * baseHeights[i] * scale
             val r = barW / 2f
             canvas.drawRoundRect(x, midY - h / 2, x + barW, midY + h / 2, r, r, paint)
             x += barW + gap
@@ -73,5 +81,6 @@ class WaveformView(context: Context, barColor: Int) : View(context) {
         const val SLOW_MS = 1600.0
         const val FAST_MS = 550.0
         const val REST_SCALE = 0.32f
+        const val MAX_BAND_DP = 36f
     }
 }
