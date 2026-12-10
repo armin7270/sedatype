@@ -151,6 +151,7 @@ object LexiconCorrector {
         // log — protected here AND in TECH_TERMS below.
         "کلودفلر"
     )
+    private val PROPER_KEYS: Set<String> = PROPER_NOUNS.map { keyOf(it) }.toSet()
 
     // v0.9.18: protected tech vocabulary. These tokens are
     // gated out of EVERY general pass by [isProtected] (the
@@ -267,6 +268,83 @@ object LexiconCorrector {
             loading = false
             latch.countDown()
         }
+    }
+
+    /**
+     * v0.9.19: kick the lexicon load off and wait for it —
+     * bounded, exactly like [correct] does internally — so
+     * pipeline stages that run BEFORE [correct] (the neural
+     * ZWNJ pass's protection spans) can consult the lexicon.
+     * Safe on ASR worker threads; never call from the UI thread.
+     */
+    fun ensureLoaded(context: Context) {
+        if (entries != null) return
+        preload(context)
+        val latch = loadLatch ?: return
+        try {
+            latch.await(LOAD_WAIT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
+    /**
+     * v0.9.19: protection query for the neural passes — true
+     * when [w] must keep its exact written form: the corrector's
+     * own protected sets (loanwords, colloquial paradigms, tech
+     * terms), any canonical lexicon entry, a built-in proper
+     * noun (by normalized key), or a learned personal form that
+     * has reached the apply threshold.
+     */
+    fun isProtectedToken(context: Context, w: String): Boolean {
+        if (w.isEmpty()) return false
+        if (isProtected(w)) return true
+        val set = entries
+        if (set != null && w in set) return true
+        if (keyOf(w) in PROPER_KEYS) return true
+        return try {
+            PersonalDictionary.allPairs(context).any {
+                it.right == w && it.count >= PersonalDictionary.APPLY_MIN_COUNT
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * v0.9.19: true when [correctLoaded] has a whole-token
+     * resolution for [w] — a learned personal pair, membership /
+     * protection, a canonical form sharing its key, a unique
+     * confusion or typo candidate, or a stem+suffix split. The
+     * neural ZWNJ pass pins such tokens' separators: splitting
+     * one would destroy the very resolution the lexicon is about
+     * to apply (آسیاتگ must reach the confusion pass whole).
+     * Tokens with NO resolution are exactly the residue the
+     * neural pass exists for (ASR-merged word pairs and other
+     * out-of-lexicon spacings).
+     */
+    fun isLexiconResolved(context: Context, w: String): Boolean {
+        val set = entries ?: return false
+        if (w.length !in 3..MAX_TOKEN_LEN) return false
+        if (PersonalDictionary.replacementFor(context, w) != null) return true
+        if (set.contains(w) || isProtected(w)) return true
+        val key = keyOf(w)
+        if (!byKey?.get(key).isNullOrEmpty()) return true
+        val tokenZwnj = w.contains('‌')
+        val confMap = byConfKey
+        if (w.length >= 4 && confMap != null &&
+            confusionCandidate(w, key, confMap, tokenZwnj) != null
+        ) return true
+        val lenMap = byLength
+        if (lenMap != null &&
+            uniqueCandidate(w, key, set, lenMap, tokenZwnj) != null
+        ) return true
+        val split = suffixSplit(w)
+        if (split != null &&
+            (set.contains(split.first) || split.first.length >= 3 ||
+                isProtected(split.first))
+        ) return true
+        return false
     }
 
     /** Normalized lookup key: ZWNJ removed, Arabic letter variants folded. */

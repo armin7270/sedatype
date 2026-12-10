@@ -646,8 +646,8 @@ class MainActivity : Activity() {
         })
 
         root.addView(TextView(this).apply {
-            text = "صدای من — نسخه ۰٫۹٫۱۸ — اصلاح املا دقیق‌تر شد: واژه‌های فنی مثل کلودفلر، وی‌پی‌ان، پروتکل و دیزاین دیگر اشتباه «اصلاح» نمی‌شوند و فرم‌های پسونددار و جمع‌ها دست‌نخورده می‌مانند؛ " +
-                "پاس نهایی شنوا موقع ارسال (Enter) هم حالا مطمئن‌تر روی متن اعمال می‌شود؛ فرهنگ لغت شخصی و مشارکت ناشناس (اختیاری و پیش‌فرض خاموش) مثل قبل هست و صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
+            text = "صدای من — نسخه ۰٫۹٫۱۹ — پاس نیم‌فاصلهٔ عصبی (PerSpaCor) اضافه شد: یک پک دانلودیِ اختیاری در مدیر پک‌ها که فاصله و نیم‌فاصلهٔ متن نهایی دیکته را با مدل عصبی اصلاح می‌کند؛ " +
+                "بدون دانلودش، رفتار نسخهٔ قبل بدون تغییر می‌ماند. واژه‌های محافظت‌شده (مثل کلودفلر و وی‌پی‌ان) را پاس عصبی هم دست نمی‌زند و صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(TXT_FAINT)
             gravity = Gravity.CENTER
@@ -996,6 +996,7 @@ class MainActivity : Activity() {
                 setStatus(
                     v.status, true,
                     when {
+                        def.id == Packs.ID_ZWNJ -> "دانلود شده ✅ — پاس نیم‌فاصلهٔ عصبی فعال است"
                         active -> "دانلود شده ✅ — موتور آفلاین فعال"
                         Packs.usedMirror(def.id) -> "دانلود شده ✅ (آینه)"
                         else -> "دانلود شده ✅"
@@ -1026,7 +1027,11 @@ class MainActivity : Activity() {
             v.download.text = if (ready) "دانلود مجدد" else "دانلود"
             v.download.isEnabled = !downloading
             v.delete.visibility = if (ready) View.VISIBLE else View.GONE
-            v.select.visibility = if (ready && !active) View.VISIBLE else View.GONE
+            // v0.9.19: the neural ZWNJ pack is a post-processing
+            // pass, not an ASR engine — it can never become the
+            // active pack, so it gets no select button.
+            v.select.visibility =
+                if (ready && !active && def.id != Packs.ID_ZWNJ) View.VISIBLE else View.GONE
         }
         val totalMb = Packs.totalDiskSize(this) / (1024.0 * 1024.0)
         storageText.text = "فضای اشغال‌شده توسط پک‌ها: %.0f مگابایت".format(totalMb)

@@ -27,7 +27,7 @@ import java.util.zip.ZipInputStream
  * report stresses they come from DIFFERENT test sets/normalisers and
  * are not directly comparable — the UI says the same.
  */
-enum class PackKind { TINYASR_STOCK, TINYASR_LOMBALO, SHERPA_OFFLINE, SHERPA_ONLINE, WHISPER, VOSK }
+enum class PackKind { TINYASR_STOCK, TINYASR_LOMBALO, SHERPA_OFFLINE, SHERPA_ONLINE, WHISPER, VOSK, NEURAL_ZWNJ }
 
 data class PackFile(
     val url: String,
@@ -78,6 +78,7 @@ object Packs {
     const val ID_GIVIA = "givia"
     const val ID_NAVA = "nava"
     const val ID_VOSK = "vosk"
+    const val ID_ZWNJ = "zwnj"
 
     /** Accuracy ranking from the research (WER order). Was the ensemble tie-break order; kept as reference data. */
     val PRIORITY: List<String> = listOf(
@@ -148,6 +149,22 @@ object Packs {
                         "https://alphacephei.com/vosk/models/vosk-model-small-fa-0.42.zip"
                     )
                 )
+            )
+        ),
+        // v0.9.19: NOT an ASR engine — a post-processing pack.
+        // PerSpaCor (bert-fa-zwnj token classifier, INT8 ONNX
+        // export) repairs space/ZWNJ placement on closed
+        // segments and finals inside FinalTextPipeline; without
+        // it the pipeline is byte-for-byte the v0.9.18 one.
+        // Model license GPL-3.0 (declared in the HF card
+        // metadata of PerSpaCor/HooshvareLab-bert-fa-zwnj-base).
+        PackDef(
+            ID_ZWNJ, "بهبود نیم‌فاصلهٔ عصبی (PerSpaCor)", "پاس پس‌پردازش (ONNX)",
+            "موتور تشخیص گفتار نیست: متنِ نهاییِ دیکته را پیش از تحویل، از نظر فاصله و نیم‌فاصله با مدل عصبی اصلاح می‌کند. روی متنِ در حال تایپ (پارشال زنده) اجرا نمی‌شود.",
+            "GPL-3.0", PackKind.NEURAL_ZWNJ,
+            listOf(
+                PackFile(driveUrl("1_Y5YSSeWg0MNS0mAqaFOB0CBAEf10kbi"), "zwnj.int8.onnx", 118_601_087L),
+                PackFile(driveUrl("1FeG7HTy09DpklsE1C7DJvJMkkPwSWXZ7"), "vocab.txt", 426_422L)
             )
         )
     )

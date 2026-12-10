@@ -109,3 +109,24 @@ licensed under the **Apache License 2.0**
 is bundled: none with a clearly verifiable open license was
 available, so correction ranking uses edit distance only and a
 token is rewritten solely when a single candidate is unambiguous.
+
+## PerSpaCor — neural space/ZWNJ pass (v0.9.19)
+
+- Model: `PerSpaCor/HooshvareLab-bert-fa-zwnj-base` —
+  https://huggingface.co/PerSpaCor/HooshvareLab-bert-fa-zwnj-base
+  — license **GPL-3.0** (declared in the model-card metadata).
+  Paper: Ebrahimkhani et al., RANLP 2025
+  (https://aclanthology.org/2025.ranlp-1.40.pdf).
+- Shipped as a downloadable pack (not inside the APK): our INT8
+  dynamic-quantized ONNX export of the FP32 safetensors weights,
+  run with ONNX Runtime (Apache-2.0,
+  https://github.com/microsoft/onnxruntime) — Java API from the
+  `onnxruntime-android` 1.28.0 AAR; the native runtime is the
+  `libonnxruntime.so` (1.28.2) already bundled by sherpa-onnx.
+
+## PersianPunc — not shipped
+
+`MohammadJRanjbar/parsbert-persian-punctuation` (MIT) is
+download-gated on HuggingFace, so it cannot be redistributed
+through the pack manager; the pipeline reserves its slot after
+the lexicon pass for a future openly downloadable build.

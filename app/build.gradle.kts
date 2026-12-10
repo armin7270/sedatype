@@ -11,8 +11,8 @@ android {
         applicationId = "ir.tipstopnetwork.sedatype"
         minSdk = 26
         targetSdk = 35
-        versionCode = 29
-        versionName = "0.9.18"
+        versionCode = 30
+        versionName = "0.9.19"
         // Keep only the ABIs our native engines are built for; this
         // also drops the stray armeabi/mips JNA libs Vosk would ship.
         ndk {
@@ -76,6 +76,12 @@ dependencies {
     // it, extracts classes.jar to app/libs/ and its .so files into
     // jniLibs/ (see .github/workflows/build-debug.yml).
     implementation(files("libs/sherpa-onnx-classes.jar"))
+    // ONNX Runtime Java API (v0.9.19, PerSpaCor pass): only the
+    // API classes + the 4j JNI bridge are taken from the
+    // onnxruntime-android 1.28.0 AAR in CI; the native runtime
+    // itself is the libonnxruntime.so sherpa-onnx already ships
+    // (1.28.2), so the APK keeps exactly one copy of it.
+    implementation(files("libs/onnxruntime-classes.jar"))
     // Vosk (Apache-2.0) — official Android AAR from Maven Central.
     implementation("com.alphacephei:vosk-android:0.3.47")
 }

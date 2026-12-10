@@ -1537,8 +1537,11 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
                 // before the optional cloud polish, so Gemini sees
                 // the corrected text). Finals arrive on ASR worker
                 // threads; the corrector is time-boxed regardless.
+                // v0.9.19: the whole offline post-lexicon chain now
+                // lives in FinalTextPipeline (neural ZWNJ → re-glue
+                // → lexicon → punctuation slot).
                 val lexed = if (mode == SpeechMode.OFFLINE) {
-                    LexiconCorrector.correct(appContext, cleaned)
+                    FinalTextPipeline.processFromCleaned(appContext, cleaned)
                 } else {
                     cleaned
                 }
@@ -1606,6 +1609,10 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
         streamingSherpaEngines.clear()
         bufferedEngines.values.forEach { runCatching { it.release() } }
         bufferedEngines.clear()
+        // v0.9.19: the neural ZWNJ session (~110 MB of weights)
+        // is released with the engines — it must not sit resident
+        // in the IME process between voice sessions.
+        runCatching { NeuralTextPasses.close() }
         // v0.7 heartbeat — logged only when something was actually
         // released, so the log is not flooded on every keystroke.
         if (hadAny) ErrLog.log(appContext, "engine", "releaseEngines: موتورها آزاد شدند")

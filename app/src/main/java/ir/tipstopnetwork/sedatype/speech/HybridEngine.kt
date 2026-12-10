@@ -193,8 +193,8 @@ class HybridShenavaEngine(
                             appContext, Packs.byId(Packs.ID_SHENAVA), audio
                         )
                         if (!raw.isNullOrBlank()) {
-                            val c = LexiconCorrector.correct(
-                                appContext, PersianTextCleaner.clean(raw)
+                            val c = FinalTextPipeline.process(
+                                appContext, raw
                             ).trim()
                             val deltaTokens = delta.trim()
                                 .split(' ').count { it.isNotEmpty() }
@@ -317,8 +317,8 @@ class HybridShenavaEngine(
             // this exact string by construction. (The central
             // listener in ModeSpeechEngine re-runs the same
             // deterministic passes on it; they are idempotent.)
-            val cleanedDraft = LexiconCorrector.correct(
-                appContext, PersianTextCleaner.clean(segRewritten)
+            val cleanedDraft = FinalTextPipeline.process(
+                appContext, segRewritten
             )
             baselineDraft = cleanedDraft
             // The tinyasr final is delivered FIRST — it is the
@@ -356,8 +356,8 @@ class HybridShenavaEngine(
                             // v0.9.9: lexicon pass on the Shenava
                             // replacement too (same pipeline as a
                             // normal offline final).
-                            val cleaned = LexiconCorrector.correct(
-                                appContext, PersianTextCleaner.clean(raw)
+                            val cleaned = FinalTextPipeline.process(
+                                appContext, raw
                             )
                             shenavaChars = cleaned.length
                             if (cleaned.isNotEmpty() &&
