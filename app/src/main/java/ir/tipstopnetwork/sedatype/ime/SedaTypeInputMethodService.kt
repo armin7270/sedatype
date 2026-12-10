@@ -1697,10 +1697,10 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     private companion object {
-        // One UI geometry (one_ui_2), v0.9.1 grid: letter rows
-        // 44dp, digit row 36dp, bottom/utility rows 48dp, toolbar
-        // 48dp (full 48dp touch targets), 4dp gaps everywhere,
-        // 10dp key radius, one elevation for all keys.
+        // One UI geometry (one_ui_2), v0.9.7 grid: letter rows
+        // 40dp, digit row 32dp, bottom/utility rows 44dp, toolbar
+        // 40dp, 3dp gaps everywhere, 10dp key radius, one
+        // elevation for all keys.
         // v0.9.7 P0 height budget: the v0.9.6 stack (48 toolbar +
         // 36 digits + 4×44 letters + 48 bottom + 4dp gaps = 340dp)
         // exceeded the IME window on the user's Redmi/HyperOS and
