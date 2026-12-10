@@ -19,6 +19,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
@@ -97,6 +98,22 @@ class SedaTypeInputMethodService : InputMethodService() {
     private var emojiPanelView: View? = null
     private var symbolsPanelView: View? = null
 
+    // v0.9.14 (FIX C): arithmetic row heights — every panel
+    // registers its rows with their unit shares plus the root's
+    // vertical padding/margin accounting, so heights can be
+    // recomputed exactly whenever the budget changes (see
+    // registerPanelRows / applyAllPanelGeometry). panelBottomRows
+    // remembers each panel's last row for the `coords:` proof.
+    private class PanelRows(
+        val rows: List<View>,
+        val units: List<Float>,
+        val topPadPx: Int,
+        val bottomPadPx: Int,
+        val marginPx: Int
+    )
+    private val panelRows = HashMap<View, PanelRows>()
+    private val panelBottomRows = HashMap<View, View>()
+
     // ---------------------------------------------------------------
     // v0.9.3: bilingual layouts. 🌐 TAP toggles FA ↔ EN in place
     // (the last-used layout is remembered for the life of this
@@ -162,6 +179,12 @@ class SedaTypeInputMethodService : InputMethodService() {
     private var enterFinalizeHybridWait = false
     private var enterFinalizeReplaced = false
     private var enterFinalizeSeq = 0
+    // v0.9.14 (FIX A): true while Shenava's offline pass for the
+    // just-ended session is still running. An Enter pressed in
+    // this window must WAIT for the pass (enter-finalize) instead
+    // of sending the tinyasr draft immediately — the 0.9.13 log
+    // showed sends landing in exactly this gap.
+    private var hybridProcessing = false
 
     // v0.9.9 voice-delete fallback: length of the editor text
     // before the cursor captured when the voice panel opened.
@@ -398,6 +421,18 @@ class SedaTypeInputMethodService : InputMethodService() {
                     "display=${lastDisplayWPx}x${lastDisplayHPx} " +
                     "navDimen=${systemNavBarHeightPx()}"
             )
+            // v0.9.14 (FIX C): decisive coordinate proof, logged
+            // once per input start AFTER layout — where the root
+            // and its bottom row actually sit on the physical
+            // screen, against the visible frame's bottom edge.
+            tk.viewTreeObserver.addOnGlobalLayoutListener(
+                object : ViewTreeObserver.OnGlobalLayoutListener {
+                    override fun onGlobalLayout() {
+                        tk.viewTreeObserver.removeOnGlobalLayoutListener(this)
+                        logCoords(tk)
+                    }
+                }
+            )
             updateEnterLabel(info)
         } catch (e: Throwable) {
             ErrLog.log(this, "ime", "onStartInputView fallback: $e")
@@ -446,12 +481,13 @@ class SedaTypeInputMethodService : InputMethodService() {
             }
             val rows = listOf(PersianKeyboardLayout.NUMBER_ROW) +
                 PersianKeyboardLayout.LETTER_ROWS
+            val builtRows = ArrayList<View>()
             for (rowChars in rows) {
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     layoutDirection = View.LAYOUT_DIRECTION_RTL
                     layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+                        LinearLayout.LayoutParams.MATCH_PARENT, 0
                     )
                 }
                 for (ch in rowChars) {
@@ -464,12 +500,13 @@ class SedaTypeInputMethodService : InputMethodService() {
                         0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
                 }
                 root.addView(row)
+                builtRows.add(row)
             }
             val util = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutDirection = View.LAYOUT_DIRECTION_RTL
                 layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+                    LinearLayout.LayoutParams.MATCH_PARENT, 0
                 )
             }
             val back = Button(this).apply {
@@ -493,6 +530,12 @@ class SedaTypeInputMethodService : InputMethodService() {
             util.addView(enter, LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
             root.addView(util)
+            builtRows.add(util)
+            // v0.9.14 (FIX C): arithmetic heights, like every panel.
+            registerPanelRows(
+                root, builtRows, List(builtRows.size) { 1f },
+                topPadPx = 0, bottomPadPx = 0, marginPx = 0
+            )
             root
         } catch (_: Throwable) {
             LinearLayout(this)
@@ -562,10 +605,13 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     private fun buildSymbolsPanel(): View {
         val root = keyboardRoot()
-        root.addView(numberRow())
-        root.addView(keyRow("؟!@#٪&*()_+-="))
-        root.addView(keyRow(".,:;'\"/\\|~<>"))
-        val back = rowLayout(1.05f)
+        val digits = numberRow()
+        val sym1 = keyRow("؟!@#٪&*()_+-=")
+        val sym2 = keyRow(".,:;'\"/\\|~<>")
+        root.addView(digits)
+        root.addView(sym1)
+        root.addView(sym2)
+        val back = fixedRow()
         back.addView(actionKey("ابج", special = true) { showView(layoutPanel()) }, weight = 1.1f)
         back.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 2.6f)
         // v0.9.7 UX: 🌐 here too, immediately left of the space
@@ -578,6 +624,12 @@ class SedaTypeInputMethodService : InputMethodService() {
         // rounded-rect enter as the text panels.
         back.addView(enterKey("symbols"), weight = 1.2f)
         root.addView(back)
+        // v0.9.14 (FIX C): arithmetic heights.
+        registerPanelRows(
+            root, listOf(digits, sym1, sym2, back),
+            listOf(0.75f, 1f, 1f, 1.05f),
+            topPadPx = dp(3), bottomPadPx = 0, marginPx = dp(3)
+        )
         return root
     }
 
@@ -590,7 +642,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         // distributed EVENLY across the full width — equal weights,
         // identical 48dp hit areas, vertically centered, one icon
         // size. No clustering, no awkward gaps.
-        val toolbar = rowLayout(0.7f)
+        val toolbar = fixedRow()
         toolbar.addView(iconKey("🎤") { openVoicePanel() }, weight = 1f)
         toolbar.addView(iconKey("😊") { showView(emojiPanel()) }, weight = 1f)
         toolbar.addView(iconKey("⚙") { openApp() }, weight = 1f)
@@ -599,18 +651,23 @@ class SedaTypeInputMethodService : InputMethodService() {
 
         // Number row: Persian digits ONLY (۱..۰) — exactly ten
         // equal-width keys, 36dp, uniform digit labels (one_ui_2).
-        root.addView(numberRow())
+        val digits = numberRow()
+        root.addView(digits)
+        val letterRows = ArrayList<View>()
         PersianKeyboardLayout.LETTER_ROWS.forEachIndexed { index, row ->
             if (index == PersianKeyboardLayout.LETTER_ROWS.lastIndex) {
                 // Third row carries ⌫ at its (visual) end (one_ui_2),
                 // with hold-to-delete acceleration (v0.8).
-                val r = rowLayout()
+                val r = fixedRow()
                 for (ch in row) r.addView(textKey(ch.toString()), weight = 1f)
                 val del = backspaceKey(special = true)
                 r.addView(del, weight = 1.3f)
                 root.addView(r)
+                letterRows.add(r)
             } else {
-                root.addView(keyRow(row))
+                val r = keyRow(row)
+                root.addView(r)
+                letterRows.add(r)
             }
         }
 
@@ -620,7 +677,15 @@ class SedaTypeInputMethodService : InputMethodService() {
         // [blue ROUND enter]. This row is RTL, so the ADD order
         // below is the reverse of the screen order (first added
         // = visual right = the round blue enter).
-        val util = rowLayout(1.05f)
+        //
+        // v0.9.14 (FIX C): the row is actually ATTACHED to the
+        // root — in every build up to 0.9.13 this addView was
+        // missing, so the fully-built bottom row never entered
+        // the hierarchy and could never render, on any device.
+        // (The whole insets/window investigation was chasing
+        // this: the voice and symbols panels, whose bottom rows
+        // WERE attached, always rendered theirs.)
+        val util = fixedRow()
         util.addView(enterKey("letters"), weight = 1.2f)
         val period = textKey(PersianKeyboardLayout.PERIOD)
         period.setOnLongClickListener {
@@ -636,7 +701,15 @@ class SedaTypeInputMethodService : InputMethodService() {
         util.addView(actionKey("؟۱۲۳", special = true) {
             showView(symbolsPanel())
         }, weight = 1.1f)
+        root.addView(util)
 
+        // v0.9.14 (FIX C): arithmetic heights (toolbar 0.85,
+        // digits 0.75, letters 1.0 each, bottom 1.05).
+        registerPanelRows(
+            root, listOf(toolbar, digits) + letterRows + listOf(util),
+            listOf(0.85f, 0.75f) + List(letterRows.size) { 1f } + listOf(1.05f),
+            topPadPx = dp(3), bottomPadPx = 0, marginPx = dp(3)
+        )
         return root
     }
 
@@ -693,18 +766,21 @@ class SedaTypeInputMethodService : InputMethodService() {
             setBackgroundColor(palette.background)
             setPadding(dp(3), dp(3), dp(3), 0)
         }
-        val toolbar = rowLayout(0.7f, rtl = false)
+        val toolbar = fixedRow(rtl = false)
         toolbar.addView(iconKey("🎤") { openVoicePanel(en = true) }, weight = 1f)
         toolbar.addView(iconKey("😊") { showView(emojiPanel()) }, weight = 1f)
         toolbar.addView(iconKey("⚙") { openApp() }, weight = 1f)
         toolbar.addView(iconKey("⌨") { showPicker() }, weight = 1f)
         root.addView(toolbar)
 
-        root.addView(numberRow(latin = true))
-        root.addView(enLetterRow("qwertyuiop"))
-        root.addView(enLetterRow("asdfghjkl"))
+        val digits = numberRow(latin = true)
+        val qwerty = enLetterRow("qwertyuiop")
+        val asdf = enLetterRow("asdfghjkl")
+        root.addView(digits)
+        root.addView(qwerty)
+        root.addView(asdf)
 
-        val r3 = rowLayout(rtl = false)
+        val r3 = fixedRow(rtl = false)
         val shift = actionKey("⇧", special = true) { cycleShift() }
         enShiftButton = shift
         r3.addView(shift, weight = 1.3f)
@@ -717,7 +793,9 @@ class SedaTypeInputMethodService : InputMethodService() {
         // v0.9.11: mirror the FA row (LTR here, so add order =
         // screen order): [123] [😊] [🌐] [space «English»] [.]
         // [blue round enter].
-        val util = rowLayout(1.05f, rtl = false)
+        // v0.9.14 (FIX C): attached to the root (was missing,
+        // same as the FA panel) + arithmetic heights.
+        val util = fixedRow(rtl = false)
         util.addView(actionKey("123", special = true) {
             showView(symbolsPanel())
         }, weight = 1.1f)
@@ -728,11 +806,17 @@ class SedaTypeInputMethodService : InputMethodService() {
         util.addView(actionKey(EN_SPACE_LABEL) { commit(" ") }, weight = 3.6f)
         util.addView(textKey(PersianKeyboardLayout.PERIOD), weight = 0.8f)
         util.addView(enterKey("letters"), weight = 1.2f)
+        root.addView(util)
+        registerPanelRows(
+            root, listOf(toolbar, digits, qwerty, asdf, r3, util),
+            listOf(0.85f, 0.75f, 1f, 1f, 1f, 1.05f),
+            topPadPx = dp(3), bottomPadPx = 0, marginPx = dp(3)
+        )
         return root
     }
 
     private fun enLetterRow(chars: String): View {
-        val row = rowLayout(rtl = false)
+        val row = fixedRow(rtl = false)
         for (ch in chars) row.addView(enLetterKey(ch), weight = 1f)
         return row
     }
@@ -785,7 +869,7 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     private fun keyRow(chars: String): View {
-        val row = rowLayout()
+        val row = fixedRow()
         for (ch in chars) {
             row.addView(textKey(ch.toString()), weight = 1f)
         }
@@ -802,7 +886,7 @@ class SedaTypeInputMethodService : InputMethodService() {
      * gives the EN panel its 1..0 Latin row on an LTR strip.
      */
     private fun numberRow(latin: Boolean = false): View {
-        val row = rowLayout(0.65f, rtl = !latin)
+        val row = fixedRow(rtl = !latin)
         val digits = if (latin) LATIN_DIGITS else PersianKeyboardLayout.NUMBER_ROW
         for (ch in digits) {
             row.addView(
@@ -826,8 +910,9 @@ class SedaTypeInputMethodService : InputMethodService() {
             listOf("👍", "🙏", "👏", "🔥", "❤️", "💯", "🎉", "✅"),
             listOf("😢", "😡", "🤔", "🙌", "💪", "🌹", "⭐", "😴")
         )
+        val emojiRows = ArrayList<View>()
         for (emojis in rows) {
-            val row = rowLayout()
+            val row = fixedRow()
             for (emoji in emojis) {
                 row.addView(
                     actionKey(emoji, alt = true, textSizeSp = EMOJI_TEXT_SIZE_SP) { commit(emoji) },
@@ -835,8 +920,9 @@ class SedaTypeInputMethodService : InputMethodService() {
                 )
             }
             root.addView(row)
+            emojiRows.add(row)
         }
-        val back = rowLayout(1.05f)
+        val back = fixedRow()
         val del = backspaceKey(alt = true)
         back.addView(del, weight = 1f)
         back.addView(actionKey("بازگشت به کیبورد", alt = true) {
@@ -846,6 +932,12 @@ class SedaTypeInputMethodService : InputMethodService() {
         // blue enter so sending never requires leaving the panel.
         back.addView(enterKey("symbols"), weight = 1.2f)
         root.addView(back)
+        // v0.9.14 (FIX C): arithmetic heights.
+        registerPanelRows(
+            root, emojiRows + listOf(back),
+            List(emojiRows.size) { 1f } + listOf(1.05f),
+            topPadPx = dp(3), bottomPadPx = 0, marginPx = dp(3)
+        )
         return root
     }
 
@@ -860,9 +952,10 @@ class SedaTypeInputMethodService : InputMethodService() {
         // send pill next to it (enter-finalize) — still no
         // separate «بازگشت».
         //
-        // v0.9.11 deformation fix: the AREAS stay weight-flexible
-        // (status 0.85 / wave 0.5 / mic 1.6 / bottom 1.0 share the
-        // window by weight, as in 0.9.9), but the CONTROLS inside
+        // v0.9.11 deformation fix: the AREAS share the window by
+        // proportion (status 0.85 / wave 0.5 / mic 1.6 / bottom
+        // 1.0 — weights in 0.9.9–0.9.13, explicit arithmetic
+        // heights since v0.9.14), but the CONTROLS inside
         // keep their intrinsic size, CENTRED in their area. The
         // 0.9.9 build handed the weights to the controls
         // themselves, so the mic stretched into a giant vertical
@@ -872,13 +965,17 @@ class SedaTypeInputMethodService : InputMethodService() {
         // anywhere (the LatinIME window model makes it needless).
         root.setPadding(dp(12), dp(16), dp(12), dp(12))
 
-        fun area(weight: Float): LinearLayout = LinearLayout(this).apply {
+        // v0.9.14 (FIX C): the areas get EXPLICIT arithmetic
+        // heights (registered below) instead of weights; the
+        // controls inside keep their fixed intrinsic sizes.
+        val areas = ArrayList<View>()
+        fun area(): LinearLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, weight
+                LinearLayout.LayoutParams.MATCH_PARENT, 0
             )
-        }
+        }.also { areas.add(it) }
 
         val status = TextView(this).apply {
             textSize = 15f
@@ -888,7 +985,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             text = "…"
         }
         voiceStatus = status
-        area(0.85f).also { a ->
+        area().also { a ->
             a.addView(status, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -901,7 +998,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             if (palette.accentEnd != palette.accent) palette.accentEnd else palette.accent
         )
         waveformView = wave
-        area(0.5f).also { a ->
+        area().also { a ->
             // Fixed 36dp band, centred vertically in its area —
             // the bars no longer stretch with the window height.
             a.addView(wave, LinearLayout.LayoutParams(
@@ -925,7 +1022,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             }
         }
         voiceMicButton = mic
-        area(1.6f).also { a ->
+        area().also { a ->
             // Fixed 76dp circle, centred — never an ellipse.
             a.addView(mic, LinearLayout.LayoutParams(dp(76), dp(76)))
             root.addView(a)
@@ -954,13 +1051,20 @@ class SedaTypeInputMethodService : InputMethodService() {
         bottomRow.addView(enterKey("voice"), LinearLayout.LayoutParams(
             dp(64), dp(44)
         ).apply { marginStart = dp(10) })
-        area(1.0f).also { a ->
+        area().also { a ->
             a.addView(bottomRow, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ))
             root.addView(a)
         }
+        // v0.9.14 (FIX C): arithmetic area heights — the same
+        // proportions the weights used (0.85 / 0.5 / 1.6 / 1.0),
+        // inside the budget minus the root's own 16+12dp padding.
+        registerPanelRows(
+            root, areas, listOf(0.85f, 0.5f, 1.6f, 1.0f),
+            topPadPx = dp(16), bottomPadPx = dp(12), marginPx = 0
+        )
         return root
     }
 
@@ -1070,6 +1174,7 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     /** v0.9.7: status while Shenava's offline final pass runs. */
     private fun handleHybridProcessing(processing: Boolean) {
+        hybridProcessing = processing // v0.9.14 (FIX A)
         if (processing) {
             voiceStatus?.text = "در حال پردازش نهایی شنوا…"
         } else if (voiceStatus?.text?.toString() == "در حال پردازش نهایی شنوا…") {
@@ -1093,6 +1198,13 @@ class SedaTypeInputMethodService : InputMethodService() {
         if (voiceListening) return
         if (lastFinalLen <= 0 || text.isEmpty()) return
         if (editEpoch != epochAtFinal) {
+            // v0.9.14 (FIX A): guard outcome is always logged —
+            // a silent drop here was indistinguishable from the
+            // pass never running.
+            ErrLog.log(
+                this, "hybrid",
+                "hybrid-guard: editorMatchesBaseline=0 baselineCleaned=1"
+            )
             lastFinalLen = 0
             return
         }
@@ -1101,9 +1213,17 @@ class SedaTypeInputMethodService : InputMethodService() {
             ic.getTextBeforeCursor(lastFinalLen, 0)?.toString()
         }.getOrNull()
         if (before != lastFinalText) {
+            ErrLog.log(
+                this, "hybrid",
+                "hybrid-guard: editorMatchesBaseline=0 baselineCleaned=1"
+            )
             lastFinalLen = 0 // user moved/typed — keep the tinyasr text
             return
         }
+        ErrLog.log(
+            this, "hybrid",
+            "hybrid-guard: editorMatchesBaseline=1 baselineCleaned=1"
+        )
         runCatching {
             ic.deleteSurroundingText(lastFinalLen, 0)
             ic.commitText(text, 1)
@@ -1649,7 +1769,10 @@ class SedaTypeInputMethodService : InputMethodService() {
         // v0.9.12: EVERY Enter press is logged with its panel and
         // whether a dictation session is live — the «موقع ارسالم
         // پردازش انجام نمیشه» report was unverifiable without it.
-        val sessionActive = voiceListening || stopRequested
+        // v0.9.14 (FIX A): a Shenava pass still running for the
+        // just-ended session also counts as active — Enter must
+        // wait for it instead of sending the raw draft.
+        val sessionActive = voiceListening || stopRequested || hybridProcessing
         ErrLog.log(
             this, "ime",
             "enter: panel=$panel " +
@@ -1721,9 +1844,9 @@ class SedaTypeInputMethodService : InputMethodService() {
             layoutDirection = View.LAYOUT_DIRECTION_RTL
             // v0.9.13: the root's height is the COMPUTED BUDGET
             // (panelHeightPx), set explicitly — never MATCH_PARENT
-            // again. Only inside this known height do the rows
-            // share space by weight, which makes them
-            // deterministic on every device.
+            // again. v0.9.14: inside this known height the rows
+            // get explicit arithmetic heights (registerPanelRows),
+            // which makes them deterministic on every device.
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 panelHeightPx()
@@ -1782,9 +1905,9 @@ class SedaTypeInputMethodService : InputMethodService() {
      * safety clamp against the IME window's REAL visible display
      * frame on this device. 245dp ≈ LatinIME's 205.6dp keyboard
      * + its 40dp suggestion strip; SedaType's toolbar plays the
-     * strip role and is INSIDE the budget. The weight rows inside
-     * (toolbar 0.7, digits 0.65, letters 1.0 ×4, bottom 1.05)
-     * then split a known height deterministically.
+     * strip role and is INSIDE the budget. The rows inside split
+     * it by explicit arithmetic heights (v0.9.14: toolbar 0.85,
+     * digits 0.75, letters 1.0 each, bottom 1.05 shares).
      */
     private fun computeKeyboardHeightPx(): Int {
         val bounds = runCatching {
@@ -1853,8 +1976,116 @@ class SedaTypeInputMethodService : InputMethodService() {
             emojiPanelView, voicePanelView
         )) {
             applyRootGeometry(v)
+            applyPanelRowHeights(v)
         }
-        shownView?.let { applyRootGeometry(it) }
+        shownView?.let {
+            applyRootGeometry(it)
+            applyPanelRowHeights(it)
+        }
+    }
+
+    /**
+     * v0.9.14 (FIX C) — split [contentPx] by unit shares with an
+     * EXACT total: every row but the last is floored from its
+     * share, the last row absorbs the rounding remainder. This
+     * replaces the 0.9.9–0.9.13 weight distribution (a weighted
+     * LinearLayout measures against whatever height the parent
+     * hands it — on HyperOS that measurement chain is exactly
+     * what kept going wrong).
+     */
+    private fun arithmeticHeights(units: List<Float>, contentPx: Int): List<Int> {
+        val total = units.sum()
+        val out = IntArray(units.size)
+        var used = 0
+        for (i in units.indices) {
+            if (i == units.lastIndex) {
+                out[i] = (contentPx - used).coerceAtLeast(0)
+            } else {
+                out[i] = (contentPx * (units[i] / total)).toInt()
+                used += out[i]
+            }
+        }
+        return out.toList()
+    }
+
+    /**
+     * v0.9.14 (FIX C): register a panel's rows for arithmetic
+     * sizing and apply the current budget immediately.
+     * [topPadPx]/[bottomPadPx] are the root's own vertical
+     * padding; [marginPx] is each row's bottom margin — the
+     * rows' heights are what remains of the budget after both.
+     */
+    private fun registerPanelRows(
+        root: View,
+        rows: List<View>,
+        units: List<Float>,
+        topPadPx: Int,
+        bottomPadPx: Int,
+        marginPx: Int
+    ) {
+        panelRows[root] = PanelRows(rows, units, topPadPx, bottomPadPx, marginPx)
+        rows.lastOrNull()?.let { panelBottomRows[root] = it }
+        applyPanelRowHeights(root)
+    }
+
+    /** Recompute one panel's row heights from the current budget. */
+    private fun applyPanelRowHeights(root: View) {
+        val pr = panelRows[root] ?: return
+        runCatching {
+            val content = panelHeightPx() - pr.topPadPx - pr.bottomPadPx -
+                pr.rows.size * pr.marginPx
+            val heights = arithmeticHeights(pr.units, content)
+            for (i in pr.rows.indices) {
+                val row = pr.rows[i]
+                val lp = row.layoutParams as? LinearLayout.LayoutParams
+                    ?: continue
+                if (lp.height != heights[i] || lp.weight != 0f) {
+                    lp.height = heights[i]
+                    lp.weight = 0f
+                    row.layoutParams = lp
+                }
+            }
+        }
+    }
+
+    /**
+     * v0.9.14 (FIX C): a row with an EXPLICIT pixel height
+     * (assigned by applyPanelRowHeights from the panel's unit
+     * shares). Keys inside keep MATCH_PARENT height, so they
+     * fill the row exactly.
+     */
+    private fun fixedRow(rtl: Boolean = true): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = if (rtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0
+            ).apply { bottomMargin = dp(3) }
+        }
+
+    /** v0.9.14 (FIX C): where the panel root and its bottom row sit on screen. */
+    private fun logCoords(root: View) {
+        runCatching {
+            val rootLoc = IntArray(2)
+            root.getLocationOnScreen(rootLoc)
+            var brTop = -1
+            var brBottom = -1
+            panelBottomRows[root]?.let { br ->
+                val brLoc = IntArray(2)
+                br.getLocationOnScreen(brLoc)
+                brTop = brLoc[1]
+                brBottom = brLoc[1] + br.height
+            }
+            val rect = Rect()
+            window?.window?.decorView?.getWindowVisibleDisplayFrame(rect)
+            ErrLog.log(
+                this, "ime",
+                "coords: rootTop=${rootLoc[1]} " +
+                    "rootBottom=${rootLoc[1] + root.height} " +
+                    "bottomRowTop=$brTop bottomRowBottom=$brBottom " +
+                    "screenH=$lastDisplayHPx frameBottom=${rect.bottom}"
+            )
+        }
     }
 
     /**
@@ -1896,22 +2127,9 @@ class SedaTypeInputMethodService : InputMethodService() {
         } else 0
     }
 
-    /**
-     * v0.9.9: rows are FLEXIBLE — height 0 + [weight] share of the
-     * root's measured height (toolbar 0.8, digits 0.65, letter
-     * rows 1.0, bottom row 1.05 — rebalanced in v0.9.10). The pre-0.9.9 fixed-dp rows
-     * summed past the system-capped IME window height and the
-     * last row was clipped off-screen. Keys inside already use
-     * MATCH_PARENT height, so they follow the row.
-     */
-    private fun rowLayout(weight: Float = 1.0f, rtl: Boolean = true): LinearLayout =
-        LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutDirection = if (rtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, weight
-            ).apply { bottomMargin = dp(3) }
-        }
+    // v0.9.14 (FIX C): the weight-based rowLayout() helper is
+    // deleted — all rows are built with fixedRow() and sized
+    // arithmetically from the budget (see registerPanelRows).
 
     private fun textKey(label: String): Button =
         keyButton(label, smallLabel = false, popup = true) { commit(label) }
