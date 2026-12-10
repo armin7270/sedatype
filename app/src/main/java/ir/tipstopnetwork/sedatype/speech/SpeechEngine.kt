@@ -1408,6 +1408,9 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
     /** Pre-loads the tinyasr model (if downloaded) in the background. */
     fun warmUp() {
         runCatching { offline().warmUp() }
+        // v0.9.9: start the lexicon load early so finals rarely
+        // have to wait for (or skip) it.
+        LexiconCorrector.preload(appContext)
     }
 
     private fun isNetworkUp(): Boolean {
@@ -1465,14 +1468,24 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
                 if (punct.any()) {
                     ErrLog.log(appContext, "punct", "punct fixes: $punct")
                 }
-                if (mode == SpeechMode.OFFLINE && TextPolisher.shouldPolish(appContext, cleaned)) {
+                // v0.9.9: internal-lexicon spelling pass on OFFLINE
+                // finals — after the cleaner, before commit (and
+                // before the optional cloud polish, so Gemini sees
+                // the corrected text). Finals arrive on ASR worker
+                // threads; the corrector is time-boxed regardless.
+                val lexed = if (mode == SpeechMode.OFFLINE) {
+                    LexiconCorrector.correct(appContext, cleaned)
+                } else {
+                    cleaned
+                }
+                if (mode == SpeechMode.OFFLINE && TextPolisher.shouldPolish(appContext, lexed)) {
                     listener.onPolishingChanged(true, false)
-                    TextPolisher.polish(appContext, cleaned) { result, applied ->
+                    TextPolisher.polish(appContext, lexed) { result, applied ->
                         listener.onPolishingChanged(false, applied)
                         listener.onFinalResult(result)
                     }
                 } else {
-                    listener.onFinalResult(cleaned)
+                    listener.onFinalResult(lexed)
                 }
             }
             override fun onError(message: String) {
