@@ -39,6 +39,17 @@ object SpeechSettings {
     private const val KEY_ACTIVE_PACK = "active_pack"
     private const val KEY_ACTIVE_MANUAL = "active_pack_manual"
     private const val KEY_ENSEMBLE = "ensemble"
+    private const val KEY_SHENAVA_BROKEN = "shenava_broken"
+
+    /** v0.9.6: set when the Shenava pack fails validation/native load; cleared on re-download or a successful load. */
+    fun isShenavaBroken(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SHENAVA_BROKEN, false)
+
+    fun setShenavaBroken(context: Context, broken: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_SHENAVA_BROKEN, broken).apply()
+    }
     private const val KEY_POLISH = "polish_enabled"
     private const val KEY_GEMINI_KEY = "gemini_api_key"
 
@@ -1283,7 +1294,19 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
         val packId = SpeechSettings.getActivePack(appContext)
         return when (Packs.byId(packId).kind) {
             PackKind.TINYASR_STOCK, PackKind.TINYASR_LOMBALO -> offline()
-            PackKind.SHERPA_OFFLINE, PackKind.SHERPA_ONLINE ->
+            // v0.9.6 ROOT-CAUSE FIX: Shenava-Koochik RNNT is an
+            // OFFLINE (full-context, att_context [-1,-1]) transducer
+            // per its author's README — it must run through
+            // OfflineRecognizer (RecordedBufferEngine), NOT the
+            // streaming OnlineRecognizer. Feeding it to
+            // OnlineRecognizer made the native sherpa-onnx layer
+            // abort and killed the IME process (force close on mic
+            // tap). Only true streaming exports (Nemotron,
+            // SHERPA_ONLINE) use StreamingSherpaEngine.
+            PackKind.SHERPA_OFFLINE -> bufferedEngines.getOrPut(packId) {
+                RecordedBufferEngine(appContext, packId)
+            }
+            PackKind.SHERPA_ONLINE ->
                 streamingSherpaEngines.getOrPut(packId) {
                     StreamingSherpaEngine(appContext, packId)
                 }
@@ -1291,6 +1314,37 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
             PackKind.WHISPER -> bufferedEngines.getOrPut(packId) {
                 RecordedBufferEngine(appContext, packId)
             }
+        }
+    }
+
+    /**
+     * v0.9.6 Shenava pre-flight: exact-size validation of every pack
+     * file BEFORE any native call, plus the broken flag from a
+     * previous native load failure. Returns the tinyasr fallback
+     * delegate when Shenava is unusable and tinyasr is downloaded;
+     * returns null after reporting the error when there is no
+     * fallback. Returns [offlineDelegate]'s result when Shenava is
+     * healthy.
+     */
+    private fun shenavaAwareDelegate(listener: SpeechEngine.Listener): SpeechEngine? {
+        val def = Packs.byId(Packs.ID_SHENAVA)
+        val broken = SpeechSettings.isShenavaBroken(appContext) ||
+            !Packs.strictReady(appContext, def)
+        if (!broken) return offlineDelegate()
+        SpeechSettings.setShenavaBroken(appContext, true)
+        ErrLog.log(appContext, "engine", "شنوا قابل استفاده نیست (خرابی/حجم نادرست) — تلاش برای جایگزین")
+        val tinyReady = Packs.isReady(appContext, Packs.byId(Packs.ID_TINYASR))
+        return if (tinyReady) {
+            runCatching {
+                android.widget.Toast.makeText(
+                    appContext, "شنوا بارگذاری نشد — از tinyasr استفاده شد",
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+            }
+            offline()
+        } else {
+            listener.onError("پک شنوا مشکل دارد — از مدیر پک‌ها tinyasr را دانلود کنید")
+            null
         }
     }
 
@@ -1329,8 +1383,11 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
 
     override fun startListening(listener: SpeechEngine.Listener, english: Boolean) {
         val mode = effectiveMode()
-        val delegate: SpeechEngine = when (mode) {
-            SpeechMode.OFFLINE -> offlineDelegate()
+        val delegate: SpeechEngine = when {
+            mode == SpeechMode.OFFLINE &&
+                SpeechSettings.getActivePack(appContext) == Packs.ID_SHENAVA ->
+                shenavaAwareDelegate(listener) ?: return
+            mode == SpeechMode.OFFLINE -> offlineDelegate()
             else -> online()
         }
         active = delegate
