@@ -151,6 +151,7 @@ class SedaTypeInputMethodService : InputMethodService() {
     private var suggestCandidates: List<String> = emptyList()
     private var appliedSuggest: Boolean? = null
     private var suggestLogCount = 0
+    private var enAutocorrectSkipLogged = false
     private var lastSuggestLoggedWord = ""
     private data class AutocorrectMark(val original: String, val corrected: String, val trigger: String)
     private var lastAutocorrect: AutocorrectMark? = null
@@ -419,6 +420,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         super.onStartInputView(info, restarting)
         bsLogCount = 0 // v0.9.2: ⌫ sampling budget is per input session
         suggestLogCount = 0
+        enAutocorrectSkipLogged = false
         lastSuggestLoggedWord = ""
         lastAutocorrect = null
         sessionNoCorrect.clear()
@@ -524,20 +526,21 @@ class SedaTypeInputMethodService : InputMethodService() {
         return try {
             val root = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                layoutDirection = View.LAYOUT_DIRECTION_RTL
+                layoutDirection = View.LAYOUT_DIRECTION_LTR
                 // v0.9.13: explicit computed height, like every panel.
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     panelHeightPx()
                 )
             }
-            val rows = listOf(PersianKeyboardLayout.NUMBER_ROW) +
-                PersianKeyboardLayout.LETTER_ROWS
+            val rows = PersianKeyboardLayout.LETTER_ROWS.map { row ->
+                row.joinToString("") { it.first }
+            }
             val builtRows = ArrayList<View>()
             for (rowChars in rows) {
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
-                    layoutDirection = View.LAYOUT_DIRECTION_RTL
+                    layoutDirection = View.LAYOUT_DIRECTION_LTR
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT, 0
                     )
@@ -658,24 +661,24 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     private fun buildSymbolsPanel(): View {
         val root = keyboardRoot()
+        // v0.9.23: symbols page follows the same visual
+        // left→right Samsung order as the letter panel (digits
+        // ۱..۰ complete, Persian ، ؛ ؟ in place); the row
+        // strings are already in screen order, so rows are LTR.
         val digits = numberRow()
-        val sym1 = keyRow("؟!@#٪&*()_+-=")
-        val sym2 = keyRow(".,:;'\"/\\|~<>")
+        val sym1 = keyRow(PersianKeyboardLayout.SYMBOL_ROW_1)
+        val sym2 = keyRow(PersianKeyboardLayout.SYMBOL_ROW_2)
         root.addView(digits)
         root.addView(sym1)
         root.addView(sym2)
-        val back = fixedRow()
-        back.addView(actionKey("ابج", special = true) { showView(layoutPanel()) }, weight = 1.1f)
-        back.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 2.6f)
-        // v0.9.7 UX: 🌐 here too, immediately left of the space
-        // bar — FA↔EN hopping must work from every panel.
-        back.addView(globeKey(), weight = 0.9f)
-        val del = backspaceKey(special = true)
-        back.addView(del, weight = 1.0f)
-        // v0.9.3 Enter audit: this panel had NO Enter key at all —
-        // the user had to leave the panel to send. Same blue
-        // rounded-rect enter as the text panels.
+        // Bottom row, visual left→right (controls on the left,
+        // as the user asked): [↵] [⌫] [🌐] [space] [ابج].
+        val back = fixedRow(rtl = false)
         back.addView(enterKey("symbols"), weight = 1.2f)
+        back.addView(backspaceKey(special = true), weight = 1.0f)
+        back.addView(globeKey(), weight = 0.9f)
+        back.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 2.6f)
+        back.addView(actionKey("ابج", special = true) { showView(layoutPanel()) }, weight = 1.1f)
         root.addView(back)
         // v0.9.14 (FIX C): arithmetic heights.
         registerPanelRows(
@@ -696,8 +699,19 @@ class SedaTypeInputMethodService : InputMethodService() {
      * keys). Slots register in [suggestButtons] so both layouts'
      * strips update together.
      */
-    private fun suggestionStrip(rtl: Boolean): View {
-        val row = fixedRow(rtl = rtl)
+    private fun suggestionStrip(english: Boolean): View {
+        // v0.9.23: ONE Samsung-style top bar — the old separate
+        // toolbar row (keyboard/gear/emoji/mic spread across the
+        // width) pushed the suggestion strip out of its place
+        // and shrank the keys. Visual left→right:
+        // [🎤] [verbatim] [best] [alternative] [⚙].
+        // The mic keeps its standard Samsung top-bar place;
+        // emoji lives on the bottom row, the IME picker on
+        // 🌐 long-press. The bar stays even when suggestions
+        // are toggled off (slots just stay blank) so the mic
+        // never disappears.
+        val row = fixedRow(rtl = false)
+        row.addView(iconKey("🎤") { openVoicePanel(en = english) }, weight = 0.62f)
         for (slot in 0..2) {
             val b = Button(this).apply {
                 text = ""
@@ -722,6 +736,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             suggestButtons.add(b)
             row.addView(b, weight = 1f)
         }
+        row.addView(iconKey("⚙") { openApp() }, weight = 0.62f)
         return row
     }
 
@@ -746,7 +761,14 @@ class SedaTypeInputMethodService : InputMethodService() {
      * guarded: suggestions must never break typing.
      */
     private fun updateSuggestions() {
-        if (!KbSettings.isSuggestEnabled(this)) return
+        if (!KbSettings.isSuggestEnabled(this)) {
+            // v0.9.23: the top bar stays for the mic; only the
+            // suggestion slots go blank.
+            suggestWord = ""
+            suggestCandidates = emptyList()
+            for (b in suggestButtons) b.text = ""
+            return
+        }
         if (suggestButtons.isEmpty()) return
         try {
             val word = currentTypedWord()
@@ -774,7 +796,7 @@ class SedaTypeInputMethodService : InputMethodService() {
                 lastSuggestLoggedWord = word
                 ErrLog.log(
                     this, "suggest",
-                    "suggest shown: $word -> ${suggestCandidates.joinToString("/")}"
+                    "suggest shown: layout=${currentLayout.name} $word -> ${suggestCandidates.joinToString("/")}"
                 )
             }
         } catch (_: Throwable) {
@@ -791,6 +813,18 @@ class SedaTypeInputMethodService : InputMethodService() {
         if (candidate.isEmpty()) return
         val word = currentTypedWord()
         if (word.isEmpty()) return
+        // v0.9.23: on the English layout the strip is
+        // completion-only — a tap may only extend the typed
+        // word, never replace it with a different word.
+        if (currentLayout == Layout.EN &&
+            !candidate.lowercase().startsWith(word.lowercase())
+        ) {
+            ErrLog.log(
+                this, "suggest",
+                "suggest tapped ignored: layout=EN $word -> $candidate"
+            )
+            return
+        }
         lastAutocorrect = null
         runCatching {
             val ic = currentInputConnection ?: return
@@ -811,92 +845,76 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun buildTextKeyboard(): View {
         val root = keyboardRoot()
 
-        // One UI toolbar strip (v0.9.1): the four icons are
-        // distributed EVENLY across the full width — equal weights,
-        // identical 48dp hit areas, vertically centered, one icon
-        // size. No clustering, no awkward gaps.
-        val toolbar = fixedRow()
-        toolbar.addView(iconKey("🎤") { openVoicePanel() }, weight = 1f)
-        toolbar.addView(iconKey("😊") { showView(emojiPanel()) }, weight = 1f)
-        toolbar.addView(iconKey("⚙") { openApp() }, weight = 1f)
-        toolbar.addView(iconKey("⌨") { showPicker() }, weight = 1f)
-        root.addView(toolbar)
+        // v0.9.23 Samsung top bar: ONE row — [🎤] suggestions [⚙]
+        // (see suggestionStrip). No separate toolbar row and NO
+        // separate number row (Samsung reference): digits are
+        // long-press hints on row 1, so the freed height goes to
+        // bigger letter rows (units below; coords rowsDp proves
+        // it in the device log).
+        val strip = suggestionStrip(english = false)
+        root.addView(strip)
 
-        // v0.9.22: suggestion strip (Samsung-style) directly
-        // under the toolbar, a real row in the height budget.
-        val strip = if (KbSettings.isSuggestEnabled(this)) {
-            suggestionStrip(rtl = true).also { root.addView(it) }
-        } else {
-            null
-        }
-
-        // Number row: Persian digits ONLY (۱..۰) — exactly ten
-        // equal-width keys, 36dp, uniform digit labels (one_ui_2).
-        val digits = numberRow()
-        root.addView(digits)
+        // Letter rows in exact visual left→right order (specs in
+        // PersianKeyboardLayout; direction = user's decision:
+        // controls LEFT, ض at the RIGHT end of row 1):
+        //   چ ج ح خ ه ع غ ف ق ص ض   (long-press ~ ۰ ۹ … ۱)
+        //   گ ک م ن ت ا ل ب ی س ش   (long-press ) ك * & ة آ ریال # ئ @ !)
+        //   ⌫ ث و پ د ذ ر ز ژ ط ظ   (پ long-press = نیم‌فاصله)
         val letterRows = ArrayList<View>()
         PersianKeyboardLayout.LETTER_ROWS.forEachIndexed { index, row ->
+            val r = fixedRow(rtl = false)
             if (index == PersianKeyboardLayout.LETTER_ROWS.lastIndex) {
-                // Third row carries ⌫ at its (visual) end (one_ui_2),
-                // with hold-to-delete acceleration (v0.8).
-                val r = fixedRow()
-                for (ch in row) r.addView(textKey(ch.toString()), weight = 1f)
-                val del = backspaceKey(special = true)
-                r.addView(del, weight = 1.3f)
-                root.addView(r)
-                letterRows.add(r)
-            } else {
-                val r = keyRow(row)
-                root.addView(r)
-                letterRows.add(r)
+                // Wide backspace at the LEFT end of row 3.
+                r.addView(backspaceKey(special = true), weight = 1.35f)
             }
+            for ((letter, hint) in row) {
+                r.addView(faLetterKey(letter, hint), weight = 1f)
+            }
+            root.addView(r)
+            letterRows.add(r)
         }
 
-        // Bottom row, v0.9.22: TRUE-RTL Samsung layout — control
-        // keys on the LEFT (user-confirmed: پاک‌کردن، تغییر زبان،
-        // اعداد و استیکرها سمت چپ). On screen, left→right:
-        // [blue ↵] [؟۱۲۳] [😊] [🌐] [space «فارسی»] [.].
-        // This row is RTL, so the ADD order below is the reverse
-        // of the screen order (first added = visual right = the
-        // period; last added = visual left = the blue enter).
-        // The letter rows are true-RTL too: row 3's ⌫ is added
-        // last, so it sits at the LEFT end of the row.
-        //
-        // v0.9.14 (FIX C): the row is actually ATTACHED to the
-        // root — in every build up to 0.9.13 this addView was
-        // missing, so the fully-built bottom row never entered
-        // the hierarchy and could never render, on any device.
-        // (The whole insets/window investigation was chasing
-        // this: the voice and symbols panels, whose bottom rows
-        // WERE attached, always rendered theirs.)
-        val util = fixedRow()
+        // Bottom row, visual left→right (Samsung structure,
+        // controls on the left per the user's decision):
+        // [blue ↵] [!#1] [😊] [🌐] [space «فارسی»] [⇆] [،] [.]
+        // Space long-press commits ZWNJ (نیم‌فاصله); the cursor
+        // key taps = one step back, long-press = one step fwd.
+        val util = fixedRow(rtl = false)
+        util.addView(enterKey("letters"), weight = 1.35f)
+        util.addView(symbolsKey(), weight = 1.1f)
+        util.addView(actionKey("😊", special = true, textSizeSp = 20f) {
+            showView(emojiPanel())
+        }, weight = 0.9f)
+        util.addView(globeKey(), weight = 0.9f)
+        val space = actionKey(SPACE_LABEL) { commit(" ") }
+        space.setOnLongClickListener { v ->
+            keyHaptic(v)
+            commit(PersianKeyboardLayout.ZWNJ)
+            true
+        }
+        util.addView(space, weight = 3.2f)
+        val cursor = actionKey("⇆", special = true) { moveCursor(-1) }
+        cursor.setOnLongClickListener { v ->
+            keyHaptic(v)
+            moveCursor(1)
+            true
+        }
+        util.addView(cursor, weight = 0.85f)
+        util.addView(textKey(PersianKeyboardLayout.COMMA), weight = 0.75f)
         val period = textKey(PersianKeyboardLayout.PERIOD)
         period.setOnLongClickListener {
             showView(symbolsPanel())
             true
         }
-        util.addView(period, weight = 0.8f)
-        util.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 3.6f)
-        util.addView(globeKey(), weight = 0.9f)
-        util.addView(actionKey("😊", special = true, textSizeSp = 20f) {
-            showView(emojiPanel())
-        }, weight = 0.9f)
-        util.addView(actionKey("؟۱۲۳", special = true) {
-            showView(symbolsPanel())
-        }, weight = 1.1f)
-        util.addView(enterKey("letters"), weight = 1.2f)
+        util.addView(period, weight = 0.75f)
         root.addView(util)
 
-        // v0.9.14 (FIX C): arithmetic heights. v0.9.22 Samsung
-        // geometry: taller letter rows (the budget grew to
-        // 280dp medium), slimmer toolbar/digits, strip 0.78,
-        // bottom 1.08, and NO row margins — vertical gaps are
-        // visual insets inside each key's full-cell touch area.
-        val faRows = listOf(toolbar) + listOfNotNull(strip) +
-            listOf(digits) + letterRows + listOf(util)
-        val faUnits = listOf(0.70f) +
-            (if (strip != null) listOf(0.78f) else emptyList()) +
-            listOf(0.62f) + List(letterRows.size) { 1f } + listOf(1.08f)
+        // Arithmetic heights: strip 0.78 + 3 letter rows at
+        // 1.21 (the removed number row's 0.62 redistributed)
+        // + bottom 1.08 — same total budget, bigger letters.
+        val faRows = listOf(strip) + letterRows + listOf(util)
+        val faUnits = listOf(0.78f) +
+            List(letterRows.size) { 1.21f } + listOf(1.08f)
         registerPanelRows(
             root, faRows, faUnits,
             topPadPx = dp(3), bottomPadPx = 0, marginPx = 0
@@ -905,9 +923,77 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     /**
-     * The blue enter, shared by all panels (v0.9.3). v0.9.11: a
-     * fully-rounded PILL — Gboard's round blue action button —
-     * instead of the old 10dp rounded rectangle. It still flows
+     * One Persian letter key with its Samsung corner hint
+     * (v0.9.23): tap commits the letter, long-press commits the
+     * hint (digit / secondary symbol / ریال / ZWNJ). The hint is
+     * a non-clickable overlay in the top corner; the button
+     * underneath keeps the full-cell touch area.
+     */
+    private fun faLetterKey(letter: String, hint: String): View {
+        val cell = FrameLayout(this)
+        val b = textKey(letter)
+        b.setOnLongClickListener { v ->
+            keyHaptic(v)
+            commit(hint)
+            true
+        }
+        cell.addView(
+            b,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        if (hint.isNotEmpty() && hint != PersianKeyboardLayout.ZWNJ) {
+            val hintView = TextView(this).apply {
+                text = hint
+                textSize = if (hint.length > 1) 8f else 10f
+                setTextColor(palette.statusText)
+                includeFontPadding = false
+                isClickable = false
+                isFocusable = false
+                setPadding(0, dp(3), dp(5), 0)
+            }
+            cell.addView(
+                hintView,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.END
+                )
+            )
+        }
+        return cell
+    }
+
+    /** Cursor step key (Samsung bottom row): DPAD left/right. */
+    private fun moveCursor(dir: Int) {
+        runCatching {
+            val ic = currentInputConnection ?: return
+            val code = if (dir < 0) KeyEvent.KEYCODE_DPAD_LEFT
+            else KeyEvent.KEYCODE_DPAD_RIGHT
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+        }
+        updateSuggestions()
+    }
+
+    /**
+     * The !#1 symbols key (v0.9.23): Samsung's label, forced LTR
+     * so it can never render reversed (the old ؟۱۲۳ showed as
+     * ۱۲۳؟ in the user's screenshot).
+     */
+    private fun symbolsKey(): Button =
+        actionKey(PersianKeyboardLayout.SYMBOLS_LABEL, special = true) {
+            showView(symbolsPanel())
+        }.apply { textDirection = View.TEXT_DIRECTION_LTR }
+
+    /**
+     * The blue enter, shared by all panels (v0.9.3). v0.9.23:
+     * a normal Samsung-style rounded RECTANGLE again — the
+     * v0.9.11 fully-rounded pill rendered as a big blue circle
+     * that wrecked the bottom row in the user's screenshot.
+     * It still flows
      * through the same weighted layout as every other key
      * (uniform 2dp side margins, full row height), and every
      * built enter registers in [enterButtons] so the smart
@@ -926,7 +1012,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             minHeight = 0; minimumHeight = 0; minWidth = 0; minimumWidth = 0
             stateListAnimator = null
             elevation = dp(1).toFloat()
-            background = accentFace(pill = true)
+            background = accentFace(pill = false)
             setOnClickListener { v ->
                 keyHaptic(v)
                 sendEnter(panel)
@@ -957,17 +1043,9 @@ class SedaTypeInputMethodService : InputMethodService() {
             setBackgroundColor(palette.background)
             setPadding(dp(3), dp(3), dp(3), 0)
         }
-        val toolbar = fixedRow(rtl = false)
-        toolbar.addView(iconKey("🎤") { openVoicePanel(en = true) }, weight = 1f)
-        toolbar.addView(iconKey("😊") { showView(emojiPanel()) }, weight = 1f)
-        toolbar.addView(iconKey("⚙") { openApp() }, weight = 1f)
-        toolbar.addView(iconKey("⌨") { showPicker() }, weight = 1f)
-        root.addView(toolbar)
-        val strip = if (KbSettings.isSuggestEnabled(this)) {
-            suggestionStrip(rtl = false).also { root.addView(it) }
-        } else {
-            null
-        }
+        // v0.9.23: same combined Samsung top bar as FA.
+        val strip = suggestionStrip(english = true)
+        root.addView(strip)
 
         val digits = numberRow(latin = true)
         val qwerty = enLetterRow("qwertyuiop")
@@ -992,9 +1070,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         // v0.9.14 (FIX C): attached to the root (was missing,
         // same as the FA panel) + arithmetic heights.
         val util = fixedRow(rtl = false)
-        util.addView(actionKey("123", special = true) {
-            showView(symbolsPanel())
-        }, weight = 1.1f)
+        util.addView(symbolsKey(), weight = 1.1f)
         util.addView(actionKey("😊", special = true, textSizeSp = 20f) {
             showView(emojiPanel())
         }, weight = 0.9f)
@@ -1003,11 +1079,8 @@ class SedaTypeInputMethodService : InputMethodService() {
         util.addView(textKey(PersianKeyboardLayout.PERIOD), weight = 0.8f)
         util.addView(enterKey("letters"), weight = 1.2f)
         root.addView(util)
-        val enRows = listOf(toolbar) + listOfNotNull(strip) +
-            listOf(digits, qwerty, asdf, r3, util)
-        val enUnits = listOf(0.70f) +
-            (if (strip != null) listOf(0.78f) else emptyList()) +
-            listOf(0.62f, 1f, 1f, 1f, 1.08f)
+        val enRows = listOf(strip, digits, qwerty, asdf, r3, util)
+        val enUnits = listOf(0.78f, 0.62f, 1f, 1f, 1f, 1.08f)
         registerPanelRows(
             root, enRows, enUnits,
             topPadPx = dp(3), bottomPadPx = 0, marginPx = 0
@@ -1069,7 +1142,8 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     private fun keyRow(chars: String): View {
-        val row = fixedRow()
+        // v0.9.23: row strings are in visual left→right order.
+        val row = fixedRow(rtl = false)
         for (ch in chars) {
             row.addView(textKey(ch.toString()), weight = 1f)
         }
@@ -1086,15 +1160,19 @@ class SedaTypeInputMethodService : InputMethodService() {
      * gives the EN panel its 1..0 Latin row on an LTR strip.
      */
     private fun numberRow(latin: Boolean = false): View {
-        val row = fixedRow(rtl = !latin)
+        // v0.9.23: visual left→right ۱ ۲ … ۹ ۰ (complete row on
+        // the symbols page; the FA letter panel has no number
+        // row — digits are long-press hints there). Bigger bold
+        // labels so ۰ reads as a digit, not a dot.
+        val row = fixedRow(rtl = false)
         val digits = if (latin) LATIN_DIGITS else PersianKeyboardLayout.NUMBER_ROW
         for (ch in digits) {
-            row.addView(
-                keyButton(ch.toString(), smallLabel = false, textSizeSp = DIGIT_TEXT_SIZE_SP, popup = true) {
-                    commit(ch.toString())
-                },
-                weight = 1f
-            )
+            val b = keyButton(
+                ch.toString(), smallLabel = false,
+                textSizeSp = DIGIT_TEXT_SIZE_SP, popup = true
+            ) { commit(ch.toString()) }
+            b.setTypeface(b.typeface, Typeface.BOLD)
+            row.addView(b, weight = 1f)
         }
         return row
     }
@@ -1914,6 +1992,19 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun commit(text: String) {
         val isTrigger = text.length == 1 &&
             (text[0] == ' ' || text[0] in ".,،؟!؛:")
+        // v0.9.23: autocorrect is FA-ONLY. On the English layout
+        // it never runs (the Persian lexicon mangled English
+        // text); the skip is logged once per session so the
+        // device log proves no autocorrect happened on EN.
+        if (isTrigger && KbSettings.isAutocorrectEnabled(this) &&
+            currentLayout == Layout.EN && !enAutocorrectSkipLogged
+        ) {
+            enAutocorrectSkipLogged = true
+            ErrLog.log(
+                this, "autocorrect",
+                "autocorrect skipped: layout=EN"
+            )
+        }
         if (isTrigger && KbSettings.isAutocorrectEnabled(this) &&
             currentLayout == Layout.FA && !voiceListening
         ) {
@@ -1929,8 +2020,12 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     /** Returns true when the trigger was consumed by autocorrect. */
     private fun maybeAutocorrect(trigger: String): Boolean {
+        // v0.9.23 belt & braces: never on EN, never on a word
+        // containing Latin letters even on the FA layout.
+        if (currentLayout != Layout.FA) return false
         return try {
             val word = currentTypedWord()
+            if (word.any { it in 'a'..'z' || it in 'A'..'Z' }) return false
             if (word.length < 3 || word in sessionNoCorrect) return false
             if (!LexiconCorrector.isLoaded) {
                 LexiconCorrector.preload(this)
@@ -2830,7 +2925,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         const val NUMBER_ROW_HEIGHT_DP = 32
         const val TOOLBAR_HEIGHT_DP = 40
         const val BOTTOM_ROW_HEIGHT_DP = 44
-        const val DIGIT_TEXT_SIZE_SP = 15f
+        const val DIGIT_TEXT_SIZE_SP = 18f
         const val TOOLBAR_ICON_SIZE_SP = 20f
         const val EMOJI_TEXT_SIZE_SP = 20f
         const val SPACE_LABEL = "فارسی"

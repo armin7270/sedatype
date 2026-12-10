@@ -11,8 +11,8 @@ android {
         applicationId = "ir.tipstopnetwork.sedatype"
         minSdk = 26
         targetSdk = 35
-        versionCode = 33
-        versionName = "0.9.22"
+        versionCode = 34
+        versionName = "0.9.23"
         // Keep only the ABIs our native engines are built for; this
         // also drops the stray armeabi/mips JNA libs Vosk would ship.
         ndk {
