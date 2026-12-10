@@ -32,8 +32,10 @@ import android.widget.Toast
 import ir.tipstopnetwork.sedatype.ime.KbSettings
 import ir.tipstopnetwork.sedatype.ime.KeyboardTheme
 import ir.tipstopnetwork.sedatype.speech.ErrLog
+import ir.tipstopnetwork.sedatype.speech.ContributionClient
 import ir.tipstopnetwork.sedatype.speech.LexiconCorrector
 import ir.tipstopnetwork.sedatype.speech.ExitInfo
+import ir.tipstopnetwork.sedatype.speech.PersonalDictionary
 import ir.tipstopnetwork.sedatype.speech.PackDef
 import ir.tipstopnetwork.sedatype.speech.Packs
 import ir.tipstopnetwork.sedatype.speech.SpeechMode
@@ -82,6 +84,13 @@ class MainActivity : Activity() {
     private lateinit var polishToggle: Button
     private lateinit var polishStatus: TextView
     private lateinit var polishKeyInput: EditText
+    // v0.9.16: personal dictionary + anonymous contribution.
+    private lateinit var personalList: LinearLayout
+    private lateinit var personalClearButton: Button
+    private var personalClearArmed = false
+    private lateinit var contribToggle: Button
+    private lateinit var contribStatus: TextView
+    private lateinit var contribEndpointInput: EditText
     private lateinit var diagStatus: TextView
     private lateinit var diagErrors: TextView
 
@@ -447,6 +456,127 @@ class MainActivity : Activity() {
         polishCard.addView(polishBtnRow)
         root.addView(polishCard)
 
+        // ---- Personal dictionary (v0.9.16) -----------------------
+        val personalCard = cardContainer()
+        personalCard.addView(cardTitle("فرهنگ لغت شخصی"))
+        personalCard.addView(TextView(this).apply {
+            text = "وقتی متن دیکته‌شده را با دست اصلاح می‌کنید، صدای من آن اصلاح را یاد می‌گیرد؛ " +
+                "از دومین بار، همان واژه از ابتدا درست نوشته می‌شود. این فرهنگ لغت فقط روی " +
+                "همین گوشی می‌ماند و هیچ‌وقت بدون اجازه شما جایی ارسال نمی‌شود."
+            textSize = 12f
+            setTextColor(TXT_SUB)
+            setPadding(0, dp(6), 0, dp(10))
+        })
+        personalList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        personalCard.addView(personalList)
+        personalClearButton = pillButton("پاک‌کردن همه آموخته‌ها") {
+            if (!personalClearArmed) {
+                personalClearArmed = true
+                personalClearButton.text = "برای تأیید، دوباره بزنید"
+                personalClearButton.postDelayed({
+                    personalClearArmed = false
+                    personalClearButton.text = "پاک‌کردن همه آموخته‌ها"
+                }, 3000)
+            } else {
+                personalClearArmed = false
+                PersonalDictionary.clearAll(this@MainActivity)
+                Toast.makeText(this@MainActivity, "فرهنگ لغت شخصی پاک شد", Toast.LENGTH_SHORT).show()
+                refreshPersonalUi()
+            }
+        }
+        personalCard.addView(personalClearButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(8) })
+        root.addView(personalCard)
+
+        // ---- Anonymous contribution (v0.9.16) --------------------
+        val contribCard = cardContainer()
+        contribCard.addView(cardTitle("مشارکت ناشناس در بهبود املا"))
+        contribCard.addView(TextView(this).apply {
+            text = "کاملاً اختیاری است و به‌صورت پیش‌فرض خاموش می‌ماند. اگر روشنش کنید، فقط " +
+                "جفت‌واژه‌های یادگرفته‌شده (غلط و درست) همراه با تعدادشان ارسال می‌شود تا املای " +
+                "برنامه برای همه بهتر شود؛ هرگز جمله، متن کامل، نام مخاطب یا شناسه دستگاه ارسال " +
+                "نمی‌شود و جفت‌های دارای عدد یا رشته‌های طولانی به‌طور خودکار حذف می‌شوند."
+            textSize = 12f
+            setTextColor(TXT_SUB)
+            setPadding(0, dp(6), 0, dp(10))
+        })
+        contribStatus = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(TXT)
+            setPadding(0, 0, 0, dp(8))
+        }
+        contribCard.addView(contribStatus)
+        contribToggle = pillButton("مشارکت ناشناس: خاموش") {
+            val now = !SpeechSettings.isContribEnabled(this@MainActivity)
+            SpeechSettings.setContribEnabled(this@MainActivity, now)
+            refreshContribUi()
+            if (now) {
+                Toast.makeText(this@MainActivity, "مشارکت ناشناس روشن شد — سپاس 🙏", Toast.LENGTH_SHORT).show()
+                ContributionClient.flush(this@MainActivity)
+            }
+        }
+        contribCard.addView(contribToggle, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+        contribEndpointInput = EditText(this).apply {
+            hint = ContributionClient.DEFAULT_ENDPOINT
+            textSize = 11f
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            textDirection = View.TEXT_DIRECTION_LTR
+            setTextColor(TXT)
+            setHintTextColor(TXT_FAINT)
+            background = glassCard(radiusDp = 16, soft = true)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        contribCard.addView(contribEndpointInput, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) })
+        val contribBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        contribBtnRow.addView(pillButton("ذخیره نشانی") {
+            SpeechSettings.setContribEndpoint(
+                this@MainActivity, contribEndpointInput.text.toString()
+            )
+            contribEndpointInput.text.clear()
+            Toast.makeText(this@MainActivity, "نشانی ذخیره شد ✅", Toast.LENGTH_SHORT).show()
+            refreshContribUi()
+        }, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ).apply { marginStart = dp(3); marginEnd = dp(3) })
+        contribBtnRow.addView(pillButton("ارسال آموخته‌ها") {
+            if (!SpeechSettings.isContribEnabled(this@MainActivity)) {
+                Toast.makeText(
+                    this@MainActivity,
+                    "اول مشارکت ناشناس را روشن کنید",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                ContributionClient.flush(this@MainActivity) { ok, sent ->
+                    runOnUiThread {
+                        Toast.makeText(
+                            this@MainActivity,
+                            if (ok) {
+                                if (sent > 0) "ارسال شد ✅ ($sent جفت)" else "چیز جدیدی برای ارسال نیست"
+                            } else {
+                                "ارسال ناموفق بود — اینترنت یا نشانی را بررسی کنید"
+                            },
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+        }, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ).apply { marginStart = dp(3); marginEnd = dp(3) })
+        contribCard.addView(contribBtnRow)
+        root.addView(contribCard)
+
         // ---- Diagnostics (v0.5) ----------------------------------
         val diagCard = cardContainer()
         diagCard.addView(cardTitle("گزارش وضعیت و خطاها"))
@@ -516,8 +646,8 @@ class MainActivity : Activity() {
         })
 
         root.addView(TextView(this).apply {
-            text = "صدای من — نسخه ۰٫۹٫۱۵ — فرهنگ لغت داخلی حالا نام‌های خاص و برندهای پرکاربرد (ایرانسل، رایتل، آسیاتک، تانوما و…) را می‌شناسد و غلط‌های شنیداری رایج (مثل «ایرانسر») را هم اصلاح می‌کند؛ " +
-                "فرهنگ لغت در کیبورد از همان جمله اول فعال است و پردازش نهایی شنوا پیش از ارسال حتماً روی متن اعمال می‌شود؛ دانلود پک‌ها اول از گوگل درایو انجام می‌شود و صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
+            text = "صدای من — نسخه ۰٫۹٫۱۶ — فرهنگ لغت شخصی تازه اضافه شد: اصلاح‌های دستی شما روی متن دیکته یاد گرفته می‌شود و از دومین بار خودکار اعمال می‌شود؛ " +
+                "مشارکت ناشناس در بهبود املا هم (اختیاری و پیش‌فرض خاموش) هست که فقط جفت‌واژه‌های غلط و درست را بدون هیچ متن یا شناسه‌ای می‌فرستد؛ دانلود پک‌ها اول از گوگل درایو انجام می‌شود و صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(TXT_FAINT)
             gravity = Gravity.CENTER
@@ -909,6 +1039,8 @@ class MainActivity : Activity() {
         refreshModeUi()
         refreshThemeUi()
         refreshPolishUi()
+        refreshPersonalUi()
+        refreshContribUi()
         refreshDiagnostics()
     }
 
@@ -951,6 +1083,64 @@ class MainActivity : Activity() {
                 if (enabled) "کلید ذخیره شده است ($masked) — پالایش روشن است ✅"
                 else "کلید ذخیره شده است ($masked) — پالایش خاموش است"
             }
+        }
+    }
+
+    // --------------------------------- personal dict (v0.9.16)
+
+    private fun refreshPersonalUi() {
+        if (!::personalList.isInitialized) return
+        personalList.removeAllViews()
+        val pairs = PersonalDictionary.allPairs(this)
+        if (pairs.isEmpty()) {
+            personalList.addView(TextView(this).apply {
+                text = "هنوز چیزی یاد گرفته نشده است؛ کافی است یک متن دیکته‌شده را با دست اصلاح کنید."
+                textSize = 12f
+                setTextColor(TXT_FAINT)
+                setPadding(0, dp(2), 0, dp(4))
+            })
+            return
+        }
+        for (pair in pairs) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(4), 0, dp(4))
+            }
+            row.addView(TextView(this).apply {
+                text = "«${pair.wrong}» ← «${pair.right}» · ${pair.count} بار" +
+                    if (pair.count >= PersonalDictionary.APPLY_MIN_COUNT) " · فعال ✅" else " · در حال یادگیری"
+                textSize = 13f
+                setTextColor(TXT)
+            }, LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ))
+            row.addView(pillButton("حذف") {
+                PersonalDictionary.removePair(this@MainActivity, pair.wrong)
+                refreshPersonalUi()
+            }, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ))
+            personalList.addView(row)
+        }
+    }
+
+    // --------------------------------- contribution (v0.9.16)
+
+    private fun refreshContribUi() {
+        if (!::contribToggle.isInitialized) return
+        val enabled = SpeechSettings.isContribEnabled(this)
+        contribToggle.text = if (enabled) "مشارکت ناشناس: روشن" else "مشارکت ناشناس: خاموش"
+        contribToggle.background = if (enabled) primaryGradient() else glassPill()
+        contribToggle.setTypeface(
+            contribToggle.typeface, if (enabled) Typeface.BOLD else Typeface.NORMAL
+        )
+        val endpoint = SpeechSettings.getContribEndpoint(this)
+        contribStatus.text = if (enabled) {
+            "روشن است — نشانی گیرنده: $endpoint"
+        } else {
+            "خاموش است — نشانی گیرنده: $endpoint"
         }
     }
 

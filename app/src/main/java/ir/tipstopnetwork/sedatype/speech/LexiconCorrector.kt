@@ -55,6 +55,10 @@ import java.util.zip.GZIPInputStream
  *    silently skipping the first finals of a process: in the
  *    IME (which never called warmUp) that race is exactly
  *    what left «ایرانسر» uncorrected.
+ *  - v0.9.16: learned PERSONAL pairs ([PersonalDictionary])
+ *    run before all general passes — the user's own repeated
+ *    correction always wins; they apply even when the
+ *    lexicon itself is unavailable (personalOnlyPass).
  *
  * Loading is lazy and off-thread: the first final kicks off the
  * load and is itself left uncorrected; later finals are checked
@@ -251,7 +255,13 @@ object LexiconCorrector {
                     Thread.currentThread().interrupt()
                 }
             }
-            set = entries ?: return text
+            set = entries
+            if (set == null) {
+                // Lexicon unavailable (load failed / timed out):
+                // learned personal pairs still apply — they
+                // need no lexicon (v0.9.16).
+                return personalOnlyPass(context, text)
+            }
         }
         if (text.isBlank()) return text
         return try {
@@ -259,6 +269,47 @@ object LexiconCorrector {
         } catch (_: Throwable) {
             text
         }
+    }
+
+    /**
+     * v0.9.16: apply ONLY the learned personal pairs — used
+     * when the lexicon itself is unavailable, so the user's
+     * own corrections never silently stop working.
+     */
+    private fun personalOnlyPass(context: Context, text: String): String {
+        if (text.isBlank()) return text
+        val out = StringBuilder(text.length + 8)
+        var applied = 0
+        var i = 0
+        var copied = 0
+        while (i < text.length) {
+            if (!isWordChar(text[i])) {
+                i++
+                continue
+            }
+            var j = i + 1
+            while (j < text.length && isWordChar(text[j])) j++
+            val token = text.substring(i, j)
+            val core = token.trimEnd('‌', 'ـ')
+            var replacement: String? = null
+            if (core.length in 3..MAX_TOKEN_LEN) {
+                val personal = PersonalDictionary.replacementFor(context, core)
+                if (personal != null && personal != core) {
+                    replacement = personal
+                    applied++
+                }
+            }
+            out.append(text, copied, i)
+            out.append(replacement ?: token)
+            copied = j
+            i = j
+        }
+        out.append(text, copied, text.length)
+        if (applied > 0) {
+            ErrLog.log(context, "personal", "personal-only pass: applied=$applied")
+            return out.toString()
+        }
+        return text
     }
 
     private fun correctLoaded(context: Context, text: String, set: Set<String>): String {
@@ -271,6 +322,7 @@ object LexiconCorrector {
         var fixed = 0
         var formFix = 0
         var confFix = 0
+        var personalFix = 0
         val examples = ArrayList<String>(5)
         var i = 0
         var copied = 0
@@ -290,7 +342,14 @@ object LexiconCorrector {
                 System.nanoTime() < deadline
             ) {
                 checked++
-                if (!set.contains(core) && !isLoanword(core)) {
+                // v0.9.16: learned PERSONAL pairs first —
+                // the user's own repeated correction beats
+                // every general pass below.
+                val personal = PersonalDictionary.replacementFor(context, core)
+                if (personal != null && personal != core) {
+                    replacement = personal
+                    personalFix++
+                } else if (!set.contains(core) && !isLoanword(core)) {
                     val key = keyOf(core)
                     val canonicals = keyMap[key]
                     // A whole-token FORM fix (a canonical entry
@@ -374,10 +433,10 @@ object LexiconCorrector {
             i = j
         }
         out.append(text, copied, text.length)
-        if (fixed > 0 || formFix > 0 || confFix > 0) {
+        if (fixed > 0 || formFix > 0 || confFix > 0 || personalFix > 0) {
             ErrLog.log(
                 context, "lexicon",
-                "lexicon: checked=$checked fixed=$fixed formFix=$formFix confFix=$confFix " +
+                "lexicon: checked=$checked fixed=$fixed formFix=$formFix confFix=$confFix personalFix=$personalFix " +
                     examples.joinToString(" ")
             )
             return out.toString()

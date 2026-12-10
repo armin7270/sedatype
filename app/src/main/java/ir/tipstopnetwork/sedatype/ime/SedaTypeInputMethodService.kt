@@ -35,6 +35,7 @@ import ir.tipstopnetwork.sedatype.speech.LexiconCorrector
 import ir.tipstopnetwork.sedatype.speech.ModeSpeechEngine
 import ir.tipstopnetwork.sedatype.speech.PackKind
 import ir.tipstopnetwork.sedatype.speech.Packs
+import ir.tipstopnetwork.sedatype.speech.PersonalDictionary
 import ir.tipstopnetwork.sedatype.speech.SpeechEngine
 import ir.tipstopnetwork.sedatype.speech.SpeechMode
 import ir.tipstopnetwork.sedatype.speech.SpeechSettings
@@ -1220,6 +1221,10 @@ class SedaTypeInputMethodService : InputMethodService() {
             ic.getTextBeforeCursor(lastFinalLen, 0)?.toString()
         }.getOrNull()
         if (before != lastFinalText) {
+            // v0.9.16: the user hand-edited the dictated final
+            // in place — mine the edit for the personal
+            // dictionary before the baseline is dropped.
+            PersonalDictionary.learnFromEdit(this, lastFinalText, before ?: "")
             ErrLog.log(
                 this, "hybrid",
                 "hybrid-guard: editorMatchesBaseline=0 baselineCleaned=1"
@@ -1293,6 +1298,18 @@ class SedaTypeInputMethodService : InputMethodService() {
         waveformView?.listening = false
         acceptingResults = false
         voiceGeneration++ // invalidate any stragglers from this session
+        // v0.9.16: if the PREVIOUS final is still sitting right
+        // before the cursor but no longer matches what we
+        // committed, the user hand-edited it — learn the pair(s)
+        // before the baseline is overwritten.
+        if (lastFinalText.isNotEmpty() && lastFinalLen > 0) {
+            val prev = runCatching {
+                currentInputConnection?.getTextBeforeCursor(lastFinalLen, 0)?.toString()
+            }.getOrNull()
+            if (prev != null && prev.length == lastFinalLen && prev != lastFinalText) {
+                PersonalDictionary.learnFromEdit(this, lastFinalText, prev)
+            }
+        }
         // Commit, and remember the text as part of THIS panel
         // session so «⌫ پاک‌کردن» can remove it word by word later.
         runCatching { currentInputConnection?.commitText(text, 1) }

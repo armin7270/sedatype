@@ -138,6 +138,39 @@ object SpeechSettings {
             .edit().remove(KEY_GEMINI_KEY).apply()
     }
 
+    // ---- Anonymous contribution (v0.9.16) --------------------
+    // Opt-in only, OFF by default. See ContributionClient for
+    // exactly what is (and is not) sent.
+
+    private const val KEY_CONTRIB = "contrib_enabled"
+    private const val KEY_CONTRIB_ENDPOINT = "contrib_endpoint"
+
+    fun isContribEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_CONTRIB, false)
+
+    fun setContribEnabled(context: Context, on: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_CONTRIB, on).apply()
+    }
+
+    fun getContribEndpoint(context: Context): String =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_CONTRIB_ENDPOINT, null)
+            ?.takeIf { it.isNotBlank() }
+            ?: ContributionClient.DEFAULT_ENDPOINT
+
+    fun setContribEndpoint(context: Context, url: String) {
+        val ed = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) {
+            ed.remove(KEY_CONTRIB_ENDPOINT)
+        } else {
+            ed.putString(KEY_CONTRIB_ENDPOINT, trimmed)
+        }
+        ed.apply()
+    }
+
     fun getMode(context: Context): SpeechMode {
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString(KEY_MODE, SpeechMode.AUTO.name)
