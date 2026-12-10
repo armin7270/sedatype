@@ -194,6 +194,19 @@ interface SpeechEngine {
          * override it.
          */
         fun onPolishingChanged(polishing: Boolean, applied: Boolean) {}
+
+        /**
+         * v0.9.7 hybrid Shenava dictation: after the live tinyasr
+         * final has been delivered (and committed by the surface),
+         * the Shenava offline pass may produce a better version of
+         * THE SAME segment. Surfaces that track what they committed
+         * may replace that segment's text with [text]; the default
+         * implementation ignores it.
+         */
+        fun onSegmentReplacement(text: String) {}
+
+        /** v0.9.7 hybrid: true while the Shenava offline final pass runs. */
+        fun onHybridProcessingChanged(processing: Boolean) {}
     }
 }
 
@@ -261,6 +274,15 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
     // session) + the re-baseline request flag (see SegmentRestartable).
     @Volatile private var sessionEnglish = false
     private val rebaselineRequested = AtomicBoolean(false)
+
+    /**
+     * v0.9.7 hybrid tap: when set, every captured chunk (a COPY —
+     * the internal float buffer is reused) is also handed to this
+     * consumer on the worker thread, BEFORE any silence skipping,
+     * so a parallel recorder sees the complete audio. Null (the
+     * default) leaves the pure-tinyasr path byte-identical.
+     */
+    @Volatile var chunkTap: ((FloatArray, Int) -> Unit)? = null
 
     /**
      * Discard the current segment's hypothesis and start a fresh
@@ -522,6 +544,11 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
                         floatBuf[i] = v / 32768.0f
                         val a = if (v < 0) -v else v
                         if (a > peak) peak = a
+                    }
+                    // v0.9.7: hybrid tap sees EVERY chunk, even
+                    // the deep-silence ones the decoder skips.
+                    chunkTap?.let { tap ->
+                        runCatching { tap(floatBuf.copyOf(read), read) }
                     }
                     val quiet = peak < 650 // ≈ −34 dBFS: no speech in this chunk
                     if (quiet && pushedSilenceMs >= 1200L) {
@@ -1262,6 +1289,7 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
     private var offlineField: TinyAsrSpeechEngine? = null
     private var onlineField: OnlineSpeechEngine? = null
     private var streamingVoskField: StreamingVoskEngine? = null
+    private var hybridField: HybridShenavaEngine? = null
     private val streamingSherpaEngines = HashMap<String, StreamingSherpaEngine>()
     private val bufferedEngines = HashMap<String, RecordedBufferEngine>()
 
@@ -1273,6 +1301,15 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
 
     private fun streamingVosk(): StreamingVoskEngine =
         streamingVoskField ?: StreamingVoskEngine(appContext).also { streamingVoskField = it }
+
+    /** v0.9.7: live tinyasr draft + Shenava offline final, sharing one capture. */
+    private fun hybrid(): HybridShenavaEngine =
+        hybridField ?: HybridShenavaEngine(appContext, offline()).also { hybridField = it }
+
+    /** v0.9.7: the broken/invalid half of the v0.9.6 Shenava pre-flight, reused for routing. */
+    private fun shenavaBrokenOrInvalid(): Boolean =
+        SpeechSettings.isShenavaBroken(appContext) ||
+            !Packs.strictReady(appContext, Packs.byId(Packs.ID_SHENAVA))
 
     @Volatile private var active: SpeechEngine? = null
 
@@ -1384,6 +1421,14 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
     override fun startListening(listener: SpeechEngine.Listener, english: Boolean) {
         val mode = effectiveMode()
         val delegate: SpeechEngine = when {
+            // v0.9.7 hybrid: healthy Shenava + tinyasr present →
+            // live tinyasr draft while speaking, Shenava offline
+            // final after stop (same single capture).
+            mode == SpeechMode.OFFLINE &&
+                SpeechSettings.getActivePack(appContext) == Packs.ID_SHENAVA &&
+                !english && !shenavaBrokenOrInvalid() &&
+                Packs.isReady(appContext, Packs.byId(Packs.ID_TINYASR)) ->
+                hybrid()
             mode == SpeechMode.OFFLINE &&
                 SpeechSettings.getActivePack(appContext) == Packs.ID_SHENAVA ->
                 shenavaAwareDelegate(listener) ?: return
@@ -1470,8 +1515,10 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
     fun releaseEngines() {
         val hadAny = offlineField != null || onlineField != null ||
             streamingVoskField != null || streamingSherpaEngines.isNotEmpty() ||
-            bufferedEngines.isNotEmpty()
+            bufferedEngines.isNotEmpty() || hybridField != null
         active = null
+        hybridField?.let { runCatching { it.release() } }
+        hybridField = null
         offlineField?.let { runCatching { it.release() } }
         offlineField = null
         onlineField?.let { runCatching { it.release() } }
