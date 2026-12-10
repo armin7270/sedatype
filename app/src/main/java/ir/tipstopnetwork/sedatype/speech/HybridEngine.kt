@@ -18,7 +18,10 @@ import java.util.concurrent.atomic.AtomicInteger
  *  (b) FINAL: every captured chunk is ALSO accumulated here via
  *      [TinyAsrSpeechEngine.chunkTap]. When the tinyasr final
  *      lands, the buffer goes to Shenava's OfflineRecognizer
- *      ([PackTranscribers.transcribe]); a non-empty result is
+ *      ([PackTranscribers.transcribe]); that recognizer is created
+ *      lazily inside the finalise call and released immediately
+ *      after (v0.9.10 memory diet — during recording the ONLY
+ *      resident model is tinyasr); a non-empty result is
  *      Persian-cleaned and offered to the surface via
  *      [SpeechEngine.Listener.onSegmentReplacement]. The surface
  *      applies it only if the user has not edited since (its own
@@ -120,10 +123,20 @@ class HybridShenavaEngine(
                 worker.execute {
                     var replaced = 0
                     var shenavaChars = 0
+                    var beforePss = -1
+                    var afterPss = -1
                     try {
+                        // v0.9.10 memory diet: the Shenava
+                        // OfflineRecognizer does NOT exist yet at
+                        // this point — PackTranscribers creates it
+                        // inside the transcribe call (finalise time)
+                        // and releases it before returning. During
+                        // recording only tinyasr was resident.
+                        beforePss = ExitInfo.pssMb(appContext)
                         val raw = PackTranscribers.transcribe(
                             appContext, Packs.byId(Packs.ID_SHENAVA), samples
                         )
+                        afterPss = ExitInfo.pssMb(appContext)
                         if (!raw.isNullOrBlank()) {
                             // v0.9.9: lexicon pass on the Shenava
                             // replacement too (same pipeline as a
@@ -147,6 +160,13 @@ class HybridShenavaEngine(
                             "hybrid: tinyasrChars=${text.length} " +
                                 "shenavaChars=$shenavaChars replaced=$replaced"
                         )
+                        if (beforePss >= 0) {
+                            ErrLog.log(
+                                appContext, "mem",
+                                "mem hybrid: beforeShenavaPass PSS=${beforePss}MB " +
+                                    "afterRelease PSS=${afterPss}MB"
+                            )
+                        }
                         target.onHybridProcessingChanged(false)
                     }
                 }
@@ -185,6 +205,10 @@ class HybridShenavaEngine(
         sessionSeq.incrementAndGet()
         tiny.chunkTap = null
         runCatching { tiny.release() }
+        // v0.9.10 belt-and-braces: nothing Shenava-related may stay
+        // cached after this engine dies (offline recognizers are
+        // per-call now, so this is a cheap no-op safety net).
+        runCatching { PackTranscribers.closePack(Packs.ID_SHENAVA) }
         worker.shutdown()
     }
 
