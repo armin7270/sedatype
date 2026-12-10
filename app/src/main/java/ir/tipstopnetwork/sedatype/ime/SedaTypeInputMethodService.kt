@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.inputmethodservice.InputMethodService
@@ -17,15 +18,15 @@ import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.TextView
 import android.widget.Toast
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
 import ir.tipstopnetwork.sedatype.MainActivity
 import ir.tipstopnetwork.sedatype.speech.ErrLog
 import ir.tipstopnetwork.sedatype.speech.ExitInfo
@@ -235,6 +236,10 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun showView(v: View) {
         shownView = v
         setInputView(v)
+        // v0.9.13: LatinIME window ownership + explicit geometry
+        // (idempotent; applied on every panel switch).
+        updateSoftInputWindowLayoutParameters()
+        applyRootGeometry(v)
         val isVoice = v === voicePanelView
         // Belt & braces (v0.9.1): the view-level flag too — it is
         // only honoured while this exact view is on screen.
@@ -251,18 +256,19 @@ class SedaTypeInputMethodService : InputMethodService() {
     // guarded: a window-flag hiccup must never crash the IME.
     private var keepScreenOn = false
 
-    // v0.9.10: navigation-bar inset bookkeeping for
-    // installNavInsetsPadding — the design (pre-inset) bottom
-    // padding of each panel root, remembered at first dispatch,
-    // and the once-per-start diagnostics log gate.
-    private val designBottomPadding = mutableMapOf<View, Int>()
-    private var lastNavBottomPx = -1
-    private var navInsetsLogged = false
-    // v0.9.12: last REAL insets bottom actually delivered to any
-    // panel (-1 = the listener never fired on this device — the
-    // 0.9.11 log had no navBottom line at all on HyperOS, which is
-    // why the padding no longer depends on insets alone).
-    private var lastInsetsBottomPx = -1
+    // v0.9.13: LatinIME window model — the keyboard height is
+    // a COMPUTED CONSTANT (see computeKeyboardHeightPx), never
+    // the IME window's measured height, and NO inset/dimen
+    // padding is applied to panel roots anymore. The
+    // 0.9.10–0.9.12 architecture is gone: HyperOS never
+    // delivered the insets callback to this IME, and the
+    // expanded, bottom-anchored SoftInputWindow now seats the
+    // keyboard above the navigation bar by construction, so
+    // the bottom row cannot be occluded.
+    private var keyboardHeightPx = 0
+    private var lastVisibleFramePx = -1
+    private var lastDisplayWPx = 0
+    private var lastDisplayHPx = 0
     // v0.9.12 ⌫ dedupe guard state (see bkspGuard).
     private var lastBkspAtMs = 0L
     private var lastBkspPath = ""
@@ -290,8 +296,6 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun resetPanels() {
         stopMicPulse()
         dismissKeyPopup()
-        designBottomPadding.clear()
-        lastNavBottomPx = -1
         textKeyboardView = null
         enKeyboardView = null
         voicePanelView = null
@@ -378,19 +382,21 @@ class SedaTypeInputMethodService : InputMethodService() {
             // v0.9.3: the layout is the last-used one (FA/EN).
             val tk = layoutPanel()
             if (shownView !== tk) showView(tk)
-            // v0.9.10: refresh the nav-bar inset padding (and its
-            // once-per-start log line) for this input session.
-            navInsetsLogged = false
-            runCatching { ViewCompat.requestApplyInsets(tk) }
-            // v0.9.12: ground truth for the bottom-row diagnosis —
-            // the shown root's measured height, the system nav
-            // dimen actually applied proactively, and the last
-            // real insets bottom (-1 = listener never fired).
+            // v0.9.13: recompute the height budget against the
+            // (now expanded) window and re-apply the explicit
+            // geometry to every cached panel, then log the
+            // ground truth: imposed root height vs budget vs
+            // the window's real visible frame vs display size.
+            // navDimen stays as a diagnostic cross-check only.
+            updateSoftInputWindowLayoutParameters()
+            keyboardHeightPx = computeKeyboardHeightPx()
+            applyAllPanelGeometry()
             ErrLog.log(
                 this, "ime",
-                "wininfo: rootH=${tk.height} " +
-                    "navDimen=${systemNavBarHeightPx()} " +
-                    "insetsBottom=$lastInsetsBottomPx"
+                "wininfo: rootH=${tk.layoutParams?.height ?: tk.height} " +
+                    "budget=$keyboardHeightPx frame=$lastVisibleFramePx " +
+                    "display=${lastDisplayWPx}x${lastDisplayHPx} " +
+                    "navDimen=${systemNavBarHeightPx()}"
             )
             updateEnterLabel(info)
         } catch (e: Throwable) {
@@ -432,10 +438,10 @@ class SedaTypeInputMethodService : InputMethodService() {
             val root = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutDirection = View.LAYOUT_DIRECTION_RTL
-                // v0.9.9: flexible heights even in the fallback.
+                // v0.9.13: explicit computed height, like every panel.
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.MATCH_PARENT
+                    panelHeightPx()
                 )
             }
             val rows = listOf(PersianKeyboardLayout.NUMBER_ROW) +
@@ -487,8 +493,6 @@ class SedaTypeInputMethodService : InputMethodService() {
             util.addView(enter, LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
             root.addView(util)
-            // v0.9.10: the fallback obeys the same nav-bar inset.
-            installNavInsetsPadding(root)
             root
         } catch (_: Throwable) {
             LinearLayout(this)
@@ -681,10 +685,10 @@ class SedaTypeInputMethodService : InputMethodService() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_LTR
-            // v0.9.9: same flexible-height contract as keyboardRoot.
+            // v0.9.13: same explicit-height contract as keyboardRoot.
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.MATCH_PARENT
+                panelHeightPx()
             )
             setBackgroundColor(palette.background)
             setPadding(dp(3), dp(3), dp(3), 0)
@@ -864,16 +868,9 @@ class SedaTypeInputMethodService : InputMethodService() {
         // themselves, so the mic stretched into a giant vertical
         // ellipse and the delete key became a full-width slab.
         val root = keyboardRoot()
+        // v0.9.13: plain design padding — no nav-bar compensation
+        // anywhere (the LatinIME window model makes it needless).
         root.setPadding(dp(12), dp(16), dp(12), dp(12))
-        // v0.9.12: this setPadding just overwrote the proactive
-        // nav padding keyboardRoot applied — restore it with this
-        // panel's own 12dp design floor, and record that floor so
-        // the insets listener (if it ever fires) uses it too.
-        designBottomPadding[root] = dp(12)
-        root.setPadding(
-            dp(12), dp(16), dp(12),
-            maxOf(systemNavBarHeightPx(), dp(12), dp(4))
-        )
 
         fun area(weight: Float): LinearLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1722,56 +1719,172 @@ class SedaTypeInputMethodService : InputMethodService() {
         LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
-            // v0.9.9 structural fix: fill whatever height the IME
-            // window grants (HyperOS caps it at ~230dp on Armin's
-            // device) — rows inside share it by weight, so the
-            // bottom row can never be pushed out again (the 0.9.7
-            // fixed-height stack still overflowed the cap).
+            // v0.9.13: the root's height is the COMPUTED BUDGET
+            // (panelHeightPx), set explicitly — never MATCH_PARENT
+            // again. Only inside this known height do the rows
+            // share space by weight, which makes them
+            // deterministic on every device.
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.MATCH_PARENT
+                panelHeightPx()
             )
             setBackgroundColor(bg)
             // Uniform grid (v0.9.1; v0.9.7: tightened to 3dp for
             // the height budget): 3dp frame on top/sides, and every
             // row's own 3dp bottom margin supplies the gaps.
             setPadding(dp(3), dp(3), dp(3), 0)
-            // v0.9.10: keep the whole weight stack ABOVE the
-            // system navigation/gesture bar (see helper below).
-            installNavInsetsPadding(this)
         }
 
     /**
-     * v0.9.10 — THE bottom-row fix. Diagnosis across 0.9.7–0.9.9:
-     * exactly one row (always the LAST) was missing in every
-     * screenshot, even after the weight-based stack landed. The
-     * IME window on HyperOS is measured over the full screen
-     * height INCLUDING the strip hidden behind the system
-     * gesture bar (~48dp): the stack dutifully spread over the
-     * full measured ~280dp while only the top ~230dp is visible,
-     * so the bottom row lived in the obscured zone.
-     *
-     * Fix: pad every panel root by the REAL navigation-bar
-     * bottom inset. The weight stack then lives inside the
-     * padded (visible) area and the bottom row is compressed
-     * into the region above the gesture bar. The view's design
-     * bottom padding (0 for text panels, 12dp on the voice
-     * panel) is remembered at first dispatch and kept as a
-     * floor, alongside a 4dp minimum for inset-free setups.
-     * The applied value is logged once per input start so the
-     * diagnostics screen shows the device's real number.
-     *
-     * v0.9.12: the user's 0.9.11 diagnostics contained NO
-     * navBottom line at all — on his HyperOS build the listener
-     * apparently never fires for this IME. The padding therefore
-     * no longer depends on insets alone: the system
-     * navigation_bar_height dimen is applied PROACTIVELY at view
-     * creation, and the listener (when it does fire) can only
-     * raise the padding to the real inset. Ground truth is
-     * logged per input start as `wininfo:` in onStartInputView.
+     * v0.9.13 — LatinIME's updateSoftInputWindowLayoutParameters(),
+     * translated. Expand the SoftInputWindow to full height and
+     * bottom-anchor its input area (MATCH_PARENT height in
+     * non-fullscreen mode). NO edge-to-edge flags are touched and
+     * decorFitsSystemWindows is left at its default: the framework
+     * keeps the window above the navigation bar, so the bottom
+     * row cannot be occluded by construction — no inset listener,
+     * no dimen padding (the whole 0.9.10–0.9.12 approach, which
+     * HyperOS starved of callbacks, is deleted). Idempotent and
+     * fully guarded: a window hiccup must never crash the IME.
      */
+    private fun updateSoftInputWindowLayoutParameters() {
+        runCatching {
+            val win = window?.window ?: return
+            val attrs = win.attributes
+            if (attrs.height != WindowManager.LayoutParams.MATCH_PARENT) {
+                attrs.height = WindowManager.LayoutParams.MATCH_PARENT
+                win.attributes = attrs
+            }
+            val inputArea = win.findViewById<View>(android.R.id.inputArea)
+                ?: return
+            val lp = inputArea.layoutParams ?: return
+            val target = if (isFullscreenMode()) {
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            } else {
+                ViewGroup.LayoutParams.MATCH_PARENT
+            }
+            var changed = false
+            if (lp.height != target) { lp.height = target; changed = true }
+            if (lp is FrameLayout.LayoutParams &&
+                lp.gravity != Gravity.BOTTOM
+            ) {
+                lp.gravity = Gravity.BOTTOM
+                changed = true
+            }
+            if (changed) inputArea.layoutParams = lp
+        }
+    }
 
-    /** System navigation-bar height from the android dimen (0 if absent). */
+    /**
+     * v0.9.13 — the keyboard height budget (FlorisBoard fractions,
+     * LatinIME numbers): clamp(245dp, min 0.618 × displayWidth,
+     * max 0.46 × displayHeight) from currentWindowMetrics, then a
+     * safety clamp against the IME window's REAL visible display
+     * frame on this device. 245dp ≈ LatinIME's 205.6dp keyboard
+     * + its 40dp suggestion strip; SedaType's toolbar plays the
+     * strip role and is INSIDE the budget. The weight rows inside
+     * (toolbar 0.7, digits 0.65, letters 1.0 ×4, bottom 1.05)
+     * then split a known height deterministically.
+     */
+    private fun computeKeyboardHeightPx(): Int {
+        val bounds = runCatching {
+            windowManager.currentWindowMetrics.bounds
+        }.getOrNull()
+        val w = bounds?.width() ?: resources.displayMetrics.widthPixels
+        val h = bounds?.height() ?: resources.displayMetrics.heightPixels
+        lastDisplayWPx = w
+        lastDisplayHPx = h
+        var budget = dp(245)
+        val minH = (0.618f * w).toInt()
+        val maxH = (0.46f * h).toInt()
+        if (maxH > 0) budget = minOf(budget, maxH)
+        if (minH > 0) budget = maxOf(budget, minH)
+        // Reality cross-check: never taller than the window's
+        // own visible frame (system bars excluded by the API).
+        val frameH = runCatching {
+            val rect = Rect()
+            window?.window?.decorView?.getWindowVisibleDisplayFrame(rect)
+            rect.height()
+        }.getOrDefault(0)
+        lastVisibleFramePx = frameH
+        if (frameH in 1 until budget) budget = frameH
+        return budget.coerceAtLeast(dp(120))
+    }
+
+    /** The current panel height — computed on first use, then cached. */
+    private fun panelHeightPx(): Int {
+        if (keyboardHeightPx <= 0) {
+            keyboardHeightPx = computeKeyboardHeightPx()
+        }
+        return keyboardHeightPx
+    }
+
+    /**
+     * v0.9.13: pin a panel root to the computed height,
+     * bottom-anchored inside the input area (the parent converts
+     * the LayoutParams on attach, so gravity is only set when it
+     * is a FrameLayout's). Width MATCH_PARENT, height EXPLICIT.
+     */
+    private fun applyRootGeometry(v: View) {
+        runCatching {
+            val lp = v.layoutParams ?: return
+            val h = panelHeightPx()
+            var changed = false
+            if (lp.width != ViewGroup.LayoutParams.MATCH_PARENT) {
+                lp.width = ViewGroup.LayoutParams.MATCH_PARENT
+                changed = true
+            }
+            if (lp.height != h) { lp.height = h; changed = true }
+            if (lp is FrameLayout.LayoutParams &&
+                lp.gravity != Gravity.BOTTOM
+            ) {
+                lp.gravity = Gravity.BOTTOM
+                changed = true
+            }
+            if (changed) v.layoutParams = lp
+        }
+    }
+
+    /** Re-apply the explicit geometry to every cached panel. */
+    private fun applyAllPanelGeometry() {
+        for (v in listOfNotNull(
+            textKeyboardView, enKeyboardView, symbolsPanelView,
+            emojiPanelView, voicePanelView
+        )) {
+            applyRootGeometry(v)
+        }
+        shownView?.let { applyRootGeometry(it) }
+    }
+
+    /**
+     * v0.9.13 — LatinIME-style onComputeInsets: report the REAL
+     * visible top, measured from the laid-out panel root, and
+     * restrict the touchable region to the keyboard rect, so host
+     * apps resize around the keyboard correctly and touches
+     * above it pass through to the app underneath.
+     */
+    override fun onComputeInsets(outInsets: Insets) {
+        super.onComputeInsets(outInsets)
+        runCatching {
+            val v = shownView ?: return
+            if (v.width <= 0 || v.height <= 0) return
+            val loc = IntArray(2)
+            v.getLocationInWindow(loc)
+            val top = loc[1].coerceAtLeast(0)
+            outInsets.contentTopInsets = top
+            outInsets.visibleTopInsets = top
+            outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
+            outInsets.touchableRegion.set(
+                loc[0], top, loc[0] + v.width, top + v.height
+            )
+        }
+    }
+
+    /**
+     * System navigation-bar height from the android dimen
+     * (0 if absent). v0.9.13: DIAGNOSTIC CROSS-CHECK ONLY —
+     * logged in `wininfo:`; it drives no padding anymore.
+     */
     private fun systemNavBarHeightPx(): Int {
         val id = resources.getIdentifier(
             "navigation_bar_height", "dimen", "android"
@@ -1780,48 +1893,6 @@ class SedaTypeInputMethodService : InputMethodService() {
             runCatching { resources.getDimensionPixelSize(id) }
                 .getOrDefault(0)
         } else 0
-    }
-
-    private fun installNavInsetsPadding(root: View) {
-        // Proactive (v0.9.12): apply the dimen-based padding NOW,
-        // at view creation — do not wait for an insets dispatch
-        // that may never come.
-        val design = designBottomPadding.getOrPut(root) { root.paddingBottom }
-        val proactive = maxOf(systemNavBarHeightPx(), design, dp(4))
-        if (root.paddingBottom != proactive) {
-            root.setPadding(
-                root.paddingLeft, root.paddingTop, root.paddingRight,
-                proactive
-            )
-        }
-        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
-            val d = designBottomPadding.getOrPut(v) { v.paddingBottom }
-            val navBottom = insets.getInsets(
-                WindowInsetsCompat.Type.navigationBars()
-            ).bottom
-            lastInsetsBottomPx = navBottom
-            val target = maxOf(navBottom, systemNavBarHeightPx(), d, dp(4))
-            if (v.paddingBottom != target) {
-                v.setPadding(v.paddingLeft, v.paddingTop, v.paddingRight, target)
-            }
-            if (navBottom != lastNavBottomPx || !navInsetsLogged) {
-                lastNavBottomPx = navBottom
-                navInsetsLogged = true
-                val navDp = (navBottom / resources.displayMetrics.density)
-                    .toInt()
-                ErrLog.log(this, "insets", "navBottom=${navBottom}px (${navDp}dp)")
-            }
-            insets
-        }
-        root.addOnAttachStateChangeListener(
-            object : View.OnAttachStateChangeListener {
-                override fun onViewAttachedToWindow(v: View) {
-                    ViewCompat.requestApplyInsets(v)
-                }
-
-                override fun onViewDetachedFromWindow(v: View) {}
-            }
-        )
     }
 
     /**
