@@ -37,6 +37,7 @@ object SpeechSettings {
     private const val KEY_MODE = "mode"
     private const val KEY_FA_MODEL = "fa_model"
     private const val KEY_ACTIVE_PACK = "active_pack"
+    private const val KEY_ACTIVE_MANUAL = "active_pack_manual"
     private const val KEY_ENSEMBLE = "ensemble"
     private const val KEY_POLISH = "polish_enabled"
     private const val KEY_GEMINI_KEY = "gemini_api_key"
@@ -67,6 +68,21 @@ object SpeechSettings {
             Packs.ID_LOMBALO -> setFaModel(context, FA_MODEL_LOMBALO)
             Packs.ID_TINYASR -> setFaModel(context, FA_MODEL_STOCK)
         }
+    }
+
+    /**
+     * v0.9.4: true once the user has EXPLICITLY tapped «انتخاب» for a
+     * pack in the Pack Manager. Programmatic switches (delete
+     * fallback, Shenava auto-activation) do NOT set this — it gates
+     * whether the Shenava download may auto-activate itself.
+     */
+    fun isActivePackManuallyChosen(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_ACTIVE_MANUAL, false)
+
+    fun setActivePackManuallyChosen(context: Context, chosen: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_ACTIVE_MANUAL, chosen).apply()
     }
 
     /**
