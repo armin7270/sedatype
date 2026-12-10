@@ -184,7 +184,7 @@ class MainActivity : Activity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "صداتایپ"
+            text = "صدای من"
             textSize = 32f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(TXT)
@@ -201,13 +201,13 @@ class MainActivity : Activity() {
         micStatus = TextView(this)
 
         root.addView(stepCard(
-            title = "۱) فعال‌کردن کیبورد صداتایپ",
+            title = "۱) فعال‌کردن کیبورد صدای من",
             statusView = step1Status,
             buttonText = "بازکردن تنظیمات کیبورد",
             onClick = { startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }
         ))
         root.addView(stepCard(
-            title = "۲) انتخاب صداتایپ به‌عنوان کیبورد پیش‌فرض",
+            title = "۲) انتخاب صدای من به‌عنوان کیبورد پیش‌فرض",
             statusView = step2Status,
             buttonText = "انتخاب کیبورد",
             onClick = { showInputMethodPicker() }
@@ -516,7 +516,7 @@ class MainActivity : Activity() {
         })
 
         root.addView(TextView(this).apply {
-            text = "نسخه ۰٫۹٫۱۰ — ردیف پایین کیبورد (زبان، فاصله، ارسال) حالا بالای نوار ناوبری گوشی می‌نشیند و همیشه دیده می‌شود؛ دکمه ارسال حین دیکته اول پردازش نهایی (شنوا) را کامل می‌کند بعد می‌فرستد؛ " +
+            text = "صدای من — نسخه ۰٫۹٫۱۱ — برنامه از این نسخه «صدای من» نام دارد؛ صفحه ضبط صدا مرتب شد (دکمه میکروفون گرد و ثابت و دکمه پاک‌کردن جمع‌وجور) و ردیف پایین کیبورد شبیه جی‌بورد شد: کلید ؟۱۲۳، ایموجی، تغییر زبان، فاصله و دکمه ارسال آبیِ گرد؛ " +
                 "فرهنگ لغت داخلی با بیش از ۱۰۰ هزار واژه، غلط‌های املایی مطمئن و نیم‌فاصله را آفلاین اصلاح می‌کند؛ دانلود پک‌ها اول از گوگل درایو انجام می‌شود و صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(TXT_FAINT)
@@ -996,7 +996,7 @@ class MainActivity : Activity() {
             val text = ErrLog.fullText(this, diagHeaderText())
             val send = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
-                putExtra(Intent.EXTRA_SUBJECT, "گزارش صداتایپ")
+                putExtra(Intent.EXTRA_SUBJECT, "گزارش صدای من")
                 putExtra(Intent.EXTRA_TEXT, text)
             }
             startActivity(Intent.createChooser(send, "اشتراک‌گذاری گزارش"))
@@ -1010,7 +1010,7 @@ class MainActivity : Activity() {
         try {
             val text = ErrLog.fullText(this, diagHeaderText())
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("گزارش صداتایپ", text))
+            clipboard.setPrimaryClip(ClipData.newPlainText("گزارش صدای من", text))
             Toast.makeText(this, "گزارش کپی شد", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
             Toast.makeText(this, "کپی گزارش ناموفق بود", Toast.LENGTH_SHORT).show()
