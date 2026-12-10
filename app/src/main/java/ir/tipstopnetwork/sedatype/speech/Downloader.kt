@@ -31,10 +31,14 @@ import java.util.Collections
  *    exponential backoff (2 s doubling, capped at 30 s), always
  *    keeping the partial file — the download only ends on success
  *    or after every attempt on every host failed,
- *  - HuggingFace URLs are symmetric since v0.9.4: callers pass
- *    hf-mirror.com as the primary host (much faster from Iran)
- *    and huggingface.co is added as the fallback (and vice versa
- *    for legacy callers), always with the identical path,
+ *  - host order is set by the callers (v0.9.5): Google Drive is
+ *    the primary host for every pack file (fast + unfiltered from
+ *    Iran, resumable), with hf-mirror.com / jsDelivr as the first
+ *    fallback and the original HuggingFace/GitHub/alphacephei URL
+ *    as the last resort, passed via `extraFallbacks`,
+ *  - HuggingFace URLs are symmetric since v0.9.4: when an HF host
+ *    is passed in directly, the other HF host is added as an
+ *    automatic fallback, always with the identical path,
  *  - 20 s connect timeout, 30 s read timeout: a stalled read throws
  *    and is retried instead of hanging forever,
  *  - host switches and resume events (with byte offset) are written
