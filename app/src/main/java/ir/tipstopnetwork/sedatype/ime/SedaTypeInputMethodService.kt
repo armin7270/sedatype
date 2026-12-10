@@ -149,6 +149,22 @@ class SedaTypeInputMethodService : InputMethodService() {
     // the LISTENING status then carries the live-writing hint.
     private var voiceHybridHint = false
 
+    // v0.9.9 enter-finalize: Enter tapped during an active voice
+    // session first runs the session's finalisation (for Shenava
+    // hybrid: the offline pass + guarded replacement) and only
+    // then performs the editor action — see beginEnterFinalize.
+    private var enterFinalizePending = false
+    private var enterFinalizeEngine = ""
+    private var enterFinalizeHybridWait = false
+    private var enterFinalizeReplaced = false
+    private var enterFinalizeSeq = 0
+
+    // v0.9.9 voice-delete fallback: length of the editor text
+    // before the cursor captured when the voice panel opened.
+    // deleteSessionWord's tracker paths are preferred; this is
+    // the boundary the editor-side fallback may never cross.
+    private var voiceBaseTextLen = -1
+
     private var voiceStatus: TextView? = null
     private var voiceMicButton: Button? = null
     private var waveformView: WaveformView? = null
@@ -392,6 +408,11 @@ class SedaTypeInputMethodService : InputMethodService() {
             val root = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutDirection = View.LAYOUT_DIRECTION_RTL
+                // v0.9.9: flexible heights even in the fallback.
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.MATCH_PARENT
+                )
             }
             val rows = listOf(PersianKeyboardLayout.NUMBER_ROW) +
                 PersianKeyboardLayout.LETTER_ROWS
@@ -399,6 +420,9 @@ class SedaTypeInputMethodService : InputMethodService() {
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     layoutDirection = View.LAYOUT_DIRECTION_RTL
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+                    )
                 }
                 for (ch in rowChars) {
                     val b = Button(this).apply {
@@ -407,34 +431,37 @@ class SedaTypeInputMethodService : InputMethodService() {
                         setOnClickListener { commit(ch.toString()) }
                     }
                     row.addView(b, LinearLayout.LayoutParams(
-                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                        0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
                 }
                 root.addView(row)
             }
             val util = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutDirection = View.LAYOUT_DIRECTION_RTL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+                )
             }
             val back = Button(this).apply {
                 text = "⌫"
                 setOnClickListener { sendBackspace() }
             }
             util.addView(back, LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
             val space = Button(this).apply {
                 text = SPACE_LABEL
                 isAllCaps = false
                 setOnClickListener { commit(" ") }
             }
             util.addView(space, LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 3f))
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 3f))
             // v0.9.3 Enter audit: even the fallback gets an Enter.
             val enter = Button(this).apply {
                 text = "↵"
                 setOnClickListener { sendEnter() }
             }
             util.addView(enter, LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
             root.addView(util)
             root
         } catch (_: Throwable) {
@@ -508,7 +535,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         root.addView(numberRow())
         root.addView(keyRow("؟!@#٪&*()_+-="))
         root.addView(keyRow(".,:;'\"/\\|~<>"))
-        val back = rowLayout(BOTTOM_ROW_HEIGHT_DP)
+        val back = rowLayout(1.05f)
         back.addView(actionKey("ابج", special = true) { showView(layoutPanel()) }, weight = 1.1f)
         back.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 2.6f)
         // v0.9.7 UX: 🌐 here too, immediately left of the space
@@ -533,7 +560,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         // distributed EVENLY across the full width — equal weights,
         // identical 48dp hit areas, vertically centered, one icon
         // size. No clustering, no awkward gaps.
-        val toolbar = rowLayout(TOOLBAR_HEIGHT_DP)
+        val toolbar = rowLayout(0.85f)
         toolbar.addView(iconKey("🎤") { openVoicePanel() }, weight = 1f)
         toolbar.addView(iconKey("😊") { showView(emojiPanel()) }, weight = 1f)
         toolbar.addView(iconKey("⚙") { openApp() }, weight = 1f)
@@ -561,7 +588,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         // visual left): [،] [نیم‌فاصله] [space «فارسی»] [🌐]
         // [.] [blue rounded-rect enter]. There is no ؟۱۲۳ key in
         // this design: the symbols panel opens by LONG-PRESSING [.]
-        val util = rowLayout(BOTTOM_ROW_HEIGHT_DP)
+        val util = rowLayout(1.05f)
         util.addView(textKey(PersianKeyboardLayout.COMMA), weight = 0.9f)
         util.addView(actionKey("نیم‌فاصله", smallLabel = true, special = true) {
             commit(PersianKeyboardLayout.ZWNJ)
@@ -627,10 +654,15 @@ class SedaTypeInputMethodService : InputMethodService() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_LTR
+            // v0.9.9: same flexible-height contract as keyboardRoot.
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            )
             setBackgroundColor(palette.background)
             setPadding(dp(3), dp(3), dp(3), 0)
         }
-        val toolbar = rowLayout(TOOLBAR_HEIGHT_DP, rtl = false)
+        val toolbar = rowLayout(0.85f, rtl = false)
         toolbar.addView(iconKey("🎤") { openVoicePanel(en = true) }, weight = 1f)
         toolbar.addView(iconKey("😊") { showView(emojiPanel()) }, weight = 1f)
         toolbar.addView(iconKey("⚙") { openApp() }, weight = 1f)
@@ -651,7 +683,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         r3.addView(del, weight = 1.3f)
         root.addView(r3)
 
-        val util = rowLayout(BOTTOM_ROW_HEIGHT_DP, rtl = false)
+        val util = rowLayout(1.05f, rtl = false)
         util.addView(globeKey(), weight = 0.9f)
         util.addView(actionKey(EN_SPACE_LABEL) { commit(" ") }, weight = 3.6f)
         util.addView(textKey(PersianKeyboardLayout.PERIOD), weight = 0.8f)
@@ -730,7 +762,7 @@ class SedaTypeInputMethodService : InputMethodService() {
      * gives the EN panel its 1..0 Latin row on an LTR strip.
      */
     private fun numberRow(latin: Boolean = false): View {
-        val row = rowLayout(NUMBER_ROW_HEIGHT_DP, rtl = !latin)
+        val row = rowLayout(0.75f, rtl = !latin)
         val digits = if (latin) LATIN_DIGITS else PersianKeyboardLayout.NUMBER_ROW
         for (ch in digits) {
             row.addView(
@@ -764,7 +796,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             }
             root.addView(row)
         }
-        val back = rowLayout(BOTTOM_ROW_HEIGHT_DP)
+        val back = rowLayout(1.05f)
         val del = backspaceKey(alt = true)
         back.addView(del, weight = 1f)
         back.addView(actionKey("بازگشت به کیبورد", alt = true) {
@@ -793,11 +825,15 @@ class SedaTypeInputMethodService : InputMethodService() {
             textSize = 15f
             setTextColor(palette.onSurface)
             gravity = Gravity.CENTER
-            minHeight = dp(56)
+            minHeight = 0
             text = "…"
         }
         voiceStatus = status
-        root.addView(status)
+        // v0.9.9 flexible heights: status / waveform / mic / bottom
+        // row share the (possibly ~230dp) window by weight.
+        root.addView(status, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.85f
+        ))
 
         val wave = WaveformView(
             this,
@@ -805,8 +841,8 @@ class SedaTypeInputMethodService : InputMethodService() {
         )
         waveformView = wave
         root.addView(wave, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(32)
-        ).apply { bottomMargin = dp(14) })
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.5f
+        ).apply { bottomMargin = dp(8) })
 
         val mic = Button(this).apply {
             text = "🎤"
@@ -820,18 +856,26 @@ class SedaTypeInputMethodService : InputMethodService() {
             }
         }
         voiceMicButton = mic
-        root.addView(mic, LinearLayout.LayoutParams(dp(96), dp(96)).apply {
+        root.addView(mic, LinearLayout.LayoutParams(dp(96), 0, 1.6f).apply {
             gravity = Gravity.CENTER_HORIZONTAL
-            bottomMargin = dp(16)
+            bottomMargin = dp(8)
         })
 
         // The single secondary control: small and quiet. Tap =
         // delete the session's last dictated word; hold = repeat
         // word-by-word (staged repeater, attached below — it
         // replaces the click listener by design).
-        val bottom = rowLayout(40)
+        val bottom = rowLayout(1.0f)
         val del = actionKey("⌫ پاک‌کردن", special = true) {}
         voiceDeleteRepeater.attachTo(del)
+        // v0.9.9 P0 insurance (the button was reported dead during
+        // recording): the repeater's touch listener consumes taps
+        // itself, so this click only ever fires if that touch
+        // stream is lost — either way exactly one delete happens.
+        // Press feedback comes from the key's StateListDrawable
+        // plus the repeater's isPressed handling.
+        del.setOnClickListener { deleteSessionWord() }
+        ErrLog.log(this, "voice-del", "voice-del armed")
         bottom.addView(del, weight = 1f)
         root.addView(bottom)
         return root
@@ -847,6 +891,9 @@ class SedaTypeInputMethodService : InputMethodService() {
         // A new panel visit = a new dictation session: the ⌫
         // button must only ever reach text dictated from NOW on.
         sessionText.setLength(0)
+        voiceBaseTextLen = runCatching {
+            currentInputConnection?.getTextBeforeCursor(100_000, 0)?.length ?: -1
+        }.getOrDefault(-1)
         voiceLangEn = en
         lastAppliedPartial = ""
         lastFinalText = ""
@@ -945,6 +992,12 @@ class SedaTypeInputMethodService : InputMethodService() {
         } else if (voiceStatus?.text?.toString() == "در حال پردازش نهایی شنوا…") {
             voiceStatus?.text = "متن وارد شد ✅"
         }
+        // v0.9.9: the Shenava pass is over (replacement, if any,
+        // was delivered just before this) — an Enter-finalise
+        // waiting on it can now send.
+        if (!processing && enterFinalizePending && enterFinalizeHybridWait) {
+            completeEnterFinalize()
+        }
     }
 
     /**
@@ -972,6 +1025,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             ic.deleteSurroundingText(lastFinalLen, 0)
             ic.commitText(text, 1)
         }
+        if (enterFinalizePending) enterFinalizeReplaced = true
         val keep = (sessionText.length - lastFinalLen).coerceAtLeast(0)
         sessionText.setLength(keep)
         sessionText.append(text)
@@ -1054,6 +1108,12 @@ class SedaTypeInputMethodService : InputMethodService() {
             }
         }
         polishApplied = false
+        // v0.9.9: a non-hybrid session is fully finalised by its
+        // final; a hybrid session still owes the Shenava pass,
+        // whose completion arrives via handleHybridProcessing.
+        if (enterFinalizePending && !enterFinalizeHybridWait) {
+            completeEnterFinalize()
+        }
     }
 
     private fun handleError(message: String) {
@@ -1076,6 +1136,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             stopRequested = false
             voiceMicButton?.text = "🎤"
             showView(layoutPanel())
+            if (enterFinalizePending) completeEnterFinalize()
             return
         }
         // Unexpected death (v0.9.1): land in the recoverable state,
@@ -1105,6 +1166,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         if (p.isNotBlank()) sessionText.append(p)
         voiceMicButton?.text = "🎤"
         voiceStatus?.text = "قطع شد — برای ادامه روی میکروفون بزن"
+        if (enterFinalizePending) completeEnterFinalize()
     }
 
     private fun handleState(state: SpeechEngine.State) {
@@ -1144,6 +1206,7 @@ class SedaTypeInputMethodService : InputMethodService() {
      * the panel after 8 s so the user is never trapped on it.
      */
     private fun onVoiceMicPressed() {
+        if (enterFinalizePending) return // an Enter-finalise owns the session
         if (voiceListening) {
             stopRequested = true
             acceptingResults = true // the pending final is still ours
@@ -1217,7 +1280,35 @@ class SedaTypeInputMethodService : InputMethodService() {
         }
         // 2) The session's last committed word — trust the tracker.
         val sessionLen = sessionText.length
-        if (sessionLen == 0) return // nothing dictated → the only no-op
+        if (sessionLen == 0) {
+            // v0.9.9 fallback: tracker empty but a session is live
+            // (the hybrid refactor could leave it stale) — delete
+            // from the EDITOR side, bounded by the text length
+            // captured when the panel opened, so pre-panel text is
+            // still untouchable. Then re-baseline so the engine
+            // cannot resurrect the word in its next partial (the
+            // hybrid audio buffer for the discarded segment is
+            // dropped by restartSegment as well).
+            if (voiceListening && voiceBaseTextLen >= 0) {
+                val before = runCatching {
+                    currentInputConnection?.getTextBeforeCursor(100_000, 0)?.toString()
+                }.getOrNull()
+                if (before != null) {
+                    val avail = before.length - voiceBaseTextLen
+                    if (avail > 0) {
+                        val n = trailingWordLength(before).coerceAtMost(avail)
+                        if (n > 0) {
+                            runCatching {
+                                currentInputConnection?.deleteSurroundingText(n, 0)
+                            }
+                            bsLog("voice-del", "voice-del fallback -$n")
+                            rebaseline("")
+                        }
+                    }
+                }
+            }
+            return
+        }
         val n = trailingWordLength(sessionText.toString()).coerceAtMost(sessionLen)
         runCatching {
             val ic = currentInputConnection ?: return
@@ -1438,8 +1529,69 @@ class SedaTypeInputMethodService : InputMethodService() {
         }
     }
 
-    /** Smart Enter (since v0.1): editor action if defined, else newline. */
+    /**
+     * Smart Enter (since v0.1): editor action if defined, else
+     * newline. v0.9.9: while a voice session is active, Enter
+     * first FINALISES the session (Shenava's offline pass
+     * included) and only then sends — Armin should not have to
+     * tap mic-stop and send as two separate steps.
+     */
     private fun sendEnter() {
+        if (enterFinalizePending) return // locked until finalise completes
+        if (voiceListening || stopRequested) {
+            beginEnterFinalize()
+            return
+        }
+        performSendAction()
+    }
+
+    /** v0.9.9: stop capture and arm the post-finalisation send. */
+    private fun beginEnterFinalize() {
+        val mode = engine?.effectiveMode() ?: SpeechMode.OFFLINE
+        val packId = SpeechSettings.getActivePack(this)
+        val isShenava = mode == SpeechMode.OFFLINE && packId == Packs.ID_SHENAVA
+        enterFinalizePending = true
+        enterFinalizeReplaced = false
+        enterFinalizeHybridWait = isShenava &&
+            Packs.isReady(this, Packs.byId(Packs.ID_TINYASR))
+        enterFinalizeEngine = when {
+            mode == SpeechMode.ONLINE -> "online"
+            isShenava && enterFinalizeHybridWait -> "shenava-hybrid"
+            isShenava -> "shenava"
+            packId == Packs.ID_TINYASR -> "tinyasr"
+            else -> "offline"
+        }
+        stopRequested = true
+        acceptingResults = true // the pending final is still ours
+        voiceStatus?.text = if (isShenava) {
+            "در حال پردازش نهایی شنوا…"
+        } else {
+            "در حال نهایی‌سازی…"
+        }
+        stopMicPulse()
+        waveformView?.listening = false
+        engine?.stopListening()
+        // 6 s safety net: proceed with whatever text is committed
+        // by then (e.g. a hybrid pass that never calls back).
+        val seq = ++enterFinalizeSeq
+        mainHandler.postDelayed({
+            if (enterFinalizePending && enterFinalizeSeq == seq) {
+                completeEnterFinalize()
+            }
+        }, 6_000)
+    }
+
+    /** v0.9.9: final text is in place — send exactly once. */
+    private fun completeEnterFinalize() {
+        if (!enterFinalizePending) return
+        enterFinalizePending = false
+        stopRequested = false
+        ErrLog.log(
+            this, "ime",
+            "enter-finalize: engine=$enterFinalizeEngine " +
+                "replaced=${if (enterFinalizeReplaced) 1 else 0} sent=1"
+        )
+        if (shownView === voicePanelView) showView(layoutPanel())
         performSendAction()
     }
 
@@ -1449,6 +1601,15 @@ class SedaTypeInputMethodService : InputMethodService() {
         LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
+            // v0.9.9 structural fix: fill whatever height the IME
+            // window grants (HyperOS caps it at ~230dp on Armin's
+            // device) — rows inside share it by weight, so the
+            // bottom row can never be pushed out again (the 0.9.7
+            // fixed-height stack still overflowed the cap).
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            )
             setBackgroundColor(bg)
             // Uniform grid (v0.9.1; v0.9.7: tightened to 3dp for
             // the height budget): 3dp frame on top/sides, and every
@@ -1456,12 +1617,20 @@ class SedaTypeInputMethodService : InputMethodService() {
             setPadding(dp(3), dp(3), dp(3), 0)
         }
 
-    private fun rowLayout(heightDp: Int = KEY_HEIGHT_DP, rtl: Boolean = true): LinearLayout =
+    /**
+     * v0.9.9: rows are FLEXIBLE — height 0 + [weight] share of the
+     * root's measured height (toolbar 0.85, digits 0.75, letter
+     * rows 1.0, bottom row 1.05). The pre-0.9.9 fixed-dp rows
+     * summed past the system-capped IME window height and the
+     * last row was clipped off-screen. Keys inside already use
+     * MATCH_PARENT height, so they follow the row.
+     */
+    private fun rowLayout(weight: Float = 1.0f, rtl: Boolean = true): LinearLayout =
         LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutDirection = if (rtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(heightDp)
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, weight
             ).apply { bottomMargin = dp(3) }
         }
 
