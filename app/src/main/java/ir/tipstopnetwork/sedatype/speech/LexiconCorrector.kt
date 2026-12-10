@@ -10,7 +10,7 @@ import java.util.zip.GZIPInputStream
  * Internal Persian lexicon + confident-only spelling correction
  * (v0.9.9, «فرهنگ لغت داخلی»).
  *
- * Data: assets/fa_lexicon.txt.gz — 100,794 canonical word forms
+ * Data: assets/fa_lexicon.dat — 100,794 canonical word forms
  * built from the Lilak Persian spell-checking dictionary (the
  * hunspell fa_IR wordlist shipped by LibreOffice; Apache-2.0 —
  * see docs/CREDITS.md). 40k+ entries carry their canonical ZWNJ
@@ -42,7 +42,7 @@ import java.util.zip.GZIPInputStream
  */
 object LexiconCorrector {
 
-    private const val ASSET = "fa_lexicon.txt.gz"
+    private const val ASSET = "fa_lexicon.dat"
     private const val TIME_BUDGET_MS = 150L
     private const val MAX_TOKENS = 40
     private const val MAX_TOKEN_LEN = 24
