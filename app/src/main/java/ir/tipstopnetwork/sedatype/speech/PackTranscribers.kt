@@ -84,6 +84,13 @@ object PackTranscribers {
      */
     @Synchronized
     fun sherpaOnlineRecognizer(context: Context, def: PackDef): OnlineRecognizer? {
+        // v0.9.6 defense-in-depth: OFFLINE models (Shenava) must
+        // never reach OnlineRecognizer — the native layer aborts on
+        // a full-context encoder and kills the process.
+        if (def.kind == PackKind.SHERPA_OFFLINE) {
+            ErrLog.log(context, "engine", "رد ساخت OnlineRecognizer برای مدل آفلاین ${def.id}")
+            return null
+        }
         sherpaOnlineCache[def.id]?.let { return it }
         val appContext = context.applicationContext
         return runCatching {
@@ -133,7 +140,16 @@ object PackTranscribers {
 
     private fun sherpaOffline(context: Context, def: PackDef, samples: FloatArray): String {
         val firstLoad = !sherpaOfflineCache.containsKey(def.id)
-        val recognizer = sherpaOfflineCache.getOrPut(def.id) {
+        // v0.9.6: validate exact file sizes BEFORE the native call,
+        // and record any native-load failure as a broken pack so the
+        // engine layer can fall back to tinyasr next session.
+        if (!Packs.strictReady(context, def)) {
+            if (def.id == Packs.ID_SHENAVA) SpeechSettings.setShenavaBroken(context, true)
+            ErrLog.log(context, "engine", "حجم فایل‌های ${def.id} دقیق نیست — بارگذاری نشد")
+            return ""
+        }
+        val recognizer = try {
+            sherpaOfflineCache.getOrPut(def.id) {
             val dir = Packs.dir(context, def)
             val config = OfflineRecognizerConfig(
                 featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
@@ -151,7 +167,13 @@ object PackTranscribers {
                 decodingMethod = "greedy_search"
             )
             OfflineRecognizer(null, config)
+            }
+        } catch (e: Throwable) {
+            if (def.id == Packs.ID_SHENAVA) SpeechSettings.setShenavaBroken(context, true)
+            ErrLog.log(context, "engine", "بارگذاری مدل ${def.id} ناموفق: ${e.message}")
+            throw e
         }
+        if (def.id == Packs.ID_SHENAVA) SpeechSettings.setShenavaBroken(context, false)
         if (firstLoad) {
             ErrLog.log(context, "engine", "بارگذاری مدل sherpa-offline: ${def.id}")
             ExitInfo.logMemory(context, "بعد از بارگذاری ${def.id}")
