@@ -24,10 +24,20 @@ import java.io.File
  *
  * Recognizers / contexts / models are cached per pack (model loading
  * is the expensive part); transcription itself is sequential.
+ *
+ * v0.9.10 MEMORY DIET: OfflineRecognizers are the exception — they
+ * are created per [transcribe] call and released immediately after.
+ * The old singleton cache retained the Shenava recognizer (131 MB
+ * encoder + its ONNX Runtime arena, which only ever grows to the
+ * longest utterance's high-water mark) for the WHOLE process life:
+ * Armin's 0.9.9 log shows PSS creeping 117 → 248 → 505 MB across
+ * sessions even though releaseEngines() ran after every session —
+ * the hybrid engine never called [closePack], so nothing ever
+ * evicted it. The remaining caches (online recognizer, whisper
+ * ctx, Vosk model) are released via [closePack] at session end.
  */
 object PackTranscribers {
 
-    private val sherpaOfflineCache = HashMap<String, OfflineRecognizer>()
     private val sherpaOnlineCache = HashMap<String, OnlineRecognizer>()
     private val whisperCtxCache = HashMap<String, Long>()
     private var voskModel: org.vosk.Model? = null
@@ -57,7 +67,8 @@ object PackTranscribers {
      */
     @Synchronized
     fun closePack(packId: String) {
-        runCatching { sherpaOfflineCache.remove(packId)?.release() }
+        // OfflineRecognizers are no longer cached (v0.9.10) — there
+        // is nothing to release for them here.
         runCatching { sherpaOnlineCache.remove(packId)?.release() }
         val wKeys = whisperCtxCache.keys.filter { it.contains("/packs/$packId/") }
         for (k in wKeys) {
@@ -139,7 +150,6 @@ object PackTranscribers {
     // ------------------------------------------------------------ sherpa-onnx
 
     private fun sherpaOffline(context: Context, def: PackDef, samples: FloatArray): String {
-        val firstLoad = !sherpaOfflineCache.containsKey(def.id)
         // v0.9.6: validate exact file sizes BEFORE the native call,
         // and record any native-load failure as a broken pack so the
         // engine layer can fall back to tinyasr next session.
@@ -148,8 +158,10 @@ object PackTranscribers {
             ErrLog.log(context, "engine", "حجم فایل‌های ${def.id} دقیق نیست — بارگذاری نشد")
             return ""
         }
+        // v0.9.10: created HERE, at finalise time only (this whole
+        // path runs after recording stops), and released in the
+        // finally below — never cached across calls.
         val recognizer = try {
-            sherpaOfflineCache.getOrPut(def.id) {
             val dir = Packs.dir(context, def)
             val config = OfflineRecognizerConfig(
                 featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
@@ -167,24 +179,25 @@ object PackTranscribers {
                 decodingMethod = "greedy_search"
             )
             OfflineRecognizer(null, config)
-            }
         } catch (e: Throwable) {
             if (def.id == Packs.ID_SHENAVA) SpeechSettings.setShenavaBroken(context, true)
             ErrLog.log(context, "engine", "بارگذاری مدل ${def.id} ناموفق: ${e.message}")
             throw e
         }
         if (def.id == Packs.ID_SHENAVA) SpeechSettings.setShenavaBroken(context, false)
-        if (firstLoad) {
-            ErrLog.log(context, "engine", "بارگذاری مدل sherpa-offline: ${def.id}")
-            ExitInfo.logMemory(context, "بعد از بارگذاری ${def.id}")
-        }
-        val stream = recognizer.createStream()
+        ErrLog.log(context, "engine", "بارگذاری مدل sherpa-offline: ${def.id}")
+        ExitInfo.logMemory(context, "بعد از بارگذاری ${def.id}")
         try {
-            stream.acceptWaveform(samples, 16000)
-            recognizer.decode(stream)
-            return recognizer.getResult(stream).text
+            val stream = recognizer.createStream()
+            try {
+                stream.acceptWaveform(samples, 16000)
+                recognizer.decode(stream)
+                return recognizer.getResult(stream).text
+            } finally {
+                stream.release()
+            }
         } finally {
-            stream.release()
+            runCatching { recognizer.release() }
         }
     }
 
