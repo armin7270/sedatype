@@ -23,8 +23,11 @@ import ir.tipstopnetwork.sedatype.MainActivity
 import ir.tipstopnetwork.sedatype.speech.ErrLog
 import ir.tipstopnetwork.sedatype.speech.ExitInfo
 import ir.tipstopnetwork.sedatype.speech.ModeSpeechEngine
+import ir.tipstopnetwork.sedatype.speech.PackKind
+import ir.tipstopnetwork.sedatype.speech.Packs
 import ir.tipstopnetwork.sedatype.speech.SpeechEngine
 import ir.tipstopnetwork.sedatype.speech.SpeechMode
+import ir.tipstopnetwork.sedatype.speech.SpeechSettings
 
 /**
  * SedaType keyboard (IME) — v0.6: Samsung One UI design (Stitch
@@ -67,9 +70,51 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     // Cached panels — built once per input-view creation.
     private var textKeyboardView: View? = null
+    private var enKeyboardView: View? = null
     private var voicePanelView: View? = null
     private var emojiPanelView: View? = null
     private var symbolsPanelView: View? = null
+
+    // ---------------------------------------------------------------
+    // v0.9.3: bilingual layouts. 🌐 TAP toggles FA ↔ EN in place
+    // (the last-used layout is remembered for the life of this
+    // process; default FA), 🌐 LONG-PRESS opens the system IME
+    // picker (its old tap behavior). EN shift: tap = one capital,
+    // double-tap = caps lock (⇪).
+    // ---------------------------------------------------------------
+    private enum class Layout { FA, EN }
+    private var currentLayout = Layout.FA
+    private var enShiftState = 0 // 0 = off, 1 = one-shot, 2 = caps lock
+    private var lastShiftTapAt = 0L
+    private val enLetterButtons = ArrayList<Pair<Button, Char>>()
+    private var enShiftButton: Button? = null
+    private val enterButtons = ArrayList<Button>()
+    // Dictation language chosen by the panel the voice panel was
+    // opened FROM (EN panel → English session where supported).
+    private var voiceLangEn = false
+
+    // ---------------------------------------------------------------
+    // v0.9.3 re-baseline state ("user edit = segment boundary").
+    //
+    // Streaming engines re-apply their FULL session hypothesis on
+    // every partial (setComposingText), so any text the user
+    // deletes inside the composing region is RESURRECTED by the
+    // next partial. To stop that: [lastAppliedPartial] remembers
+    // exactly what WE last pushed into the composing region, and
+    // onUpdateSelection watches for the composing region diverging
+    // from it through a user edit (deletion, or the cursor moving
+    // into the middle). On divergence we finishComposingText (the
+    // user's edited text becomes committed), fold the edited text
+    // into [sessionText], and restart the engine segment — new
+    // partials then contain only newly-spoken words and append
+    // after the edited text. [awaitingFreshBaseline] drops any
+    // stale-segment partials until the engine's fresh-baseline
+    // empty partial arrives.
+    // ---------------------------------------------------------------
+    private var lastAppliedPartial = ""
+    private var editEpoch = 0
+    private var awaitingFreshBaseline = false
+    private var rebaselining = false
 
     private var voiceStatus: TextView? = null
     private var voiceMicButton: Button? = null
@@ -96,7 +141,6 @@ class SedaTypeInputMethodService : InputMethodService() {
     // posted callbacks).
     private val sessionText = StringBuilder()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var enterButton: Button? = null
 
     // v0.9.2 sampled ⌫ diagnostics: the first 20 repeater events
     // of each input session go to ErrLog, so a «گزارش وضعیت و
@@ -206,10 +250,15 @@ class SedaTypeInputMethodService : InputMethodService() {
         return try {
             palette = if (isNightMode()) GboardPalette.Dark else GboardPalette.Light
             textKeyboardView = null
+            enKeyboardView = null
             voicePanelView = null
             emojiPanelView = null
             symbolsPanelView = null
-            enterButton = null
+            enterButtons.clear()
+            enLetterButtons.clear()
+            enShiftButton = null
+            lastAppliedPartial = ""
+            awaitingFreshBaseline = false
             shownView = null
             updateKeepScreenOn(false)
             textKeyboard().also { shownView = it }
@@ -229,10 +278,14 @@ class SedaTypeInputMethodService : InputMethodService() {
             stopRequested = false
             acceptingResults = false
             voiceGeneration++
-            // v0.7: skip the re-attach when the text keyboard is
-            // already the shown view — swapping to the identical
-            // view on every focus change is pure churn.
-            val tk = textKeyboard()
+            lastAppliedPartial = ""
+            awaitingFreshBaseline = false
+            lastPartial = ""
+            // v0.7: skip the re-attach when the current layout's
+            // keyboard is already the shown view — swapping to the
+            // identical view on every focus change is pure churn.
+            // v0.9.3: the layout is the last-used one (FA/EN).
+            val tk = layoutPanel()
             if (shownView !== tk) showView(tk)
             updateEnterLabel(info)
         } catch (e: Throwable) {
@@ -250,6 +303,9 @@ class SedaTypeInputMethodService : InputMethodService() {
         stopRequested = false
         acceptingResults = false
         voiceGeneration++
+        lastAppliedPartial = ""
+        awaitingFreshBaseline = false
+        lastPartial = ""
         // Memory discipline (v0.5): the session is over — release
         // the heavy native engines (tinyasr model, sherpa-onnx,
         // whisper, vosk) so this process stays light while typing
@@ -306,6 +362,13 @@ class SedaTypeInputMethodService : InputMethodService() {
             }
             util.addView(space, LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 3f))
+            // v0.9.3 Enter audit: even the fallback gets an Enter.
+            val enter = Button(this).apply {
+                text = "↵"
+                setOnClickListener { sendEnter() }
+            }
+            util.addView(enter, LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             root.addView(util)
             root
         } catch (_: Throwable) {
@@ -315,13 +378,14 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     /** One UI: the blue enter key shows ➜ for SEND/SEARCH editors, ↵ otherwise. */
     private fun updateEnterLabel(info: EditorInfo?) {
-        val b = enterButton ?: return
+        if (enterButtons.isEmpty()) return
         val options = info?.imeOptions ?: 0
         val action = options and EditorInfo.IME_MASK_ACTION
         val noEnterAction = options and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0
-        b.text = if (!noEnterAction &&
+        val label = if (!noEnterAction &&
             (action == EditorInfo.IME_ACTION_SEND || action == EditorInfo.IME_ACTION_SEARCH)
         ) "➜" else "↵"
+        for (b in enterButtons) b.text = label
     }
 
     private fun isNightMode(): Boolean =
@@ -330,6 +394,33 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     private fun textKeyboard(): View =
         textKeyboardView ?: buildTextKeyboard().also { textKeyboardView = it }
+
+    private fun enKeyboard(): View =
+        enKeyboardView ?: buildEnglishKeyboard().also { enKeyboardView = it }
+
+    /** The text panel for the currently selected layout (v0.9.3). */
+    private fun layoutPanel(): View =
+        if (currentLayout == Layout.EN) enKeyboard() else textKeyboard()
+
+    /** 🌐 tap: toggle FA ↔ EN in place, remembering the choice (v0.9.3). */
+    private fun toggleLayout() {
+        currentLayout = if (currentLayout == Layout.FA) Layout.EN else Layout.FA
+        showView(layoutPanel())
+    }
+
+    /**
+     * The 🌐 key (v0.9.3): TAP toggles the FA/EN layout in place;
+     * LONG-PRESS opens the system IME picker — its pre-0.9.3 tap
+     * behavior, moved to long-press.
+     */
+    private fun globeKey(): Button {
+        val b = actionKey("🌐", special = true) { toggleLayout() }
+        b.setOnLongClickListener {
+            showPicker()
+            true
+        }
+        return b
+    }
 
     private fun voicePanel(): View =
         voicePanelView ?: buildVoicePanel().also { voicePanelView = it }
@@ -348,10 +439,14 @@ class SedaTypeInputMethodService : InputMethodService() {
         root.addView(keyRow("؟!@#٪&*()_+-="))
         root.addView(keyRow(".,:;'\"/\\|~<>"))
         val back = rowLayout(BOTTOM_ROW_HEIGHT_DP)
-        back.addView(actionKey("ابج", special = true) { showView(textKeyboard()) }, weight = 1.4f)
-        back.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 3.5f)
+        back.addView(actionKey("ابج", special = true) { showView(layoutPanel()) }, weight = 1.2f)
+        back.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 3.0f)
         val del = backspaceKey(special = true)
-        back.addView(del, weight = 1.2f)
+        back.addView(del, weight = 1.1f)
+        // v0.9.3 Enter audit: this panel had NO Enter key at all —
+        // the user had to leave the panel to send. Same blue
+        // rounded-rect enter as the text panels.
+        back.addView(enterKey(), weight = 1.2f)
         root.addView(back)
         return root
     }
@@ -395,7 +490,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         // this design: the symbols panel opens by LONG-PRESSING [.]
         val util = rowLayout(BOTTOM_ROW_HEIGHT_DP)
         util.addView(textKey(PersianKeyboardLayout.COMMA), weight = 0.9f)
-        util.addView(actionKey("🌐", special = true) { showPicker() }, weight = 0.9f)
+        util.addView(globeKey(), weight = 0.9f)
         util.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 3.6f)
         util.addView(actionKey("نیم‌فاصله", smallLabel = true, special = true) {
             commit(PersianKeyboardLayout.ZWNJ)
@@ -406,14 +501,26 @@ class SedaTypeInputMethodService : InputMethodService() {
             true
         }
         util.addView(period, weight = 0.8f)
-        // Blue ROUNDED-RECTANGLE enter (one_ui_2). v0.9.1: the
-        // enter now flows through the SAME weighted layout as every
-        // other key (uniform 2dp side margins, full row height) —
-        // the old fixed 56×44dp box with one-off margins sat
-        // slightly off-grid and unbalanced the row.
+        util.addView(enterKey(), weight = 1.2f)
+
+        return root
+    }
+
+    /**
+     * The blue ROUNDED-RECTANGLE enter (one_ui_2), shared by both
+     * layouts (v0.9.3). v0.9.1: the enter flows through the same
+     * weighted layout as every other key (uniform 2dp side margins,
+     * full row height) — the old fixed 56×44dp box with one-off
+     * margins sat slightly off-grid and unbalanced the row. Every
+     * built enter registers in [enterButtons] so the smart
+     * SEND/SEARCH label reaches whichever panel is showing.
+     */
+    private fun enterKey(): Button {
         val enter = Button(this).apply {
             text = "↵"
-            textSize = 20f
+            // v0.9.3: 22sp — the bare arrow must read instantly as
+            // THE Enter key on every panel.
+            textSize = 22f
             setTextColor(Color.WHITE)
             isAllCaps = false
             setSingleLine(true)
@@ -424,10 +531,97 @@ class SedaTypeInputMethodService : InputMethodService() {
             background = keyBackground(palette.accent)
             setOnClickListener { sendEnter() }
         }
-        enterButton = enter
-        util.addView(enter, weight = 1.2f)
+        enterButtons.add(enter)
+        return enter
+    }
 
+    // ------------------------------------------------------ English layout (v0.9.3)
+
+    /**
+     * EN (QWERTY) panel — same One UI geometry as the FA panel,
+     * LTR rows: Latin digit row, qwerty / asdf / ⇧ zxcvbnm, ⌫,
+     * and a bottom row [🌐] [space «English»] [.] [blue enter].
+     * Shift: tap = one capital, double-tap = caps lock.
+     */
+    private fun buildEnglishKeyboard(): View {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            setBackgroundColor(palette.background)
+            setPadding(dp(4), dp(4), dp(4), 0)
+        }
+        val toolbar = rowLayout(TOOLBAR_HEIGHT_DP, rtl = false)
+        toolbar.addView(iconKey("🎤") { openVoicePanel(en = true) }, weight = 1f)
+        toolbar.addView(iconKey("😊") { showView(emojiPanel()) }, weight = 1f)
+        toolbar.addView(iconKey("⚙") { openApp() }, weight = 1f)
+        toolbar.addView(iconKey("⌨") { showPicker() }, weight = 1f)
+        root.addView(toolbar)
+
+        root.addView(numberRow(latin = true))
+        root.addView(enLetterRow("qwertyuiop"))
+        root.addView(enLetterRow("asdfghjkl"))
+
+        val r3 = rowLayout(rtl = false)
+        val shift = actionKey("⇧", special = true) { cycleShift() }
+        enShiftButton = shift
+        r3.addView(shift, weight = 1.3f)
+        for (ch in "zxcvbnm") r3.addView(enLetterKey(ch), weight = 1f)
+        r3.addView(textKey(","), weight = 1f)
+        val del = backspaceKey(special = true)
+        r3.addView(del, weight = 1.3f)
+        root.addView(r3)
+
+        val util = rowLayout(BOTTOM_ROW_HEIGHT_DP, rtl = false)
+        util.addView(globeKey(), weight = 0.9f)
+        util.addView(actionKey(EN_SPACE_LABEL) { commit(" ") }, weight = 3.6f)
+        util.addView(textKey(PersianKeyboardLayout.PERIOD), weight = 0.8f)
+        util.addView(enterKey(), weight = 1.2f)
         return root
+    }
+
+    private fun enLetterRow(chars: String): View {
+        val row = rowLayout(rtl = false)
+        for (ch in chars) row.addView(enLetterKey(ch), weight = 1f)
+        return row
+    }
+
+    private fun enLetterKey(ch: Char): Button {
+        val b = keyButton(ch.toString(), smallLabel = false) { commitEnLetter(ch) }
+        enLetterButtons.add(b to ch)
+        return b
+    }
+
+    private fun commitEnLetter(ch: Char) {
+        commit(if (enShiftState != 0) ch.uppercase() else ch.toString())
+        if (enShiftState == 1) { // one-shot shift consumes itself
+            enShiftState = 0
+            refreshEnShift()
+        }
+    }
+
+    /** Tap: off → one-shot; quick second tap → caps lock; tap while on → off. */
+    private fun cycleShift() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        enShiftState = when {
+            enShiftState == 2 -> 0
+            enShiftState == 1 && now - lastShiftTapAt < DOUBLE_TAP_MS -> 2
+            enShiftState == 1 -> 0
+            else -> 1
+        }
+        lastShiftTapAt = now
+        refreshEnShift()
+    }
+
+    private fun refreshEnShift() {
+        val active = enShiftState != 0
+        for ((b, ch) in enLetterButtons) {
+            b.text = if (active) ch.uppercase() else ch.toString()
+        }
+        enShiftButton?.apply {
+            text = if (enShiftState == 2) "⇪" else "⇧"
+            background = keyBackground(if (active) palette.accent else palette.specialKey)
+            setTextColor(if (active) Color.WHITE else palette.onSurface)
+        }
     }
 
     private fun showPicker() {
@@ -447,17 +641,18 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     /**
-     * The Persian-digit row (v0.9.1): exactly the ten digits of
-     * [PersianKeyboardLayout.NUMBER_ROW] (۱..۰) and NOTHING else —
+     * The digit row (v0.9.1): exactly ten digits and NOTHING else —
      * ten equal-weight keys on the shared 36dp row with one uniform
-     * digit label size. Used by BOTH the text and symbols panels so
-     * the row can never drift between panels. (The leftmost glyph
+     * digit label size. Used by the text and symbols panels so the
+     * row can never drift between panels. (The leftmost FA glyph
      * is ۰, which renders dot-like at small sizes — the uniform
-     * 15sp digit size makes it read as a digit.)
+     * 15sp digit size makes it read as a digit.) v0.9.3: [latin]
+     * gives the EN panel its 1..0 Latin row on an LTR strip.
      */
-    private fun numberRow(): View {
-        val row = rowLayout(NUMBER_ROW_HEIGHT_DP)
-        for (ch in PersianKeyboardLayout.NUMBER_ROW) {
+    private fun numberRow(latin: Boolean = false): View {
+        val row = rowLayout(NUMBER_ROW_HEIGHT_DP, rtl = !latin)
+        val digits = if (latin) LATIN_DIGITS else PersianKeyboardLayout.NUMBER_ROW
+        for (ch in digits) {
             row.addView(
                 keyButton(ch.toString(), smallLabel = false, textSizeSp = DIGIT_TEXT_SIZE_SP) {
                     commit(ch.toString())
@@ -493,8 +688,11 @@ class SedaTypeInputMethodService : InputMethodService() {
         val del = backspaceKey(alt = true)
         back.addView(del, weight = 1f)
         back.addView(actionKey("بازگشت به کیبورد", alt = true) {
-            showView(textKeyboard())
-        }, weight = 4f)
+            showView(layoutPanel())
+        }, weight = 3.2f)
+        // v0.9.3 Enter audit: no Enter here either — add the same
+        // blue enter so sending never requires leaving the panel.
+        back.addView(enterKey(), weight = 1.2f)
         root.addView(back)
         return root
     }
@@ -556,11 +754,19 @@ class SedaTypeInputMethodService : InputMethodService() {
         return root
     }
 
-    /** Opens the voice panel and starts listening right away. */
-    private fun openVoicePanel() {
+    /**
+     * Opens the voice panel and starts listening right away.
+     * [en] (v0.9.3) is set when the panel is opened from the EN
+     * layout: the dictation session then runs in English wherever
+     * the active recognizer supports it.
+     */
+    private fun openVoicePanel(en: Boolean = false) {
         // A new panel visit = a new dictation session: the ⌫
         // button must only ever reach text dictated from NOW on.
         sessionText.setLength(0)
+        voiceLangEn = en
+        lastAppliedPartial = ""
+        awaitingFreshBaseline = false
         stopRequested = false
         showView(voicePanel())
         startListeningIfPossible()
@@ -586,10 +792,29 @@ class SedaTypeInputMethodService : InputMethodService() {
             voiceStatus?.text = "تشخیص گفتار آنلاین سیستم روی این دستگاه در دسترس نیست"
             return
         }
+        // v0.9.3 dictation language: an English session is possible
+        // with the online recognizer and with the tinyasr packs
+        // (bilingual models). The sherpa / Vosk / whisper packs are
+        // Persian-only models — dictation then honestly falls back
+        // to Persian and the user is told so.
+        val mode = e.effectiveMode()
+        val packKind = Packs.byId(SpeechSettings.getActivePack(this)).kind
+        val persianOnly = mode == SpeechMode.OFFLINE &&
+            (packKind == PackKind.SHERPA_OFFLINE || packKind == PackKind.SHERPA_ONLINE ||
+                packKind == PackKind.VOSK || packKind == PackKind.WHISPER)
+        val english = voiceLangEn && !persianOnly
+        if (voiceLangEn && persianOnly) {
+            runCatching {
+                Toast.makeText(
+                    this, "این پک فقط فارسی است — دیکته فارسی انجام می‌شود",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
         voiceGeneration++
         stopRequested = false
         acceptingResults = true
-        e.startListening(voiceListener)
+        e.startListening(voiceListener, english)
     }
 
     // Engine callbacks arrive on ASR WORKER threads (tinyasr,
@@ -636,7 +861,21 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun handlePartial(text: String) {
         // Drop stale partials (session over / being deleted).
         if (!acceptingResults || !voiceListening) return
+        if (awaitingFreshBaseline) {
+            // v0.9.3: after a user edit we restarted the segment.
+            // Anything non-empty still belongs to the OLD segment
+            // (it would resurrect the deleted text) — drop it. The
+            // engine's empty partial marks the fresh baseline.
+            if (text.isNotEmpty()) return
+            awaitingFreshBaseline = false
+            lastPartial = ""
+            lastAppliedPartial = ""
+            return
+        }
         lastPartial = text
+        // Record BEFORE applying: the onUpdateSelection that our
+        // own setComposingText triggers must recognize itself.
+        lastAppliedPartial = text
         runCatching { currentInputConnection?.setComposingText(text, 1) }
         // Live partial in the status line too — user SEES it working.
         if (text.isNotBlank()) voiceStatus?.text = text.take(90)
@@ -645,6 +884,8 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun handleFinal(text: String) {
         if (!acceptingResults) return // stale callback
         lastPartial = "" // the final supersedes the composing partial
+        lastAppliedPartial = ""
+        awaitingFreshBaseline = false
         voiceListening = false
         waveformView?.listening = false
         acceptingResults = false
@@ -656,9 +897,10 @@ class SedaTypeInputMethodService : InputMethodService() {
         voiceMicButton?.text = "🎤"
         if (stopRequested) {
             // The user tapped the mic to stop: text is in place —
-            // go straight back to the text keyboard. No choices.
+            // go straight back to the layout dictation started
+            // from. No choices.
             stopRequested = false
-            showView(textKeyboard())
+            showView(layoutPanel())
         } else {
             // The engine ended on its own (endpoint / max length):
             // stay on the panel, ready to dictate again or delete.
@@ -680,6 +922,8 @@ class SedaTypeInputMethodService : InputMethodService() {
         // (exactly once — landInterrupted then finds none left).
         val p = lastPartial
         lastPartial = ""
+        lastAppliedPartial = ""
+        awaitingFreshBaseline = false
         runCatching { currentInputConnection?.finishComposingText() }
         if (p.isNotBlank()) sessionText.append(p)
         if (stopRequested) {
@@ -687,7 +931,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             // to commit — still honor the tap and go back.
             stopRequested = false
             voiceMicButton?.text = "🎤"
-            showView(textKeyboard())
+            showView(layoutPanel())
             return
         }
         // Unexpected death (v0.9.1): land in the recoverable state,
@@ -710,6 +954,8 @@ class SedaTypeInputMethodService : InputMethodService() {
         voiceGeneration++
         val p = lastPartial
         lastPartial = ""
+        lastAppliedPartial = ""
+        awaitingFreshBaseline = false
         runCatching { currentInputConnection?.finishComposingText() }
         if (p.isNotBlank()) sessionText.append(p)
         voiceMicButton?.text = "🎤"
@@ -761,9 +1007,11 @@ class SedaTypeInputMethodService : InputMethodService() {
                     acceptingResults = false
                     voiceListening = false
                     voiceGeneration++
+                    lastAppliedPartial = ""
+                    awaitingFreshBaseline = false
                     runCatching { currentInputConnection?.finishComposingText() }
                     voiceMicButton?.text = "🎤"
-                    showView(textKeyboard())
+                    showView(layoutPanel())
                 }
             }, 8_000)
             return
@@ -794,12 +1042,23 @@ class SedaTypeInputMethodService : InputMethodService() {
             val n = trailingWordLength(comp)
             val rest = comp.dropLast(n)
             lastPartial = rest
+            // Keep the re-baseline tracker in sync BEFORE touching
+            // the editor: this edit is OURS, so the onUpdateSelection
+            // it triggers must recognize the shortened composing
+            // region as self-applied, not as an external edit.
+            lastAppliedPartial = rest
             runCatching {
                 val ic = currentInputConnection ?: return
                 ic.setComposingText(rest, 1)
                 if (rest.isEmpty()) ic.finishComposingText()
             }
             bsLog("voice-del", "voice-del composing -$n")
+            // But the ENGINE still holds the deleted word in its
+            // hypothesis — its next full-text partial would
+            // resurrect it. So while a session is live, deleting
+            // from the composing region also re-baselines: [rest]
+            // is locked in as committed and the segment restarts.
+            if (voiceListening) rebaseline(rest)
             if (rest.isEmpty() && sessionText.isEmpty()) {
                 voiceStatus?.text = "پاک شد — دوباره بگو"
             }
@@ -816,6 +1075,90 @@ class SedaTypeInputMethodService : InputMethodService() {
         }
         bsLog("voice-del", "voice-del committed -$n")
         if (sessionText.isEmpty()) voiceStatus?.text = "پاک شد — دوباره بگو"
+    }
+
+    /**
+     * Shared re-baseline (v0.9.3 — "user edit = segment boundary").
+     * [edited] is the composing region's CURRENT content, already
+     * reflecting the user's intent: it is locked in as committed
+     * text (finishComposingText), folded into the session tracker
+     * (so the voice-delete clamp stays exact), and the engine
+     * segment restarts — its next partials contain only
+     * newly-spoken words, appended after the edited text. Deleted
+     * words can never reappear: the new segment's hypothesis
+     * simply doesn't contain them.
+     */
+    private fun rebaseline(edited: String) {
+        editEpoch++
+        ErrLog.log(this, "ime", "edit-rebaseline: epoch=$editEpoch editedLen=${edited.length}")
+        runCatching { currentInputConnection?.finishComposingText() }
+        if (edited.isNotEmpty()) sessionText.append(edited)
+        lastPartial = ""
+        lastAppliedPartial = ""
+        awaitingFreshBaseline = true
+        rebaselining = true
+        engine?.restartSegment()
+        rebaselining = false
+        voiceStatus?.text = if (voiceLangEn) "✏️ Edited — keep talking…"
+        else "✏️ ویرایش شد — ادامه بده…"
+    }
+
+    /**
+     * Selection watcher for the resurrection bug (v0.9.3). The
+     * system reports the composing region as [candidatesStart] ..
+     * [candidatesEnd]. While dictating, OUR partials always leave
+     * the cursor exactly at the composing end with a length equal
+     * to [lastAppliedPartial] — any other shape means the USER
+     * changed the region (deleted inside it, or moved the cursor
+     * into its middle). That is a segment boundary: re-baseline.
+     * Editors that never report a composing region simply never
+     * trigger this (previous behavior).
+     */
+    override fun onUpdateSelection(
+        oldSelStart: Int, oldSelEnd: Int,
+        newSelStart: Int, newSelEnd: Int,
+        candidatesStart: Int, candidatesEnd: Int
+    ) {
+        super.onUpdateSelection(
+            oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd
+        )
+        try {
+            if (rebaselining) return
+            if (!voiceListening || !acceptingResults) return
+            if (candidatesStart < 0 || candidatesEnd < candidatesStart) return
+            if (lastAppliedPartial.isEmpty()) return
+            val compLen = candidatesEnd - candidatesStart
+            val cursorAtEnd = newSelStart == newSelEnd && newSelEnd == candidatesEnd
+            if (cursorAtEnd && compLen == lastAppliedPartial.length) return // our own partial
+            // Diverged. Read the region's actual content when the
+            // cursor sits at its end; otherwise (cursor moved into
+            // the middle) fall back to the extracted text, and as a
+            // last resort assume the deletion came off the end.
+            var edited: String? = null
+            val ic = currentInputConnection
+            if (ic != null && cursorAtEnd && compLen > 0) {
+                edited = runCatching {
+                    ic.getTextBeforeCursor(compLen, 0)?.toString()
+                }.getOrNull()
+                if (edited == lastAppliedPartial) return // content matches after all
+            }
+            if (edited == null && ic != null) {
+                edited = runCatching {
+                    val ex = ic.getExtractedText(
+                        android.view.inputmethod.ExtractedTextRequest(), 0
+                    )
+                    val full = ex?.text?.toString()
+                    val start = candidatesStart - (ex?.startOffset ?: 0)
+                    val end = candidatesEnd - (ex?.startOffset ?: 0)
+                    if (full != null && start >= 0 && end in start..full.length) {
+                        full.substring(start, end)
+                    } else null
+                }.getOrNull()
+            }
+            rebaseline(edited ?: lastAppliedPartial.take(compLen.coerceAtLeast(0)))
+        } catch (e: Throwable) {
+            ErrLog.log(this, "ime", "onUpdateSelection guard: $e")
+        }
     }
 
     /**
@@ -907,7 +1250,18 @@ class SedaTypeInputMethodService : InputMethodService() {
             val options = ei?.imeOptions ?: 0
             val action = options and EditorInfo.IME_MASK_ACTION
             val noEnterAction = options and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0
-            if (ei != null && !noEnterAction &&
+            // v0.9.3: a custom editor action (EditorInfo.actionId,
+            // set by apps that define their own) outranks the
+            // standard imeOptions action.
+            if (ei != null && ei.actionId != 0 && ic.performEditorAction(ei.actionId)) {
+                return true
+            }
+            // v0.9.3: multi-line editors (and NO_ENTER_ACTION ones)
+            // treat Enter as a plain newline — never hijack it for
+            // an editor action even if one is advertised.
+            val multiLine = ei != null &&
+                (ei.inputType and android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
+            if (!multiLine && ei != null && !noEnterAction &&
                 action != EditorInfo.IME_ACTION_NONE &&
                 action != EditorInfo.IME_ACTION_UNSPECIFIED
             ) {
@@ -952,10 +1306,10 @@ class SedaTypeInputMethodService : InputMethodService() {
             setPadding(dp(4), dp(4), dp(4), 0)
         }
 
-    private fun rowLayout(heightDp: Int = KEY_HEIGHT_DP): LinearLayout =
+    private fun rowLayout(heightDp: Int = KEY_HEIGHT_DP, rtl: Boolean = true): LinearLayout =
         LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            layoutDirection = if (rtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(heightDp)
             ).apply { bottomMargin = dp(4) }
@@ -1072,6 +1426,10 @@ class SedaTypeInputMethodService : InputMethodService() {
         const val TOOLBAR_ICON_SIZE_SP = 20f
         const val EMOJI_TEXT_SIZE_SP = 20f
         const val SPACE_LABEL = "فارسی"
+        // v0.9.3 EN layout
+        const val EN_SPACE_LABEL = "English"
+        const val LATIN_DIGITS = "1234567890"
+        const val DOUBLE_TAP_MS = 400L
     }
 }
 
