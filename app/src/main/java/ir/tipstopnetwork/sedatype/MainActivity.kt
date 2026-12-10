@@ -116,6 +116,8 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         refreshAll()
+        // v0.9.9: lexicon may have finished loading meanwhile.
+        lexiconStatusView?.text = lexiconStatusText()
     }
 
     private fun isNightMode(): Boolean =
@@ -941,11 +943,6 @@ class MainActivity : Activity() {
         } else {
             "فرهنگ لغت داخلی: فعال — در حال بارگذاری…"
         }
-
-    override fun onResume() {
-        super.onResume()
-        lexiconStatusView?.text = lexiconStatusText()
-    }
 
     private fun appVersionText(): String = try {
         @Suppress("DEPRECATION")
