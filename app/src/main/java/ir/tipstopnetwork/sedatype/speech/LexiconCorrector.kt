@@ -28,6 +28,10 @@ import java.util.zip.GZIPInputStream
  *  - tokens with Latin/digits, shorter than 3 or longer than 24
  *    chars are never touched;
  *  - a token already in the lexicon is never touched;
+ *  - v0.9.14: known tech loanwords (LOANWORDS) are never
+ *    touched, and tokens carrying a possessive/enclitic suffix
+ *    never get a TYPO fix (form fixes still apply) — see FIX B
+ *    in correctLoaded;
  *  - FORM fix: if the token's normalized key (ZWNJ stripped,
  *    ي/ك/ة/ؤ/أ… folded) maps to a canonical entry that differs
  *    only in ZWNJ/normalization, the canonical form replaces it;
@@ -46,6 +50,17 @@ object LexiconCorrector {
     private const val TIME_BUDGET_MS = 150L
     private const val MAX_TOKENS = 40
     private const val MAX_TOKEN_LEN = 24
+
+    // v0.9.14 (FIX B): possessive/enclitic suffixes (longest
+    // first) and the built-in loanword guard set — common tech
+    // loanwords the Lilak wordlist does not carry, whose absence
+    // made the typo pass "correct" them into unrelated words.
+    private val SUFFIXES = listOf("شان", "مان", "تان", "ش", "ت", "م")
+    private val LOANWORDS = setOf(
+        "کیبورد", "موبایل", "اینترنت", "آنلاین", "آفلاین",
+        "تلگرام", "اینستاگرام"
+    )
+    private val LOANWORD_KEYS: Set<String> = LOANWORDS.map { keyOf(it) }.toSet()
 
     @Volatile private var entries: Set<String>? = null
     @Volatile private var byKey: Map<String, List<String>>? = null
@@ -168,23 +183,59 @@ object LexiconCorrector {
                 System.nanoTime() < deadline
             ) {
                 checked++
-                if (!set.contains(core)) {
+                if (!set.contains(core) && !isLoanword(core)) {
                     val key = keyOf(core)
                     val canonicals = keyMap[key]
-                    if (!canonicals.isNullOrEmpty()) {
-                        // Form fix: same key — pick the canonical
-                        // that differs (prefer one with ZWNJ, i.e.
-                        // the longest, deterministically).
-                        val canon = canonicals.maxByOrNull { it.length }
-                        if (canon != null && canon != core) {
-                            replacement = canon
-                            formFix++
-                        }
+                    // A whole-token FORM fix (a canonical entry
+                    // sharing the token's normalized key — the
+                    // same word, respelled) is always safe, even
+                    // for suffixed tokens: میروم→می‌روم.
+                    val wholeForm = if (!canonicals.isNullOrEmpty()) {
+                        canonicals.maxByOrNull { it.length }
+                            ?.takeIf { it != core }
                     } else {
-                        val cand = uniqueCandidate(core, key, set, lenMap)
-                        if (cand != null) {
-                            replacement = cand
-                            fixed++
+                        null
+                    }
+                    if (wholeForm != null) {
+                        replacement = wholeForm
+                        formFix++
+                    } else {
+                        // v0.9.14 (FIX B): tokens carrying a
+                        // Persian possessive/enclitic suffix
+                        // (ـم ـت ـش ـمان ـتان ـشان) get NO typo
+                        // correction — that is what turned
+                        // کیبردم into می‌بردم and آفلاینش into
+                        // آفلاین in the 0.9.13 log. When the stem
+                        // is a known word, a loanword, or ≥ 3
+                        // chars, the token counts as stem+suffix
+                        // and only a stem FORM fix (same word,
+                        // canonical spelling) may be re-attached;
+                        // a stem typo fix is never re-attached
+                        // (میدونم must not become می‌دونمم).
+                        val split = suffixSplit(core)
+                        if (split != null &&
+                            (set.contains(split.first) ||
+                                split.first.length >= 3 ||
+                                isLoanword(split.first))
+                        ) {
+                            if (!isLoanword(split.first) &&
+                                !set.contains(split.first)
+                            ) {
+                                val stemCanon = keyMap[keyOf(split.first)]
+                                    ?.maxByOrNull { it.length }
+                                if (stemCanon != null &&
+                                    stemCanon != split.first
+                                ) {
+                                    replacement = stemCanon + split.second
+                                    formFix++
+                                }
+                            }
+                        } else {
+                            val cand = uniqueCandidate(core, key, set, lenMap)
+                            if (cand != null) {
+                                replacement = cand
+                                fixed++
+                            }
                         }
                     }
                     if (replacement != null && examples.size < 5) {
@@ -208,6 +259,28 @@ object LexiconCorrector {
         }
         return text
     }
+
+    /**
+     * v0.9.14 (FIX B): split a token into (stem, tail) at a
+     * Persian possessive/enclitic suffix (شان، مان، تان، ش، ت،
+     * م — longest first). The tail keeps any ZWNJ that preceded
+     * the suffix, so a stem fix can be re-attached verbatim.
+     * Null when no suffix leaves a stem of ≥ 2 chars.
+     */
+    private fun suffixSplit(core: String): Pair<String, String>? {
+        for (suffix in SUFFIXES) {
+            if (core.length > suffix.length + 1 && core.endsWith(suffix)) {
+                val rawStem = core.dropLast(suffix.length)
+                val stem = rawStem.trimEnd('‌', 'ـ')
+                if (stem.length >= 2) {
+                    return stem to core.substring(stem.length)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun isLoanword(w: String): Boolean = keyOf(w) in LOANWORD_KEYS
 
     /**
      * The single lexicon entry at the minimal edit distance from
