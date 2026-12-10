@@ -48,6 +48,14 @@ class HybridShenavaEngine(
     private val sessionSeq = AtomicInteger(0)
     @Volatile private var replaceInvalidated = false
     @Volatile private var outer: SpeechEngine.Listener? = null
+    // v0.9.14 (FIX A): the CLEANED tinyasr draft of the current
+    // segment — exactly the string the surface commits and
+    // stores as its replacement-guard baseline (lastFinalText).
+    // The raw draft is never forwarded anymore: cleanup used to
+    // happen only downstream of this forward, so the committed
+    // text and the text this engine accounted for could diverge
+    // (lexicon/ZWNJ mutations) around the guard comparison.
+    @Volatile private var baselineDraft = ""
 
     override val state: SpeechEngine.State get() = tiny.state
     override val lastError: String? get() = tiny.lastError
@@ -106,14 +114,26 @@ class HybridShenavaEngine(
             // it (restartSegment during the Shenava pass) do.
             replaceInvalidated = false
             val target = outer
+            // v0.9.14 (FIX A): clean the draft FIRST (same
+            // cleaner + lexicon pipeline the surface expects),
+            // keep it as the segment baseline, and deliver the
+            // CLEANED text — the surface's guard baseline
+            // (lastFinalText) and the editor content are then
+            // this exact string by construction. (The central
+            // listener in ModeSpeechEngine re-runs the same
+            // deterministic passes on it; they are idempotent.)
+            val cleanedDraft = LexiconCorrector.correct(
+                appContext, PersianTextCleaner.clean(text)
+            )
+            baselineDraft = cleanedDraft
             // The tinyasr final is delivered FIRST — it is the
             // visible fallback text, committed by the surface.
-            target?.onFinalResult(text)
+            target?.onFinalResult(cleanedDraft)
             val samples = takeBuffer()
             if (target == null || samples.size < 1600) {
                 ErrLog.log(
                     appContext, "hybrid",
-                    "hybrid: tinyasrChars=${text.length} shenavaChars=0 replaced=0"
+                    "hybrid: tinyasrChars=${cleanedDraft.length} shenavaChars=0 replaced=0"
                 )
                 return
             }
@@ -157,7 +177,7 @@ class HybridShenavaEngine(
                     } finally {
                         ErrLog.log(
                             appContext, "hybrid",
-                            "hybrid: tinyasrChars=${text.length} " +
+                            "hybrid: tinyasrChars=${cleanedDraft.length} " +
                                 "shenavaChars=$shenavaChars replaced=$replaced"
                         )
                         if (beforePss >= 0) {
@@ -179,6 +199,7 @@ class HybridShenavaEngine(
     override fun startListening(listener: SpeechEngine.Listener, english: Boolean) {
         outer = listener
         replaceInvalidated = false
+        baselineDraft = ""
         sessionSeq.incrementAndGet()
         clearBuffer()
         tiny.chunkTap = tap
