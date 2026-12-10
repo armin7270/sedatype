@@ -71,6 +71,11 @@ class MainActivity : Activity() {
     private lateinit var diagStatus: TextView
     private lateinit var diagErrors: TextView
 
+    // v0.9.4: Shenava one-tap download card on Home (hidden once ready).
+    private lateinit var shenavaCard: LinearLayout
+    private lateinit var shenavaBar: ProgressBar
+    private lateinit var shenavaStatus: TextView
+
     private class PackViews(
         val status: TextView,
         val bar: ProgressBar,
@@ -188,6 +193,40 @@ class MainActivity : Activity() {
             buttonText = "انتخاب کیبورد",
             onClick = { showInputMethodPicker() }
         ))
+
+        // ---- Shenava recommended-pack card (v0.9.4) --------------
+        shenavaCard = cardContainer()
+        shenavaCard.addView(cardTitle("⭐ پک پیشنهادی: شنوا کوچیک"))
+        shenavaCard.addView(TextView(this).apply {
+            text = "برای بهترین دقت و املای آفلاین، پک شنوا (۱۳۶ مگابایت) را دانلود کنید. " +
+                "استریمی و سریع است و بعد از دانلود، اگر خودتان پک دیگری را دستی انتخاب نکرده باشید، " +
+                "به‌صورت خودکار فعال می‌شود."
+            textSize = 12.5f
+            setTextColor(TXT_SUB)
+            setPadding(0, dp(6), 0, dp(10))
+        })
+        shenavaBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+            .apply {
+                max = 100; progress = 0; visibility = View.GONE
+                progressDrawable = glassProgressDrawable()
+                minimumHeight = 0
+            }
+        shenavaCard.addView(shenavaBar, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(10)
+        ).apply { bottomMargin = dp(4) })
+        shenavaStatus = TextView(this).apply {
+            textSize = 12f
+            setTextColor(TXT)
+            visibility = View.GONE
+            setPadding(0, 0, 0, dp(8))
+        }
+        shenavaCard.addView(shenavaStatus)
+        shenavaCard.addView(pillButton("دانلود شنوا", primary = true) {
+            startPackDownload(Packs.byId(Packs.ID_SHENAVA))
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        root.addView(shenavaCard)
 
         // ---- Step 3: Pack Manager --------------------------------
         val packsCard = cardContainer()
@@ -403,8 +442,8 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(10) })
 
         root.addView(TextView(this).apply {
-            text = "نسخه ۰٫۹٫۳ — هفت پک آفلاین قابل دانلود با دیکته زنده و درجا، کیبورد فارسی و انگلیسی؛ " +
-                "صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
+            text = "نسخه ۰٫۹٫۴ — شنوا پک پیش‌فرض پیشنهادی آفلاین است؛ قوانین نیم‌فاصله قوی‌تر شده و " +
+                "دانلود پک‌ها از آینه سریع انجام می‌شود؛ صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(TXT_FAINT)
             gravity = Gravity.CENTER
@@ -438,12 +477,38 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(8) }
         }
-        box.addView(TextView(this).apply {
-            text = def.nameFa
-            textSize = 14f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(TXT)
-        })
+        if (def.id == Packs.ID_SHENAVA) {
+            // v0.9.4: name + «پیش‌فرض پیشنهادی» badge on one row.
+            val nameRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
+            }
+            nameRow.addView(TextView(this@MainActivity).apply {
+                text = def.nameFa
+                textSize = 14f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(TXT)
+            })
+            nameRow.addView(TextView(this@MainActivity).apply {
+                text = "پیش‌فرض پیشنهادی"
+                textSize = 10.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                background = primaryGradient()
+                setPadding(dp(8), dp(2), dp(8), dp(2))
+            }, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(8) })
+            box.addView(nameRow)
+        } else {
+            box.addView(TextView(this).apply {
+                text = def.nameFa
+                textSize = 14f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(TXT)
+            })
+        }
         box.addView(TextView(this).apply {
             val mb = def.shownBytes / (1024.0 * 1024.0)
             text = "موتور: ${def.familyFa} — حجم: %.0f مگابایت — مجوز: ${def.licenseFa}\n${def.noteFa}".format(mb)
@@ -484,6 +549,9 @@ class MainActivity : Activity() {
         }
         val sel = pillButton("انتخاب به‌عنوان موتور آفلاین") {
             SpeechSettings.setActivePack(this@MainActivity, def.id)
+            // v0.9.4: an explicit tap here is a MANUAL choice — the
+            // Shenava auto-activation must never override it later.
+            SpeechSettings.setActivePackManuallyChosen(this@MainActivity, true)
             refreshAll()
         }
         for (b in listOf(dl, del, sel)) {
@@ -601,6 +669,13 @@ class MainActivity : Activity() {
         views?.bar?.progress = (Packs.partialFraction(this, def) * 100).toInt()
         views?.status?.setTextColor(TXT)
         views?.status?.text = "در حال دانلود… ۰٪"
+        // v0.9.4: the Home Shenava card mirrors the same download.
+        if (def.id == Packs.ID_SHENAVA && ::shenavaBar.isInitialized) {
+            shenavaBar.visibility = View.VISIBLE
+            shenavaBar.progress = views?.bar?.progress ?: 0
+            shenavaStatus.visibility = View.VISIBLE
+            shenavaStatus.text = "در حال دانلود… ۰٪"
+        }
         for ((id, v) in packViews) if (id != def.id) v.download.isEnabled = false
         Thread {
             val result = Packs.download(this, def) { pct, bytes ->
@@ -610,6 +685,11 @@ class MainActivity : Activity() {
                     val v = packViews[def.id]
                     v?.bar?.progress = pct
                     v?.status?.text = "در حال دانلود… $pct٪" + speedSuffix(bytes, def.shownBytes)
+                    if (def.id == Packs.ID_SHENAVA && ::shenavaBar.isInitialized) {
+                        shenavaBar.progress = pct
+                        shenavaStatus.text =
+                            "در حال دانلود… $pct٪" + speedSuffix(bytes, def.shownBytes)
+                    }
                 }
             }
             runOnUiThread {
@@ -617,9 +697,34 @@ class MainActivity : Activity() {
                 downloadingId = null
                 packProgress.visibility = View.GONE
                 packPercent.visibility = View.GONE
+                if (::shenavaBar.isInitialized) {
+                    shenavaBar.visibility = View.GONE
+                    shenavaStatus.visibility = View.GONE
+                }
                 result.fold(
                     onSuccess = {
-                        Toast.makeText(this, "پک «${def.nameFa}» آماده است ✅", Toast.LENGTH_LONG).show()
+                        // v0.9.4: Shenava auto-activation — only when
+                        // tinyasr-standard is active AND the user has
+                        // never manually chosen a pack himself.
+                        val msg = if (def.id == Packs.ID_SHENAVA &&
+                            SpeechSettings.getActivePack(this@MainActivity) != Packs.ID_SHENAVA
+                        ) {
+                            if (SpeechSettings.getActivePack(this@MainActivity) == Packs.ID_TINYASR &&
+                                !SpeechSettings.isActivePackManuallyChosen(this@MainActivity)
+                            ) {
+                                SpeechSettings.setActivePack(this@MainActivity, Packs.ID_SHENAVA)
+                                ErrLog.log(
+                                    this@MainActivity, "packs",
+                                    "شنوا پس از دانلود به‌صورت خودکار فعال شد"
+                                )
+                                "شنوا فعال شد ✅"
+                            } else {
+                                "شنوا دانلود شد — از مدیر پک‌ها فعالش کنید"
+                            }
+                        } else {
+                            "پک «${def.nameFa}» آماده است ✅"
+                        }
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
                     },
                     onFailure = { e ->
                         // Persistent red error ON THE ROW, not just a toast.
@@ -665,6 +770,13 @@ class MainActivity : Activity() {
         ) == myId
         setStatus(step1Status, enabled, "فعال است ✅", "هنوز فعال نشده")
         setStatus(step2Status, isDefault, "کیبورد پیش‌فرض است ✅", "هنوز انتخاب نشده")
+
+        // v0.9.4: the Home Shenava card only exists until the pack
+        // is downloaded; afterwards the Pack Manager row is enough.
+        if (::shenavaCard.isInitialized) {
+            val shenavaReady = Packs.isReady(this, Packs.byId(Packs.ID_SHENAVA))
+            shenavaCard.visibility = if (shenavaReady) View.GONE else View.VISIBLE
+        }
 
         val activeId = SpeechSettings.getActivePack(this)
         for (def in Packs.ALL) {
