@@ -3,7 +3,9 @@ package ir.tipstopnetwork.sedatype.speech
 import android.content.Context
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPInputStream
 
 /**
@@ -39,6 +41,20 @@ import java.util.zip.GZIPInputStream
  *    length < 7) or 2 (length ≥ 7) are candidates; the token is
  *    replaced ONLY when exactly one candidate sits at the minimal
  *    distance. Any tie → untouched.
+ *  - v0.9.15: built-in proper nouns (PROPER_NOUNS — brands,
+ *    ISPs and local names the hunspell list lacks, e.g. رایتل،
+ *    آسیاتک، تانوما) are merged into every index at load:
+ *    they are never "corrected" away and they anchor fixes.
+ *    A CONFUSION pass runs before the typo pass: entries
+ *    sharing the token's confusion-normalized key (ل/ر، س/ص/ث،
+ *    ت/ط، ز/ذ/ض/ظ، ه/ح، ق/غ، ک/گ folded to one representative)
+ *    are ranked by number of differing positions; a unique
+ *    minimum of ≤ 2 differing positions wins (آسیاتگ→آسیاتک،
+ *    رایطل→رایتل). And [correct] now waits — bounded, on ASR
+ *    worker threads only — for an in-flight load instead of
+ *    silently skipping the first finals of a process: in the
+ *    IME (which never called warmUp) that race is exactly
+ *    what left «ایرانسر» uncorrected.
  *
  * Loading is lazy and off-thread: the first final kicks off the
  * load and is itself left uncorrected; later finals are checked
@@ -50,6 +66,10 @@ object LexiconCorrector {
     private const val TIME_BUDGET_MS = 150L
     private const val MAX_TOKENS = 40
     private const val MAX_TOKEN_LEN = 24
+    // v0.9.15: bounded wait for an in-flight lexicon load
+    // inside correct() — finals arrive on ASR worker threads,
+    // never on the UI thread, so this cannot jank the UI.
+    private const val LOAD_WAIT_MS = 700L
 
     // v0.9.14 (FIX B): possessive/enclitic suffixes (longest
     // first) and the built-in loanword guard set — common tech
@@ -62,9 +82,41 @@ object LexiconCorrector {
     )
     private val LOANWORD_KEYS: Set<String> = LOANWORDS.map { keyOf(it) }.toSet()
 
+    // v0.9.15: built-in proper nouns / domain vocabulary —
+    // telecom brands, ISPs, tech and local names the Lilak
+    // wordlist does not carry (رایتل، آسیاتک، تانوما…). Merged
+    // into the loaded set and every index, so these words are
+    // protected from bogus "fixes" AND serve as anchors when
+    // the ASR mis-hears them (ایرانسر→ایرانسل is additionally
+    // pinned in PersianTextCleaner's TOKEN_FIXES).
+    private val PROPER_NOUNS = setOf(
+        "ایرانسل", "رایتل", "شاتل", "آسیاتک", "مخابرات", "تانوما",
+        "ارومیه", "مبین‌نت", "های‌وب", "فن‌آوا",
+        "اسنپ", "میاره", "تپسی", "دیجی‌کالا",
+        "وای‌فای", "بلوتوث", "اندروید", "آیفون", "سامسونگ", "شیائومی",
+        "هواوی", "نوکیا", "گوگل", "واتساپ", "یوتیوب", "جیمیل",
+        "فایوجی", "فورجی", "هات‌اسپات", "سیم‌کارت",
+        "همتاز", "نینو", "آذربایجان"
+    )
+
+    // v0.9.15: Persian phonetic confusion groups folded to a
+    // single representative — the letter pairs ASR engines
+    // (and fast typists) most often swap.
+    private val CONF_REP: Map<Char, Char> = HashMap<Char, Char>().apply {
+        for (c in "لر") put(c, 'ل')
+        for (c in "سصث") put(c, 'س')
+        for (c in "تط") put(c, 'ت')
+        for (c in "زذضظ") put(c, 'ز')
+        for (c in "هح") put(c, 'ه')
+        for (c in "قغ") put(c, 'ق')
+        for (c in "کگ") put(c, 'ک')
+    }
+
     @Volatile private var entries: Set<String>? = null
     @Volatile private var byKey: Map<String, List<String>>? = null
     @Volatile private var byLength: Map<Int, List<String>>? = null
+    @Volatile private var byConfKey: Map<String, List<String>>? = null
+    @Volatile private var loadLatch: CountDownLatch? = null
     @Volatile private var loading = false
 
     @Volatile var entryCount: Int = 0
@@ -80,6 +132,8 @@ object LexiconCorrector {
     fun preload(context: Context) {
         if (entries != null || loading) return
         loading = true
+        val latch = CountDownLatch(1)
+        loadLatch = latch
         val app = context.applicationContext
         val submitted = runCatching {
             loader.execute {
@@ -95,14 +149,33 @@ object LexiconCorrector {
                             }
                         }
                     }
+                    // v0.9.15: merge the built-in proper nouns
+                    // into the set BEFORE indexing, so every
+                    // index (key / length / confusion) sees them.
+                    set.addAll(PROPER_NOUNS)
                     val keyMap = HashMap<String, MutableList<String>>(110_000)
                     val lenMap = HashMap<Int, MutableList<String>>()
+                    // Confusion index: count first, then keep
+                    // only small buckets (≤ 4 entries) — larger
+                    // buckets can never yield a confident fix
+                    // and would just cost memory.
+                    val confCounts = HashMap<String, Int>(110_000)
+                    for (w in set) {
+                        val ck = confKeyOf(keyOf(w))
+                        confCounts[ck] = (confCounts[ck] ?: 0) + 1
+                    }
+                    val confMap = HashMap<String, MutableList<String>>()
                     for (w in set) {
                         keyMap.getOrPut(keyOf(w)) { ArrayList(1) }.add(w)
                         lenMap.getOrPut(w.length) { ArrayList() }.add(w)
+                        val ck = confKeyOf(keyOf(w))
+                        if ((confCounts[ck] ?: 0) <= 4) {
+                            confMap.getOrPut(ck) { ArrayList(1) }.add(w)
+                        }
                     }
                     byKey = keyMap
                     byLength = lenMap
+                    byConfKey = confMap
                     entries = set
                     entryCount = set.size
                     ErrLog.log(app, "lexicon", "lexicon loaded: entries=${set.size}")
@@ -110,10 +183,14 @@ object LexiconCorrector {
                     ErrLog.log(app, "lexicon", "lexicon load failed: ${e.message}")
                 } finally {
                     loading = false
+                    latch.countDown()
                 }
             }
         }.isSuccess
-        if (!submitted) loading = false
+        if (!submitted) {
+            loading = false
+            latch.countDown()
+        }
     }
 
     /** Normalized lookup key: ZWNJ removed, Arabic letter variants folded. */
@@ -133,6 +210,19 @@ object LexiconCorrector {
         return sb.toString()
     }
 
+    /**
+     * v0.9.15: confusion-normalized key — every member of a
+     * phonetic confusion group (ل/ر، س/ص/ث، ت/ط، ز/ذ/ض/ظ، ه/ح،
+     * ق/غ، ک/گ) is folded to the group's representative, so
+     * mis-hearings that differ only by such letters share a key.
+     * Length-preserving; apply to [keyOf] output.
+     */
+    private fun confKeyOf(key: String): String {
+        val sb = StringBuilder(key.length)
+        for (c in key) sb.append(CONF_REP[c] ?: c)
+        return sb.toString()
+    }
+
     private fun isWordChar(c: Char): Boolean =
         c in 'ء'..'٭' || c in 'ـ'..'ۿ' || c == '‌'
 
@@ -140,13 +230,28 @@ object LexiconCorrector {
      * Correct [text] in place-value fashion and return the result
      * (or [text] itself when nothing confidently changes). Never
      * throws; if the lexicon is not loaded yet the load is kicked
-     * off and the text passes through unchanged.
+     * off and awaited (bounded, see [LOAD_WAIT_MS]); only when
+     * the load fails or times out does the text pass unchanged.
      */
     fun correct(context: Context, text: String): String {
-        val set = entries
+        var set = entries
         if (set == null) {
+            // v0.9.15: kick the load off and WAIT — bounded —
+            // for it, instead of passing the text through
+            // uncorrected. Finals are delivered on ASR worker
+            // threads, so a short wait is safe; it closes the
+            // fresh-process race that left the first dictated
+            // sentences (and their ایرانسر) uncorrected.
             preload(context)
-            return text
+            val latch = loadLatch
+            if (latch != null) {
+                try {
+                    latch.await(LOAD_WAIT_MS, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+            set = entries ?: return text
         }
         if (text.isBlank()) return text
         return try {
@@ -159,11 +264,13 @@ object LexiconCorrector {
     private fun correctLoaded(context: Context, text: String, set: Set<String>): String {
         val keyMap = byKey ?: return text
         val lenMap = byLength ?: return text
+        val confMap = byConfKey ?: return text
         val deadline = System.nanoTime() + TIME_BUDGET_MS * 1_000_000L
         val out = StringBuilder(text.length + 8)
         var checked = 0
         var fixed = 0
         var formFix = 0
+        var confFix = 0
         val examples = ArrayList<String>(5)
         var i = 0
         var copied = 0
@@ -200,6 +307,23 @@ object LexiconCorrector {
                         replacement = wholeForm
                         formFix++
                     } else {
+                        // v0.9.15: CONFUSION pass — entries
+                        // sharing the token's confusion-folded
+                        // key, ranked by differing positions;
+                        // a unique minimum (≤ 2) wins. This is
+                        // the شنیداری-error pass (آسیاتگ→آسیاتک);
+                        // it runs BEFORE the suffix/typo logic
+                        // because ASR letter swaps are the most
+                        // common dictation error class.
+                        val conf = if (core.length >= 4) {
+                            confusionCandidate(core, key, confMap)
+                        } else {
+                            null
+                        }
+                        if (conf != null) {
+                            replacement = conf
+                            confFix++
+                        } else {
                         // v0.9.14 (FIX B): tokens carrying a
                         // Persian possessive/enclitic suffix
                         // (ـم ـت ـش ـمان ـتان ـشان) get NO typo
@@ -237,6 +361,7 @@ object LexiconCorrector {
                                 fixed++
                             }
                         }
+                        } // end conf-else (v0.9.15)
                     }
                     if (replacement != null && examples.size < 5) {
                         examples.add("$core→$replacement")
@@ -249,10 +374,10 @@ object LexiconCorrector {
             i = j
         }
         out.append(text, copied, text.length)
-        if (fixed > 0 || formFix > 0) {
+        if (fixed > 0 || formFix > 0 || confFix > 0) {
             ErrLog.log(
                 context, "lexicon",
-                "lexicon: checked=$checked fixed=$fixed formFix=$formFix " +
+                "lexicon: checked=$checked fixed=$fixed formFix=$formFix confFix=$confFix " +
                     examples.joinToString(" ")
             )
             return out.toString()
@@ -281,6 +406,45 @@ object LexiconCorrector {
     }
 
     private fun isLoanword(w: String): Boolean = keyOf(w) in LOANWORD_KEYS
+
+    /**
+     * v0.9.15: the confusion-pass candidate for a token — among
+     * the entries sharing the token's confusion-normalized key
+     * (see [confKeyOf]), the one whose normalized key differs
+     * from the token's in the FEWEST positions. Returned only
+     * when that minimum is unique and ≤ 2 differing positions;
+     * null on tie / none. All differences are within confusion
+     * groups by construction (the confKeys are equal), and all
+     * keys in a bucket share the token's length.
+     */
+    private fun confusionCandidate(
+        core: String,
+        key: String,
+        confMap: Map<String, List<String>>
+    ): String? {
+        val bucket = confMap[confKeyOf(key)] ?: return null
+        var best: String? = null
+        var bestDiff = Int.MAX_VALUE
+        var tie = false
+        for (w in bucket) {
+            if (w == core) continue
+            val wk = keyOf(w)
+            if (wk == key || wk.length != key.length) continue
+            var diff = 0
+            for (i in key.indices) {
+                if (key[i] != wk[i]) diff++
+            }
+            if (diff == 0) continue
+            if (diff < bestDiff) {
+                bestDiff = diff
+                best = w
+                tie = false
+            } else if (diff == bestDiff) {
+                tie = true
+            }
+        }
+        return if (best != null && !tie && bestDiff <= 2) best else null
+    }
 
     /**
      * The single lexicon entry at the minimal edit distance from

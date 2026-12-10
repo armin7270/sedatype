@@ -31,6 +31,7 @@ import android.widget.Toast
 import ir.tipstopnetwork.sedatype.MainActivity
 import ir.tipstopnetwork.sedatype.speech.ErrLog
 import ir.tipstopnetwork.sedatype.speech.ExitInfo
+import ir.tipstopnetwork.sedatype.speech.LexiconCorrector
 import ir.tipstopnetwork.sedatype.speech.ModeSpeechEngine
 import ir.tipstopnetwork.sedatype.speech.PackKind
 import ir.tipstopnetwork.sedatype.speech.Packs
@@ -345,6 +346,12 @@ class SedaTypeInputMethodService : InputMethodService() {
         appliedTheme = KbSettings.getTheme(this)
         palette = paletteFor(appliedTheme!!)
         engine = ModeSpeechEngine(this)
+        // v0.9.15: start the lexicon load NOW. The IME never
+        // called warmUp(), so the spelling pass only began
+        // loading at the first final of each fresh process —
+        // and that final (plus any racing it) slipped through
+        // uncorrected (ایرانسر stayed ایرانسر).
+        LexiconCorrector.preload(this)
         // v0.7 forensics: record why the PREVIOUS process died
         // (crash / low-memory / ANR…) and mark this process's birth.
         ExitInfo.recordPreviousExits(this)

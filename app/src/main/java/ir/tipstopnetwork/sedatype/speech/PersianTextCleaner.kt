@@ -49,7 +49,11 @@ object PersianTextCleaner {
         "افلاین" to "آفلاین",
         "نیمفاصله" to "نیم" + ZWNJ + "فاصله",
         "بهروزرسانی" to "به" + ZWNJ + "روزرسانی",
-        "پیامرسان" to "پیام" + ZWNJ + "رسان"
+        "پیامرسان" to "پیام" + ZWNJ + "رسان",
+        // v0.9.15: the flagship mis-hearing — pinned here (in
+        // the always-on cleaner) so it is fixed even before
+        // the lexicon finishes loading and in online mode.
+        "ایرانسر" to "ایرانسل"
     )
 
     /** Multi-token phrase replacements, applied before tokenizing. */
