@@ -286,12 +286,15 @@ abstract class StreamingSpeechEngine(context: Context) : SpeechEngine, SegmentRe
 // =====================================================================
 
 /**
- * Both sherpa packs are transducer models, so BOTH run through the
- * sherpa-onnx [OnlineRecognizer] with an [OnlineTransducerModelConfig]
- * (modelType "nemo_transducer", see [PackTranscribers]):
- *  - Shenava-Koochik was exported AS an online RNNT set for
- *    sherpa-onnx, so it streams natively.
- *  - Nemotron's export is likewise a streaming NeMo transducer
+ * Only TRUE streaming sherpa exports run through the sherpa-onnx
+ * [OnlineRecognizer] here (modelType "nemo_transducer", see
+ * [PackTranscribers]):
+ *  - v0.9.6: Shenava-Koochik RNNT is NOT one of them — its author
+ *    exported it full-context (att_context [-1,-1]) for the OFFLINE
+ *    recognizer; routing it here aborted the native layer and
+ *    force-closed the IME. It now runs via RecordedBufferEngine /
+ *    OfflineRecognizer.
+ *  - Nemotron's export is a streaming NeMo transducer
  *    (1120 ms chunks); OnlineRecognizer drives its chunking
  *    internally, we just feed 100 ms slices.
  * Endpoint detection (recognizer defaults: ~2.4 s / ~1.2 s trailing
@@ -315,6 +318,10 @@ class StreamingSherpaEngine(context: Context, private val packId: String) :
 
     override fun openSession(): String? {
         val def = Packs.byId(packId)
+        // v0.9.6: Shenava is an OFFLINE model — never open it here.
+        if (packId == Packs.ID_SHENAVA) {
+            return "شنوا مدل آفلاین است و از مسیر خودش اجرا می‌شود"
+        }
         recognizer = PackTranscribers.sherpaOnlineRecognizer(appContext, def)
             ?: return "بارگذاری مدل ${def.nameFa} ناموفق بود"
         stream = recognizer!!.createStream()
