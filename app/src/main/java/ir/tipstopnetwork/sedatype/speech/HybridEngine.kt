@@ -57,6 +57,27 @@ class HybridShenavaEngine(
     // (lexicon/ZWNJ mutations) around the guard comparison.
     @Volatile private var baselineDraft = ""
 
+    // ---------------------------------------------------------------
+    // v0.9.17: segment-wise Shenava correction.
+    //
+    // Armin's complaint: dictation corrected only at the END of
+    // a session is useless when he sends mid-dictation with an
+    // app's own send button (the IME never sees that send — an
+    // Android limitation). So at every tinyasr segment rotation
+    // (~8 s) the just-CLOSED segment immediately gets the full
+    // offline Shenava pass on its own audio slice; the corrected
+    // text replaces the segment's prefix in every partial this
+    // engine forwards from then on, so everything except the
+    // still-open tail is already corrected in the editor.
+    // ---------------------------------------------------------------
+    private val segLock = Any()
+    private val segChunks = ArrayList<FloatArray>()
+    private var segBufferedSamples = 0
+    private val closedOriginal = StringBuilder()
+    private val closedCorrected = StringBuilder()
+    @Volatile private var segEpoch = 0
+    private var lastTinyDisplay = ""
+
     override val state: SpeechEngine.State get() = tiny.state
     override val lastError: String? get() = tiny.lastError
 
@@ -65,10 +86,132 @@ class HybridShenavaEngine(
             tiny.isModelDownloaded()
 
     private val tap: (FloatArray, Int) -> Unit = { samples, count ->
+        val copy = if (count == samples.size) samples else samples.copyOf(count)
         synchronized(chunks) {
             if (bufferedSamples < MAX_SAMPLES) {
-                chunks.add(if (count == samples.size) samples else samples.copyOf(count))
+                chunks.add(copy)
                 bufferedSamples += count
+            }
+        }
+        // v0.9.17: the same chunk also feeds the current
+        // segment's slice (rotations cut it into segments).
+        synchronized(segLock) {
+            if (segBufferedSamples < MAX_SAMPLES) {
+                segChunks.add(copy)
+                segBufferedSamples += count
+            }
+        }
+    }
+
+    /** v0.9.17: drain the current segment's audio slice. */
+    private fun takeSegBuffer(): FloatArray {
+        synchronized(segLock) {
+            val out = FloatArray(segBufferedSamples)
+            var pos = 0
+            for (c in segChunks) {
+                c.copyInto(out, pos)
+                pos += c.size
+            }
+            segChunks.clear()
+            segBufferedSamples = 0
+            return out
+        }
+    }
+
+    /** v0.9.17: reset all segment-correction state (new session / user edit). */
+    private fun resetSegments() {
+        synchronized(segLock) {
+            segChunks.clear()
+            segBufferedSamples = 0
+            closedOriginal.setLength(0)
+            closedCorrected.setLength(0)
+            lastTinyDisplay = ""
+        }
+    }
+
+    /**
+     * v0.9.17: swap the corrected closed-segment prefix into a
+     * tinyasr display string. Caller must hold [segLock]. Falls
+     * back to the untouched display when the prefix no longer
+     * matches (safe no-op).
+     */
+    private fun rewriteLocked(display: String): String {
+        if (closedOriginal.isEmpty() || display.isEmpty()) return display
+        val orig = closedOriginal.toString()
+        return if (display.startsWith(orig)) {
+            closedCorrected.toString() + display.substring(orig.length)
+        } else {
+            display
+        }
+    }
+
+    /**
+     * v0.9.17: tinyasr closed a segment (rotation). Snapshot
+     * its audio slice and queue the Shenava pass on the hybrid
+     * worker (single thread → segments register in order). The
+     * pass result replaces the segment in the closed-prefix
+     * bookkeeping; the next forwarded partial — and an immediate
+     * re-emit when the display changes — carry the correction.
+     */
+    private val segTap: (String) -> Unit = { delta ->
+        val audio = takeSegBuffer()
+        val epoch = segEpoch
+        try {
+            worker.execute {
+                var correctedDelta = delta
+                if (epoch == segEpoch && audio.size >= 1600 && delta.isNotBlank()) {
+                    try {
+                        val raw = PackTranscribers.transcribe(
+                            appContext, Packs.byId(Packs.ID_SHENAVA), audio
+                        )
+                        if (!raw.isNullOrBlank()) {
+                            val c = LexiconCorrector.correct(
+                                appContext, PersianTextCleaner.clean(raw)
+                            ).trim()
+                            val deltaTokens = delta.trim()
+                                .split(' ').count { it.isNotEmpty() }
+                            val cTokens = c.split(' ').count { it.isNotEmpty() }
+                            // Sanity gate: the offline pass must
+                            // cover (roughly) the same words —
+                            // otherwise keep the tinyasr text.
+                            if (c.isNotEmpty() &&
+                                kotlin.math.abs(cTokens - deltaTokens) <= 1
+                            ) {
+                                correctedDelta =
+                                    (if (delta.startsWith(" ")) " " else "") + c
+                            }
+                        }
+                    } catch (e: Exception) {
+                        ErrLog.log(appContext, "hybrid", "segment pass: ${e.message}")
+                    }
+                }
+                var emit: String? = null
+                synchronized(segLock) {
+                    if (epoch == segEpoch) {
+                        closedOriginal.append(delta)
+                        closedCorrected.append(correctedDelta)
+                        if (correctedDelta != delta) {
+                            val rewritten = rewriteLocked(lastTinyDisplay)
+                            if (rewritten != lastTinyDisplay) emit = rewritten
+                        }
+                    }
+                }
+                ErrLog.log(
+                    appContext, "hybrid",
+                    "segment: chars=${delta.length} " +
+                        "corrected=${if (correctedDelta != delta) 1 else 0}"
+                )
+                emit?.let { outer?.onPartialResult(it) }
+            }
+        } catch (e: Exception) {
+            // Worker already shut down (release raced the
+            // rotation): register the segment uncorrected so
+            // the prefix bookkeeping stays consistent.
+            synchronized(segLock) {
+                if (epoch == segEpoch) {
+                    closedOriginal.append(delta)
+                    closedCorrected.append(delta)
+                }
             }
         }
     }
@@ -96,7 +239,14 @@ class HybridShenavaEngine(
 
     private val tinyListener = object : SpeechEngine.Listener {
         override fun onPartialResult(text: String) {
-            outer?.onPartialResult(text)
+            // v0.9.17: forward with the corrected closed-segment
+            // prefix swapped in (tinyasr itself keeps emitting
+            // its original committed text).
+            val out = synchronized(segLock) {
+                lastTinyDisplay = text
+                rewriteLocked(text)
+            }
+            outer?.onPartialResult(out)
         }
 
         override fun onStateChanged(state: SpeechEngine.State) {
@@ -114,6 +264,10 @@ class HybridShenavaEngine(
             // it (restartSegment during the Shenava pass) do.
             replaceInvalidated = false
             val target = outer
+            // v0.9.17: the final text first gets the corrected
+            // closed-segment prefix (the still-open tail is the
+            // only part the whole-session pass below still owns).
+            val segRewritten = synchronized(segLock) { rewriteLocked(text) }
             // v0.9.14 (FIX A): clean the draft FIRST (same
             // cleaner + lexicon pipeline the surface expects),
             // keep it as the segment baseline, and deliver the
@@ -123,7 +277,7 @@ class HybridShenavaEngine(
             // listener in ModeSpeechEngine re-runs the same
             // deterministic passes on it; they are idempotent.)
             val cleanedDraft = LexiconCorrector.correct(
-                appContext, PersianTextCleaner.clean(text)
+                appContext, PersianTextCleaner.clean(segRewritten)
             )
             baselineDraft = cleanedDraft
             // The tinyasr final is delivered FIRST — it is the
@@ -191,6 +345,12 @@ class HybridShenavaEngine(
                     }
                 }
             } catch (e: Exception) { // worker shut down (released)
+                // v0.9.17 (ج): log the dropped replacement on
+                // EVERY finalisation path, not just enter-finalise.
+                ErrLog.log(
+                    appContext, "hybrid",
+                    "hybrid-guard: delivered=0 reason=workerReleased"
+                )
                 target.onHybridProcessingChanged(false)
             }
         }
@@ -201,8 +361,11 @@ class HybridShenavaEngine(
         replaceInvalidated = false
         baselineDraft = ""
         sessionSeq.incrementAndGet()
+        segEpoch++
+        resetSegments()
         clearBuffer()
         tiny.chunkTap = tap
+        tiny.segmentTap = segTap
         tiny.startListening(tinyListener, english)
     }
 
@@ -218,13 +381,19 @@ class HybridShenavaEngine(
      */
     override fun restartSegment() {
         replaceInvalidated = true
+        // v0.9.17: pending segment passes belong to the
+        // discarded pre-edit text — invalidate + reset.
+        segEpoch++
+        resetSegments()
         clearBuffer()
         tiny.restartSegment()
     }
 
     override fun release() {
         sessionSeq.incrementAndGet()
+        segEpoch++
         tiny.chunkTap = null
+        tiny.segmentTap = null
         runCatching { tiny.release() }
         // v0.9.10 belt-and-braces: nothing Shenava-related may stay
         // cached after this engine dies (offline recognizers are

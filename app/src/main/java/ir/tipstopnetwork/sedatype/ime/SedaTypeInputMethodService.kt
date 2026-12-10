@@ -1203,8 +1203,20 @@ class SedaTypeInputMethodService : InputMethodService() {
      * cursor, so anything the user touched is never overwritten.
      */
     private fun handleSegmentReplacement(text: String) {
-        if (voiceListening) return
-        if (lastFinalLen <= 0 || text.isEmpty()) return
+        // v0.9.17 (ج): the guard outcome is logged on EVERY
+        // finalisation path — including mic-stop, where these
+        // early returns used to drop the replacement silently.
+        if (voiceListening) {
+            ErrLog.log(this, "hybrid", "hybrid-guard: skipped=stillListening")
+            return
+        }
+        if (lastFinalLen <= 0 || text.isEmpty()) {
+            ErrLog.log(
+                this, "hybrid",
+                "hybrid-guard: skipped=noBaseline lastFinalLen=$lastFinalLen textLen=${text.length}"
+            )
+            return
+        }
         if (editEpoch != epochAtFinal) {
             // v0.9.14 (FIX A): guard outcome is always logged —
             // a silent drop here was indistinguishable from the

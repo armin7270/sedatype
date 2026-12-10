@@ -318,6 +318,17 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
     @Volatile var chunkTap: ((FloatArray, Int) -> Unit)? = null
 
     /**
+     * v0.9.17 hybrid segment tap: invoked on the worker thread
+     * at each session rotation with the text delta the rotation
+     * just froze into the committed prefix (any joining space
+     * included). Lets the hybrid engine run its accurate
+     * offline pass per CLOSED segment instead of only at the
+     * end of the whole dictation. The still-open tail is not
+     * reported here — it arrives via onFinalResult.
+     */
+    @Volatile var segmentTap: ((String) -> Unit)? = null
+
+    /**
      * Discard the current segment's hypothesis and start a fresh
      * native session mid-stream (v0.9.3). Only sets a flag — the
      * worker loop performs the recycle on its own thread, between
@@ -516,6 +527,7 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
             // no fresh session could be opened — the caller must
             // stop the loop (pushing to a freed handle would crash).
             fun rotateSession(): Boolean {
+                val committedBefore = committed.length
                 runCatching { TinyAsrNative.nativeSessionPush(sp, FloatArray(4800), 4800) }
                 val fin = runCatching { TinyAsrNative.nativeSessionFinish(sp) }.getOrNull()
                 if (fin != null && fin.isNotEmpty()) {
@@ -536,6 +548,13 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
                 fedSinceCommit = 0
                 pushedSilenceMs = 0
                 rotations++
+                // v0.9.17: report the just-closed segment.
+                val segDelta = committed.substring(committedBefore)
+                if (segDelta.isNotEmpty()) {
+                    segmentTap?.let { tap ->
+                        runCatching { tap(segDelta) }
+                    }
+                }
                 return true
             }
 

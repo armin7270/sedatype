@@ -79,12 +79,44 @@ object LexiconCorrector {
     // first) and the built-in loanword guard set — common tech
     // loanwords the Lilak wordlist does not carry, whose absence
     // made the typo pass "correct" them into unrelated words.
-    private val SUFFIXES = listOf("شان", "مان", "تان", "ش", "ت", "م")
+    // v0.9.17: colloquial plural suffixes (شون/تون/مون) join the
+    // guard list — توشون must never be "corrected" to توتون.
+    private val SUFFIXES = listOf("شان", "مان", "تان", "شون", "تون", "مون", "ش", "ت", "م")
     private val LOANWORDS = setOf(
         "کیبورد", "موبایل", "اینترنت", "آنلاین", "آفلاین",
         "تلگرام", "اینستاگرام"
     )
     private val LOANWORD_KEYS: Set<String> = LOANWORDS.map { keyOf(it) }.toSet()
+
+    // v0.9.17: protected colloquial forms — valid spoken-Persian
+    // verb paradigms and imperatives the hunspell list lacks.
+    // A protected token is never "corrected" (اومدم must not
+    // become اومدن; بذار must not become بزار).
+    private val PROTECTED_FORMS = setOf(
+        "اومدم", "اومدی", "اومده", "اومدیم", "اومدید", "اومدن",
+        "رفتم", "رفتی", "رفته", "رفتیم", "رفتید", "رفتن",
+        "گفتم", "گفتی", "گفته", "گفتیم", "گفتید", "گفتن",
+        "کردم", "کردی", "کرده", "کردیم", "کردید", "کردن",
+        "شدم", "شدی", "شده", "شدیم", "شدید", "شدن",
+        "بودم", "بودی", "بوده", "بودیم", "بودید", "بودن",
+        "خوردم", "خوردی", "خورده", "خوردیم", "خوردید", "خوردن",
+        "دادم", "دادی", "داده", "دادیم", "دادید", "دادن",
+        "بذار", "بذارم", "بذاری", "بذاره", "بذاریم", "بذارید", "بذارن"
+    )
+    private val PROTECTED_KEYS: Set<String> = PROTECTED_FORMS.map { keyOf(it) }.toSet()
+
+    // v0.9.17: inflectional final letters. A candidate that
+    // differs from the token ONLY in the final letter, where
+    // both finals are inflectional endings (م/ی/د/ن/ه), is a
+    // verb-form variant, not a typo — never applied. (ایرانسر→
+    // ایرانسل stays allowed: ر/ل are not inflectional finals.)
+    private val INFLECTION_FINALS = setOf('م', 'ی', 'د', 'ن', 'ه')
+
+    private fun differsOnlyInInflectionFinal(a: String, b: String): Boolean {
+        if (a.length != b.length || a.length < 4) return false
+        if (a.last() !in INFLECTION_FINALS || b.last() !in INFLECTION_FINALS) return false
+        return a.dropLast(1) == b.dropLast(1)
+    }
 
     // v0.9.15: built-in proper nouns / domain vocabulary —
     // telecom brands, ISPs, tech and local names the Lilak
@@ -349,15 +381,22 @@ object LexiconCorrector {
                 if (personal != null && personal != core) {
                     replacement = personal
                     personalFix++
-                } else if (!set.contains(core) && !isLoanword(core)) {
+                } else if (!set.contains(core) && !isProtected(core)) {
                     val key = keyOf(core)
                     val canonicals = keyMap[key]
+                    // v0.9.17: a ZWNJ-bearing token may only be
+                    // form-fixed to a ZWNJ-bearing canonical —
+                    // stripping the ZWNJ (سایت‌ها→سایتهای) is
+                    // forbidden in every pass below.
+                    val tokenZwnj = core.contains('‌')
                     // A whole-token FORM fix (a canonical entry
                     // sharing the token's normalized key — the
                     // same word, respelled) is always safe, even
                     // for suffixed tokens: میروم→می‌روم.
                     val wholeForm = if (!canonicals.isNullOrEmpty()) {
-                        canonicals.maxByOrNull { it.length }
+                        canonicals
+                            .filter { !tokenZwnj || it.contains('‌') }
+                            .maxByOrNull { it.length }
                             ?.takeIf { it != core }
                     } else {
                         null
@@ -375,7 +414,7 @@ object LexiconCorrector {
                         // because ASR letter swaps are the most
                         // common dictation error class.
                         val conf = if (core.length >= 4) {
-                            confusionCandidate(core, key, confMap)
+                            confusionCandidate(core, key, confMap, tokenZwnj)
                         } else {
                             null
                         }
@@ -399,12 +438,14 @@ object LexiconCorrector {
                         if (split != null &&
                             (set.contains(split.first) ||
                                 split.first.length >= 3 ||
-                                isLoanword(split.first))
+                                isProtected(split.first))
                         ) {
-                            if (!isLoanword(split.first) &&
+                            if (!isProtected(split.first) &&
                                 !set.contains(split.first)
                             ) {
+                                val stemZwnj = split.first.contains('‌')
                                 val stemCanon = keyMap[keyOf(split.first)]
+                                    ?.filter { !stemZwnj || it.contains('‌') }
                                     ?.maxByOrNull { it.length }
                                 if (stemCanon != null &&
                                     stemCanon != split.first
@@ -414,7 +455,7 @@ object LexiconCorrector {
                                 }
                             }
                         } else {
-                            val cand = uniqueCandidate(core, key, set, lenMap)
+                            val cand = uniqueCandidate(core, key, set, lenMap, tokenZwnj)
                             if (cand != null) {
                                 replacement = cand
                                 fixed++
@@ -466,6 +507,10 @@ object LexiconCorrector {
 
     private fun isLoanword(w: String): Boolean = keyOf(w) in LOANWORD_KEYS
 
+    /** v0.9.17: loanwords + protected colloquial forms. */
+    private fun isProtected(w: String): Boolean =
+        isLoanword(w) || keyOf(w) in PROTECTED_KEYS
+
     /**
      * v0.9.15: the confusion-pass candidate for a token — among
      * the entries sharing the token's confusion-normalized key
@@ -479,7 +524,8 @@ object LexiconCorrector {
     private fun confusionCandidate(
         core: String,
         key: String,
-        confMap: Map<String, List<String>>
+        confMap: Map<String, List<String>>,
+        requireZwnj: Boolean = false
     ): String? {
         val bucket = confMap[confKeyOf(key)] ?: return null
         var best: String? = null
@@ -487,8 +533,11 @@ object LexiconCorrector {
         var tie = false
         for (w in bucket) {
             if (w == core) continue
+            // v0.9.17: ZWNJ preservation + inflection guard.
+            if (requireZwnj && !w.contains('‌')) continue
             val wk = keyOf(w)
             if (wk == key || wk.length != key.length) continue
+            if (differsOnlyInInflectionFinal(key, wk)) continue
             var diff = 0
             for (i in key.indices) {
                 if (key[i] != wk[i]) diff++
@@ -515,7 +564,8 @@ object LexiconCorrector {
         core: String,
         key: String,
         set: Set<String>,
-        lenMap: Map<Int, List<String>>
+        lenMap: Map<Int, List<String>>,
+        requireZwnj: Boolean = false
     ): String? {
         val maxDist = if (core.length < 7) 1 else 2
         var best = Int.MAX_VALUE
@@ -524,8 +574,11 @@ object LexiconCorrector {
         for (dl in -maxDist..maxDist) {
             val bucket = lenMap[key.length + dl] ?: continue
             for (w in bucket) {
+                // v0.9.17: ZWNJ preservation + inflection guard.
+                if (requireZwnj && !w.contains('‌')) continue
                 val wk = keyOf(w)
                 if (kotlin.math.abs(wk.length - key.length) > maxDist) continue
+                if (differsOnlyInInflectionFinal(key, wk)) continue
                 val d = editDistance(key, wk, maxDist)
                 if (d in 1..maxDist) {
                     if (d < best) {
