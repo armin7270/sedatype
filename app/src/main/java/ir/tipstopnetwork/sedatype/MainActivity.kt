@@ -30,6 +30,7 @@ import android.widget.Toast
 import ir.tipstopnetwork.sedatype.ime.KbSettings
 import ir.tipstopnetwork.sedatype.ime.KeyboardTheme
 import ir.tipstopnetwork.sedatype.speech.ErrLog
+import ir.tipstopnetwork.sedatype.speech.LexiconCorrector
 import ir.tipstopnetwork.sedatype.speech.ExitInfo
 import ir.tipstopnetwork.sedatype.speech.PackDef
 import ir.tipstopnetwork.sedatype.speech.Packs
@@ -55,6 +56,9 @@ import ir.tipstopnetwork.sedatype.theme.AuroraPalette
  * live progress bars with speed + ETA while downloading.
  */
 class MainActivity : Activity() {
+
+    /** v0.9.9: lexicon status row, refreshed on resume. */
+    private var lexiconStatusView: TextView? = null
 
     private lateinit var palette: AuroraPalette
 
@@ -478,9 +482,20 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(10) })
 
+        // v0.9.9: internal lexicon status.
+        LexiconCorrector.preload(this)
         root.addView(TextView(this).apply {
-            text = "نسخه ۰٫۹٫۷ — سه تم کیبورد (روشن، تیره AMOLED و شفق قطبی هم‌خانواده برند) از تنظیمات قابل انتخاب است، با پیش‌نمایش حروف روی کلیدها و لرزش ظریف؛ " +
-                "شنوا با موتور آفلاین خودش اجرا می‌شود و دانلود پک‌ها اول از گوگل درایو انجام می‌شود؛ صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
+            lexiconStatusView = this
+            text = lexiconStatusText()
+            textSize = 12f
+            setTextColor(TXT_FAINT)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(14), 0, 0)
+        })
+
+        root.addView(TextView(this).apply {
+            text = "نسخه ۰٫۹٫۹ — ردیف پایین کیبورد حالا در هر ارتفاع پنجره‌ای کامل دیده می‌شود؛ دکمه ارسال حین دیکته اول پردازش نهایی (شنوا) را کامل می‌کند بعد می‌فرستد؛ " +
+                "فرهنگ لغت داخلی با بیش از ۱۰۰ هزار واژه، غلط‌های املایی مطمئن و نیم‌فاصله را آفلاین اصلاح می‌کند؛ دانلود پک‌ها اول از گوگل درایو انجام می‌شود و صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(TXT_FAINT)
             gravity = Gravity.CENTER
@@ -918,6 +933,19 @@ class MainActivity : Activity() {
     }
 
     // ----------------------------------------------------- diagnostics
+
+    /** v0.9.9: «فرهنگ لغت داخلی: فعال — N واژه» once loaded. */
+    private fun lexiconStatusText(): String =
+        if (LexiconCorrector.isLoaded) {
+            "فرهنگ لغت داخلی: فعال — ${LexiconCorrector.entryCount} واژه"
+        } else {
+            "فرهنگ لغت داخلی: فعال — در حال بارگذاری…"
+        }
+
+    override fun onResume() {
+        super.onResume()
+        lexiconStatusView?.text = lexiconStatusText()
+    }
 
     private fun appVersionText(): String = try {
         @Suppress("DEPRECATION")
