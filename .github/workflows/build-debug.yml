@@ -96,21 +96,40 @@ jobs:
           done
           ls -lh app/libs/ app/src/main/jniLibs/*/
 
-      - name: Fetch ONNX Runtime Android API (Apache-2.0) — classes + JNI bridge only
+      - name: Fetch ONNX Runtime Android API (Apache-2.0) — classes, JNI bridge + renamed MS runtime
         run: |
           set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq patchelf > /dev/null
           mkdir -p /tmp/ort-aar
           curl -L -o /tmp/onnxruntime-android.aar \
             "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.28.0/onnxruntime-android-1.28.0.aar"
           ls -lh /tmp/onnxruntime-android.aar
           cd /tmp/ort-aar && unzip -o -q /tmp/onnxruntime-android.aar && cd -
           cp /tmp/ort-aar/classes.jar app/libs/onnxruntime-classes.jar
-          # Only the Java JNI bridge is copied. The runtime itself
-          # (libonnxruntime.so) deliberately comes from sherpa-onnx
-          # alone (1.28.2 ≥ the 1.28 API this bridge requests), so
-          # the APK never carries two copies of it.
+          # v0.9.21: the v0.9.19 assumption was WRONG — sherpa's
+          # libonnxruntime.so exports OrtGetApiBase only as
+          # VERS_1.28.2, while the MS JNI bridge requires
+          # VERS_1.28.0, so on device dlopen failed with
+          # "cannot locate symbol OrtGetApiBase" and the neural
+          # pass silently disabled itself. Ship Microsoft's own
+          # runtime under a RENAMED soname so both runtimes
+          # coexist: sherpa keeps its libonnxruntime.so, the Java
+          # bridge binds to libonnxruntime_ms.so (its DT_NEEDED
+          # is repointed with patchelf). The app loads
+          # onnxruntime_ms explicitly before creating a session.
           for abi in arm64-v8a armeabi-v7a x86_64; do
+            cp "/tmp/ort-aar/jni/$abi/libonnxruntime.so" "app/src/main/jniLibs/$abi/libonnxruntime_ms.so"
+            patchelf --set-soname libonnxruntime_ms.so "app/src/main/jniLibs/$abi/libonnxruntime_ms.so"
             cp "/tmp/ort-aar/jni/$abi/libonnxruntime4j_jni.so" "app/src/main/jniLibs/$abi/"
+            patchelf --replace-needed libonnxruntime.so libonnxruntime_ms.so \
+              "app/src/main/jniLibs/$abi/libonnxruntime4j_jni.so"
+            echo "== $abi =="
+            readelf -d "app/src/main/jniLibs/$abi/libonnxruntime_ms.so" | grep -i "soname.*libonnxruntime_ms"
+            readelf -d "app/src/main/jniLibs/$abi/libonnxruntime4j_jni.so" | grep -i "needed.*libonnxruntime_ms"
+            if readelf -d "app/src/main/jniLibs/$abi/libonnxruntime4j_jni.so" | grep -q "needed.*\[libonnxruntime\.so\]"; then
+              echo "::error::JNI bridge still references libonnxruntime.so for $abi"
+              exit 1
+            fi
           done
           ls -lh app/libs/ app/src/main/jniLibs/*/
 

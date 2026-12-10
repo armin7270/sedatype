@@ -47,10 +47,16 @@ import java.nio.LongBuffer
  *
  * The native runtime is ONNX Runtime: the Java API classes and
  * the JNI bridge come from the onnxruntime-android 1.28.0 AAR
- * (extracted in CI like sherpa-onnx), while the single
- * libonnxruntime.so in the APK stays the one sherpa-onnx ships
- * (1.28.2 — its GetApi serves the 1.28 API the JNI bridge asks
- * for). The session is created lazily on the first final of a
+ * (extracted in CI like sherpa-onnx). v0.9.19 wrongly let the
+ * bridge ride on sherpa's libonnxruntime.so: that build exports
+ * OrtGetApiBase only as VERS_1.28.2 while the bridge requires
+ * VERS_1.28.0, so dlopen failed on device and the pass silently
+ * disabled itself. Since v0.9.21 the APK also ships Microsoft's
+ * own runtime as libonnxruntime_ms.so (SONAME renamed and the
+ * bridge's DT_NEEDED repointed in CI with patchelf), sherpa's
+ * library stays untouched, and [createSession] loads
+ * onnxruntime_ms explicitly before touching the Java API. The
+ * session is created lazily on the first final of a
  * voice session and closed by [close] when the speech engines
  * are released (ModeSpeechEngine.releaseEngines), so the ~110 MB
  * of weights never sit resident while the user is just typing.
@@ -127,6 +133,11 @@ object NeuralTextPasses {
         val now = System.currentTimeMillis()
         if (now - failedAt < RETRY_AFTER_MS) return null
         return try {
+            // v0.9.21: load Microsoft's renamed runtime FIRST so
+            // the JNI bridge's DT_NEEDED (libonnxruntime_ms.so)
+            // resolves to it — never to sherpa's libonnxruntime.so,
+            // whose OrtGetApiBase carries the wrong symbol version.
+            System.loadLibrary("onnxruntime_ms")
             val dir = Packs.dir(context, def)
             val v = HashMap<String, Int>()
             File(dir, VOCAB_FILE).bufferedReader().useLines { lines ->
@@ -143,7 +154,7 @@ object NeuralTextPasses {
                 .createSession(File(dir, MODEL_FILE).absolutePath, opts)
             vocab = v
             session = sess
-            ErrLog.log(context, "neural", "zwnj session created (vocab=${v.size})")
+            ErrLog.log(context, "neural", "zwnj: session=ok vocab=${v.size}")
             sess
         } catch (t: Throwable) {
             failedAt = now
@@ -186,6 +197,7 @@ object NeuralTextPasses {
         val pinned = pinnedSlots(context, text, chars.size)
         val labels = predict(sess, v, chars)
 
+        var inserted = 0
         val sb = StringBuilder(text.length + 8)
         for (k in chars.indices) {
             sb.append(chars[k])
@@ -207,11 +219,15 @@ object NeuralTextPasses {
                 origSepAfter[k] != SEP_NONE -> origSepAfter[k]
                 else -> labels[k]
             }
+            if (sep != SEP_NONE && origSepAfter[k] == SEP_NONE && !pinned[k]) inserted++
             when (sep) {
                 SEP_SPACE -> sb.append(' ')
                 SEP_ZWNJ -> sb.append(ZWNJ_CH)
             }
         }
+        // v0.9.21: per-run acceptance evidence for the device
+        // diagnostics log — proves the neural pass really ran.
+        ErrLog.log(context, "neural", "zwnj: inserted=$inserted")
         return sb.toString().trim { it == ' ' || it == '\t' || it == ZWNJ_CH }
     }
 
