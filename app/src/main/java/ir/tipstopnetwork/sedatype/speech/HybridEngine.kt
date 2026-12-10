@@ -55,6 +55,9 @@ class HybridShenavaEngine(
     // happen only downstream of this forward, so the committed
     // text and the text this engine accounted for could diverge
     // (lexicon/ZWNJ mutations) around the guard comparison.
+    // v0.9.18: a segment pass landing after the final rewrites
+    // this draft in place and pushes it to the surface via
+    // onGuardRebaseline, keeping the two in sync.
     @Volatile private var baselineDraft = ""
 
     // ---------------------------------------------------------------
@@ -74,9 +77,21 @@ class HybridShenavaEngine(
     private val segChunks = ArrayList<FloatArray>()
     private var segBufferedSamples = 0
     private val closedOriginal = StringBuilder()
-    private val closedCorrected = StringBuilder()
+    // v0.9.18: corrected text is kept PER SEGMENT (slot i =
+    // segment i's corrected text, initialised to its original
+    // delta). Segments register synchronously at tap time, so
+    // [closedOriginal] is always complete; a slot is swapped
+    // when its async Shenava pass lands.
+    private val segSlots = ArrayList<String>()
     @Volatile private var segEpoch = 0
     private var lastTinyDisplay = ""
+
+    /** Concatenated corrected closed-segment prefix. Caller holds [segLock]. */
+    private fun closedCorrectedText(): String {
+        val sb = StringBuilder()
+        for (s in segSlots) sb.append(s)
+        return sb.toString()
+    }
 
     override val state: SpeechEngine.State get() = tiny.state
     override val lastError: String? get() = tiny.lastError
@@ -124,7 +139,7 @@ class HybridShenavaEngine(
             segChunks.clear()
             segBufferedSamples = 0
             closedOriginal.setLength(0)
-            closedCorrected.setLength(0)
+            segSlots.clear()
             lastTinyDisplay = ""
         }
     }
@@ -139,7 +154,7 @@ class HybridShenavaEngine(
         if (closedOriginal.isEmpty() || display.isEmpty()) return display
         val orig = closedOriginal.toString()
         return if (display.startsWith(orig)) {
-            closedCorrected.toString() + display.substring(orig.length)
+            closedCorrectedText() + display.substring(orig.length)
         } else {
             display
         }
@@ -156,6 +171,19 @@ class HybridShenavaEngine(
     private val segTap: (String) -> Unit = { delta ->
         val audio = takeSegBuffer()
         val epoch = segEpoch
+        // v0.9.18: register the segment SYNCHRONOUSLY (its slot
+        // holds the original delta until the pass lands). The
+        // 0.9.17 code registered inside the async worker task —
+        // a final arriving in between (Enter pressed right
+        // after a rotation) rewrote against an INCOMPLETE
+        // closed prefix, so the committed final and the
+        // surface's guard baseline diverged from the corrected
+        // text and the Shenava final pass was dropped.
+        val slot = synchronized(segLock) {
+            closedOriginal.append(delta)
+            segSlots.add(delta)
+            segSlots.size - 1
+        }
         try {
             worker.execute {
                 var correctedDelta = delta
@@ -186,13 +214,27 @@ class HybridShenavaEngine(
                     }
                 }
                 var emit: String? = null
+                var rebase: String? = null
                 synchronized(segLock) {
-                    if (epoch == segEpoch) {
-                        closedOriginal.append(delta)
-                        closedCorrected.append(correctedDelta)
+                    if (epoch == segEpoch && slot in segSlots.indices) {
+                        segSlots[slot] = correctedDelta
                         if (correctedDelta != delta) {
                             val rewritten = rewriteLocked(lastTinyDisplay)
                             if (rewritten != lastTinyDisplay) emit = rewritten
+                            // v0.9.18: the final may already
+                            // have been delivered with this
+                            // segment uncorrected — rebaseline
+                            // the guard baseline to the
+                            // corrected text so the pending
+                            // Shenava final pass stays
+                            // applicable (notably at Enter).
+                            if (baselineDraft.isNotEmpty()) {
+                                val rb = rewriteLocked(baselineDraft)
+                                if (rb != baselineDraft) {
+                                    baselineDraft = rb
+                                    rebase = rb
+                                }
+                            }
                         }
                     }
                 }
@@ -202,17 +244,16 @@ class HybridShenavaEngine(
                         "corrected=${if (correctedDelta != delta) 1 else 0}"
                 )
                 emit?.let { outer?.onPartialResult(it) }
+                rebase?.let {
+                    ErrLog.log(appContext, "hybrid", "hybrid: guard rebaselined")
+                    outer?.onGuardRebaseline(it)
+                }
             }
         } catch (e: Exception) {
             // Worker already shut down (release raced the
-            // rotation): register the segment uncorrected so
-            // the prefix bookkeeping stays consistent.
-            synchronized(segLock) {
-                if (epoch == segEpoch) {
-                    closedOriginal.append(delta)
-                    closedCorrected.append(delta)
-                }
-            }
+            // rotation): the slot already holds the original
+            // delta, so the prefix bookkeeping stays
+            // consistent — nothing more to do.
         }
     }
 

@@ -59,6 +59,20 @@ import java.util.zip.GZIPInputStream
  *    run before all general passes — the user's own repeated
  *    correction always wins; they apply even when the
  *    lexicon itself is unavailable (personalOnlyPass).
+ *  - v0.9.18: tech vocabulary protection + shrink guards.
+ *    The 0.9.17 device log showed the typo pass mangling
+ *    tech words whose only near neighbour is an unrelated
+ *    entry (کلودفلر→کلودل via کلودل, دیزاین→دیزین,
+ *    بی‌پنل→بی‌پول): [TECH_TERMS] tokens — and any token
+ *    with a tech term as a ZWNJ component (بی‌پنل via پنل) —
+ *    are now fully protected. Two shrink guards join
+ *    [uniqueCandidate]: a candidate equal to the token
+ *    minus a trailing ی/ه is the token's own suffixed form
+ *    (تغییری→تغییر, ویندوزه→ویندوز — rejected), and plural
+ *    tokens ending in ها/های are never shrunk by a
+ *    one-letter deletion (کردنها→کردها — rejected; ASR
+ *    emits plurals ZWNJ-less, and [EXTRA_FORMS] now gives
+ *    کردنها its canonical ZWNJ form-fix instead).
  *
  * Loading is lazy and off-thread: the first final kicks off the
  * load and is itself left uncorrected; later finals are checked
@@ -132,7 +146,31 @@ object LexiconCorrector {
         "وای‌فای", "بلوتوث", "اندروید", "آیفون", "سامسونگ", "شیائومی",
         "هواوی", "نوکیا", "گوگل", "واتساپ", "یوتیوب", "جیمیل",
         "فایوجی", "فورجی", "هات‌اسپات", "سیم‌کارت",
-        "همتاز", "نینو", "آذربایجان"
+        "همتاز", "نینو", "آذربایجان",
+        // v0.9.18: the flagship tech loanword of the 0.9.17
+        // log — protected here AND in TECH_TERMS below.
+        "کلودفلر"
+    )
+
+    // v0.9.18: protected tech vocabulary. These tokens are
+    // gated out of EVERY general pass by [isProtected] (the
+    // confusion pass and the typo pass share that gate),
+    // including tokens that merely carry one of them as a
+    // ZWNJ component (بی‌پنل is protected via پنل).
+    private val TECH_TERMS = setOf(
+        "کلودفلر", "وی‌پی‌ان", "پروتکل", "دیزاین", "پنل",
+        "بی‌پی‌بی", "ورکر", "تونل", "سرور"
+    )
+    private val TECH_KEYS: Set<String> = TECH_TERMS.map { keyOf(it) }.toSet()
+
+    // v0.9.18: canonical ZWNJ forms the hunspell list lacks —
+    // the infinitive+ها plurals of the most frequent verbs.
+    // Merged into the loaded set like PROPER_NOUNS: the
+    // ZWNJ form itself is protected, and the ZWNJ-less ASR
+    // spelling (کردنها) form-fixes to it instead of being
+    // shrunk to کردها by the typo pass.
+    private val EXTRA_FORMS = setOf(
+        "کردن‌ها", "شدن‌ها", "گفتن‌ها", "رفتن‌ها", "بودن‌ها", "داشتن‌ها"
     )
 
     // v0.9.15: Persian phonetic confusion groups folded to a
@@ -188,7 +226,9 @@ object LexiconCorrector {
                     // v0.9.15: merge the built-in proper nouns
                     // into the set BEFORE indexing, so every
                     // index (key / length / confusion) sees them.
+                    // v0.9.18: the canonical ZWNJ forms too.
                     set.addAll(PROPER_NOUNS)
+                    set.addAll(EXTRA_FORMS)
                     val keyMap = HashMap<String, MutableList<String>>(110_000)
                     val lenMap = HashMap<Int, MutableList<String>>()
                     // Confusion index: count first, then keep
@@ -507,9 +547,21 @@ object LexiconCorrector {
 
     private fun isLoanword(w: String): Boolean = keyOf(w) in LOANWORD_KEYS
 
-    /** v0.9.17: loanwords + protected colloquial forms. */
-    private fun isProtected(w: String): Boolean =
-        isLoanword(w) || keyOf(w) in PROTECTED_KEYS
+    /**
+     * v0.9.17: loanwords + protected colloquial forms.
+     * v0.9.18: + tech terms — by whole-token key AND by any
+     * ZWNJ component (بی‌پنل is protected via its پنل part).
+     */
+    private fun isProtected(w: String): Boolean {
+        if (isLoanword(w) || keyOf(w) in PROTECTED_KEYS) return true
+        if (keyOf(w) in TECH_KEYS) return true
+        if (w.contains('‌')) {
+            for (part in w.split('‌')) {
+                if (part.isNotEmpty() && keyOf(part) in TECH_KEYS) return true
+            }
+        }
+        return false
+    }
 
     /**
      * v0.9.15: the confusion-pass candidate for a token — among
@@ -579,6 +631,21 @@ object LexiconCorrector {
                 val wk = keyOf(w)
                 if (kotlin.math.abs(wk.length - key.length) > maxDist) continue
                 if (differsOnlyInInflectionFinal(key, wk)) continue
+                // v0.9.18 guard 1: a candidate equal to the
+                // token minus a trailing ی/ه is the token's own
+                // suffixed form (تغییری→تغییر, تغییراتی→تغییرات,
+                // ویندوزه→ویندوز), never a typo fix.
+                if (wk.length == key.length - 1 &&
+                    key.dropLast(1) == wk &&
+                    (key.last() == 'ی' || key.last() == 'ه')
+                ) continue
+                // v0.9.18 guard 2: plural tokens (…ها / …های)
+                // are never SHRUNK by a one-letter deletion —
+                // ASR emits them ZWNJ-less (کردنها) and the
+                // deletion (کردها) is a mangling, not a fix.
+                if ((key.endsWith("ها") || key.endsWith("های")) &&
+                    wk.length == key.length - 1
+                ) continue
                 val d = editDistance(key, wk, maxDist)
                 if (d in 1..maxDist) {
                     if (d < best) {

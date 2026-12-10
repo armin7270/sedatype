@@ -181,6 +181,9 @@ class SedaTypeInputMethodService : InputMethodService() {
     private var enterFinalizeHybridWait = false
     private var enterFinalizeReplaced = false
     private var enterFinalizeSeq = 0
+    // v0.9.18: the 6 s safety net re-arms once while the
+    // Shenava pass is still running (see beginEnterFinalize).
+    private var enterFinalizeRearmed = false
     // v0.9.14 (FIX A): true while Shenava's offline pass for the
     // just-ended session is still running. An Enter pressed in
     // this window must WAIT for the pass (enter-finalize) instead
@@ -1175,6 +1178,9 @@ class SedaTypeInputMethodService : InputMethodService() {
         override fun onSegmentReplacement(text: String) {
             mainHandler.post { handleSegmentReplacement(text) }
         }
+        override fun onGuardRebaseline(text: String) {
+            mainHandler.post { handleGuardRebaseline(text) }
+        }
         override fun onHybridProcessingChanged(processing: Boolean) {
             mainHandler.post { handleHybridProcessing(processing) }
         }
@@ -1221,9 +1227,12 @@ class SedaTypeInputMethodService : InputMethodService() {
             // v0.9.14 (FIX A): guard outcome is always logged —
             // a silent drop here was indistinguishable from the
             // pass never running.
+            // v0.9.18: the two baseline=0 branches log distinct
+            // reasons — epoch (a rebaseline raced the final)
+            // vs text (the editor suffix itself diverged).
             ErrLog.log(
                 this, "hybrid",
-                "hybrid-guard: editorMatchesBaseline=0 baselineCleaned=1"
+                "hybrid-guard: editorMatchesBaseline=0 reason=epoch baselineCleaned=1"
             )
             lastFinalLen = 0
             return
@@ -1239,7 +1248,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             PersonalDictionary.learnFromEdit(this, lastFinalText, before ?: "")
             ErrLog.log(
                 this, "hybrid",
-                "hybrid-guard: editorMatchesBaseline=0 baselineCleaned=1"
+                "hybrid-guard: editorMatchesBaseline=0 reason=text baselineCleaned=1"
             )
             lastFinalLen = 0 // user moved/typed — keep the tinyasr text
             return
@@ -1259,6 +1268,36 @@ class SedaTypeInputMethodService : InputMethodService() {
         lastFinalText = text
         lastFinalLen = text.length
         voiceStatus?.text = "متن وارد شد ✅"
+    }
+
+    /**
+     * v0.9.18: a segment-wise Shenava correction landed after
+     * the final was committed and rewrote that segment. Swap
+     * the committed text for the corrected form AND rebaseline
+     * the replacement guard to it — but only while the editor
+     * still holds the OLD baseline verbatim before the cursor
+     * and no edit raced us. The pending Shenava final pass
+     * then stays applicable instead of being dropped by the
+     * exact-match guard (the 0.9.17 enter-finalize failures).
+     */
+    private fun handleGuardRebaseline(text: String) {
+        if (text.isEmpty() || lastFinalLen <= 0 || text == lastFinalText) return
+        if (editEpoch != epochAtFinal) return
+        val ic = currentInputConnection ?: return
+        val before = runCatching {
+            ic.getTextBeforeCursor(lastFinalLen, 0)?.toString()
+        }.getOrNull()
+        if (before != lastFinalText) return // user touched it — never follow
+        runCatching {
+            ic.deleteSurroundingText(lastFinalLen, 0)
+            ic.commitText(text, 1)
+        }
+        val keep = (sessionText.length - lastFinalLen).coerceAtLeast(0)
+        sessionText.setLength(keep)
+        sessionText.append(text)
+        lastFinalText = text
+        lastFinalLen = text.length
+        ErrLog.log(this, "hybrid", "hybrid-guard: rebaselined=1")
     }
 
     /** v0.9: cloud polish runs upstream of commit — show it, and remember if it applied. */
@@ -1829,6 +1868,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         val isShenava = mode == SpeechMode.OFFLINE && packId == Packs.ID_SHENAVA
         enterFinalizePending = true
         enterFinalizeReplaced = false
+        enterFinalizeRearmed = false
         enterFinalizeHybridWait = isShenava &&
             Packs.isReady(this, Packs.byId(Packs.ID_TINYASR))
         enterFinalizeEngine = when {
@@ -1850,10 +1890,24 @@ class SedaTypeInputMethodService : InputMethodService() {
         engine?.stopListening()
         // 6 s safety net: proceed with whatever text is committed
         // by then (e.g. a hybrid pass that never calls back).
+        // v0.9.18: if the Shenava pass is still running at the
+        // deadline, wait ONE more window instead of sending the
+        // uncorrected draft — the 0.9.17 log's replaced=0
+        // enter-finalises included sends that raced the pass.
         val seq = ++enterFinalizeSeq
         mainHandler.postDelayed({
             if (enterFinalizePending && enterFinalizeSeq == seq) {
-                completeEnterFinalize()
+                if (hybridProcessing && !enterFinalizeRearmed) {
+                    enterFinalizeRearmed = true
+                    ErrLog.log(this, "ime", "enter-finalize: waiting hybrid pass")
+                    mainHandler.postDelayed({
+                        if (enterFinalizePending && enterFinalizeSeq == seq) {
+                            completeEnterFinalize()
+                        }
+                    }, 6_000)
+                } else {
+                    completeEnterFinalize()
+                }
             }
         }, 6_000)
     }

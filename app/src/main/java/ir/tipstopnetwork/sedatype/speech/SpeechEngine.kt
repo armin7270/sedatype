@@ -238,6 +238,18 @@ interface SpeechEngine {
          */
         fun onSegmentReplacement(text: String) {}
 
+        /**
+         * v0.9.18 hybrid: a segment-wise correction landed
+         * AFTER the final was delivered and changed the text
+         * the surface committed as its replacement-guard
+         * baseline. [text] is the corrected full segment text;
+         * surfaces rebaseline their guard to it so the pending
+         * Shenava final pass stays applicable (at Enter the
+         * exact-match guard would otherwise drop it).
+         * Default: ignored.
+         */
+        fun onGuardRebaseline(text: String) {}
+
         /** v0.9.7 hybrid: true while the Shenava offline final pass runs. */
         fun onHybridProcessingChanged(processing: Boolean) {}
     }
