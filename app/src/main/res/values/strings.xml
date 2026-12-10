@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">صداتایپ</string>
-    <string name="ime_label">کیبورد صداتایپ</string>
+    <string name="app_name">صدای من</string>
+    <string name="ime_label">کیبورد صدای من</string>
     <string name="ime_subtype_fa">فارسی</string>
 </resources>
