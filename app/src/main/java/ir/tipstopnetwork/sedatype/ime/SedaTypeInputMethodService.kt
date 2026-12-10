@@ -578,7 +578,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         // distributed EVENLY across the full width — equal weights,
         // identical 48dp hit areas, vertically centered, one icon
         // size. No clustering, no awkward gaps.
-        val toolbar = rowLayout(0.8f)
+        val toolbar = rowLayout(0.7f)
         toolbar.addView(iconKey("🎤") { openVoicePanel() }, weight = 1f)
         toolbar.addView(iconKey("😊") { showView(emojiPanel()) }, weight = 1f)
         toolbar.addView(iconKey("⚙") { openApp() }, weight = 1f)
@@ -602,38 +602,38 @@ class SedaTypeInputMethodService : InputMethodService() {
             }
         }
 
-        // Bottom row (RTL add order — the enter ends up at the
-        // visual left): [،] [نیم‌فاصله] [space «فارسی»] [🌐]
-        // [.] [blue rounded-rect enter]. There is no ؟۱۲۳ key in
-        // this design: the symbols panel opens by LONG-PRESSING [.]
+        // Bottom row, v0.9.11: mirror Gboard's neat utility row
+        // (the user's own reference screenshot). On screen,
+        // left→right: [؟۱۲۳] [😊] [🌐] [space «فارسی»] [.]
+        // [blue ROUND enter]. This row is RTL, so the ADD order
+        // below is the reverse of the screen order (first added
+        // = visual right = the round blue enter).
         val util = rowLayout(1.05f)
-        util.addView(textKey(PersianKeyboardLayout.COMMA), weight = 0.9f)
-        util.addView(actionKey("نیم‌فاصله", smallLabel = true, special = true) {
-            commit(PersianKeyboardLayout.ZWNJ)
-        }, weight = 1f)
-        util.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 3.6f)
-        // v0.9.7 UX: 🌐 sits IMMEDIATELY LEFT of the space bar
-        // (visual order in this RTL row, right→left: ، /
-        // نیم‌فاصله / space«فارسی» / 🌐 / . / ↵) — the first
-        // place the eye lands when hunting for the language key.
-        util.addView(globeKey(), weight = 0.9f)
+        util.addView(enterKey(), weight = 1.2f)
         val period = textKey(PersianKeyboardLayout.PERIOD)
         period.setOnLongClickListener {
             showView(symbolsPanel())
             true
         }
         util.addView(period, weight = 0.8f)
-        util.addView(enterKey(), weight = 1.2f)
+        util.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 3.6f)
+        util.addView(globeKey(), weight = 0.9f)
+        util.addView(actionKey("😊", special = true, textSizeSp = 20f) {
+            showView(emojiPanel())
+        }, weight = 0.9f)
+        util.addView(actionKey("؟۱۲۳", special = true) {
+            showView(symbolsPanel())
+        }, weight = 1.1f)
 
         return root
     }
 
     /**
-     * The blue ROUNDED-RECTANGLE enter (one_ui_2), shared by both
-     * layouts (v0.9.3). v0.9.1: the enter flows through the same
-     * weighted layout as every other key (uniform 2dp side margins,
-     * full row height) — the old fixed 56×44dp box with one-off
-     * margins sat slightly off-grid and unbalanced the row. Every
+     * The blue enter, shared by all panels (v0.9.3). v0.9.11: a
+     * fully-rounded PILL — Gboard's round blue action button —
+     * instead of the old 10dp rounded rectangle. It still flows
+     * through the same weighted layout as every other key
+     * (uniform 2dp side margins, full row height), and every
      * built enter registers in [enterButtons] so the smart
      * SEND/SEARCH label reaches whichever panel is showing.
      */
@@ -650,7 +650,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             minHeight = 0; minimumHeight = 0; minWidth = 0; minimumWidth = 0
             stateListAnimator = null
             elevation = dp(1).toFloat()
-            background = accentFace()
+            background = accentFace(pill = true)
             setOnClickListener { v ->
                 keyHaptic(v)
                 sendEnter()
@@ -663,9 +663,10 @@ class SedaTypeInputMethodService : InputMethodService() {
     // ------------------------------------------------------ English layout (v0.9.3)
 
     /**
-     * EN (QWERTY) panel — same One UI geometry as the FA panel,
+     * EN (QWERTY) panel — same geometry as the FA panel,
      * LTR rows: Latin digit row, qwerty / asdf / ⇧ zxcvbnm, ⌫,
-     * and a bottom row [🌐] [space «English»] [.] [blue enter].
+     * and a bottom row [123] [😊] [🌐] [space «English»] [.]
+     * [blue round enter] (v0.9.11, mirroring Gboard).
      * Shift: tap = one capital, double-tap = caps lock.
      */
     private fun buildEnglishKeyboard(): View {
@@ -680,7 +681,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             setBackgroundColor(palette.background)
             setPadding(dp(3), dp(3), dp(3), 0)
         }
-        val toolbar = rowLayout(0.8f, rtl = false)
+        val toolbar = rowLayout(0.7f, rtl = false)
         toolbar.addView(iconKey("🎤") { openVoicePanel(en = true) }, weight = 1f)
         toolbar.addView(iconKey("😊") { showView(emojiPanel()) }, weight = 1f)
         toolbar.addView(iconKey("⚙") { openApp() }, weight = 1f)
@@ -701,7 +702,16 @@ class SedaTypeInputMethodService : InputMethodService() {
         r3.addView(del, weight = 1.3f)
         root.addView(r3)
 
+        // v0.9.11: mirror the FA row (LTR here, so add order =
+        // screen order): [123] [😊] [🌐] [space «English»] [.]
+        // [blue round enter].
         val util = rowLayout(1.05f, rtl = false)
+        util.addView(actionKey("123", special = true) {
+            showView(symbolsPanel())
+        }, weight = 1.1f)
+        util.addView(actionKey("😊", special = true, textSizeSp = 20f) {
+            showView(emojiPanel())
+        }, weight = 0.9f)
         util.addView(globeKey(), weight = 0.9f)
         util.addView(actionKey(EN_SPACE_LABEL) { commit(" ") }, weight = 3.6f)
         util.addView(textKey(PersianKeyboardLayout.PERIOD), weight = 0.8f)
@@ -830,14 +840,30 @@ class SedaTypeInputMethodService : InputMethodService() {
     // ------------------------------------------------------ voice mode
 
     private fun buildVoicePanel(): View {
-        // one_ui_5 layout, v0.9.1 single-action: recognized-text
-        // area on top, waveform bars, ONE huge blue mic circle
-        // (tap = listen, tap again = stop + commit + back to the
-        // text keyboard), and ONE small «⌫ پاک‌کردن» control that
-        // deletes this session's dictated text WORD BY WORD.
-        // No «ارسال», no «بازگشت».
+        // one_ui_5 layout, v0.9.1 single-action: status text on
+        // top, waveform bars, ONE blue mic circle (tap = listen,
+        // tap again = stop + commit + back to the text keyboard),
+        // and ONE small «⌫ پاک‌کردن» pill that deletes this
+        // session's dictated text WORD BY WORD. No «ارسال», no
+        // «بازگشت».
+        //
+        // v0.9.11 deformation fix: the AREAS stay weight-flexible
+        // (status 0.85 / wave 0.5 / mic 1.6 / bottom 1.0 share the
+        // window by weight, as in 0.9.9), but the CONTROLS inside
+        // keep their intrinsic size, CENTRED in their area. The
+        // 0.9.9 build handed the weights to the controls
+        // themselves, so the mic stretched into a giant vertical
+        // ellipse and the delete key became a full-width slab.
         val root = keyboardRoot()
         root.setPadding(dp(12), dp(16), dp(12), dp(12))
+
+        fun area(weight: Float): LinearLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, weight
+            )
+        }
 
         val status = TextView(this).apply {
             textSize = 15f
@@ -847,26 +873,36 @@ class SedaTypeInputMethodService : InputMethodService() {
             text = "…"
         }
         voiceStatus = status
-        // v0.9.9 flexible heights: status / waveform / mic / bottom
-        // row share the (possibly ~230dp) window by weight.
-        root.addView(status, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.85f
-        ))
+        area(0.85f).also { a ->
+            a.addView(status, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ))
+            root.addView(a)
+        }
 
         val wave = WaveformView(
             this,
             if (palette.accentEnd != palette.accent) palette.accentEnd else palette.accent
         )
         waveformView = wave
-        root.addView(wave, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.5f
-        ).apply { bottomMargin = dp(8) })
+        area(0.5f).also { a ->
+            // Fixed 36dp band, centred vertically in its area —
+            // the bars no longer stretch with the window height.
+            a.addView(wave, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(36)
+            ))
+            root.addView(a)
+        }
 
         val mic = Button(this).apply {
             text = "🎤"
-            textSize = 38f
+            textSize = 34f
             setTextColor(Color.WHITE)
             stateListAnimator = null
+            minHeight = 0; minimumHeight = 0; minWidth = 0; minimumWidth = 0
+            setPadding(0, 0, 0, 0)
+            includeFontPadding = false
             background = accentFace(oval = true)
             setOnClickListener { v ->
                 keyHaptic(v)
@@ -874,16 +910,17 @@ class SedaTypeInputMethodService : InputMethodService() {
             }
         }
         voiceMicButton = mic
-        root.addView(mic, LinearLayout.LayoutParams(dp(96), 0, 1.6f).apply {
-            gravity = Gravity.CENTER_HORIZONTAL
-            bottomMargin = dp(8)
-        })
+        area(1.6f).also { a ->
+            // Fixed 76dp circle, centred — never an ellipse.
+            a.addView(mic, LinearLayout.LayoutParams(dp(76), dp(76)))
+            root.addView(a)
+        }
 
-        // The single secondary control: small and quiet. Tap =
+        // The single secondary control: a compact pill, centred
+        // horizontally — NOT full-bleed, NOT stretched. Tap =
         // delete the session's last dictated word; hold = repeat
         // word-by-word (staged repeater, attached below — it
         // replaces the click listener by design).
-        val bottom = rowLayout(1.0f)
         val del = actionKey("⌫ پاک‌کردن", special = true) {}
         voiceDeleteRepeater.attachTo(del)
         // v0.9.9 P0 insurance (the button was reported dead during
@@ -894,8 +931,13 @@ class SedaTypeInputMethodService : InputMethodService() {
         // plus the repeater's isPressed handling.
         del.setOnClickListener { deleteSessionWord() }
         ErrLog.log(this, "voice-del", "voice-del armed")
-        bottom.addView(del, weight = 1f)
-        root.addView(bottom)
+        del.setPadding(dp(20), 0, dp(20), 0)
+        area(1.0f).also { a ->
+            a.addView(del, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)
+            ))
+            root.addView(a)
+        }
         return root
     }
 
@@ -927,7 +969,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         if (voiceListening) return
         if (e.effectiveMode() == SpeechMode.OFFLINE && !e.isModelDownloaded()) {
             voiceStatus?.text =
-                "پکیج زبان فارسی دانلود نشده — برنامه صداتایپ را باز کنید و از مرحله ۳ دانلود کنید"
+                "پکیج زبان فارسی دانلود نشده — برنامه صدای من را باز کنید و از مرحله ۳ دانلود کنید"
             openApp()
             return
         }
@@ -1743,15 +1785,16 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     /**
-     * One key face (v0.6; v0.9.7 polish): flat color, 10dp
-     * corners, plus a PRESSED state that shifts the colour —
+     * One key face (v0.6; v0.9.7 polish): flat color, 7dp
+     * corners (v0.9.11), plus a PRESSED state that shifts the colour —
      * darker on light faces, lighter on dark ones — so every tap
      * is visible. Aurora keys also carry the subtle 1dp glowing
      * brand-blue stroke (palette.stroke; transparent elsewhere).
      */
     private fun keyFace(color: Int): GradientDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
-        cornerRadius = dp(10).toFloat()
+        // v0.9.11: 7dp corners — Gboard's tighter key radius.
+        cornerRadius = dp(7).toFloat()
         setColor(color)
         if (palette.stroke != Color.TRANSPARENT) setStroke(dp(1), palette.stroke)
     }
@@ -1773,10 +1816,12 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     /** Accent face for Enter / mic: gradient when the theme defines one (Aurora), else flat accent. */
-    private fun accentFace(oval: Boolean = false): StateListDrawable {
+    private fun accentFace(oval: Boolean = false, pill: Boolean = false): StateListDrawable {
         fun face(shift: Boolean): GradientDrawable = GradientDrawable().apply {
             shape = if (oval) GradientDrawable.OVAL else GradientDrawable.RECTANGLE
-            if (!oval) cornerRadius = dp(10).toFloat()
+            // v0.9.11: the Enter is a fully-rounded pill (Gboard's
+            // blue round action button); other rect faces keep 10dp.
+            if (!oval) cornerRadius = (if (pill) dp(999) else dp(10)).toFloat()
             if (palette.accentEnd != palette.accent) {
                 orientation = GradientDrawable.Orientation.LEFT_RIGHT
                 colors = intArrayOf(
