@@ -125,7 +125,12 @@ class HybridShenavaEngine(
                             appContext, Packs.byId(Packs.ID_SHENAVA), samples
                         )
                         if (!raw.isNullOrBlank()) {
-                            val cleaned = PersianTextCleaner.clean(raw)
+                            // v0.9.9: lexicon pass on the Shenava
+                            // replacement too (same pipeline as a
+                            // normal offline final).
+                            val cleaned = LexiconCorrector.correct(
+                                appContext, PersianTextCleaner.clean(raw)
+                            )
                             shenavaChars = cleaned.length
                             if (cleaned.isNotEmpty() &&
                                 seq == sessionSeq.get() && !replaceInvalidated
