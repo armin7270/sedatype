@@ -96,3 +96,16 @@ SedaType (صداتایپ) تحت مجوز **GNU GPL-3.0-or-later** منتشر م
   (`android.speech.SpeechRecognizer`، زبان fa-IR) استفاده می‌کند و
   هیچ کد یا داده‌ای از شخص ثالث ندارد؛ پک زبان سیستم توسط
   اندروید/گوگل مدیریت می‌شود.
+
+## Internal Persian lexicon («فرهنگ لغت داخلی», v0.9.9)
+
+`app/src/main/assets/fa_lexicon.txt.gz` (100,794 entries, 309,527
+bytes gzipped) is built from the **Lilak** Persian spell-checking
+dictionary by Mostafa Sedaghat Joo — the hunspell `fa_IR` wordlist
+as distributed in the LibreOffice dictionaries repository
+(`fa_IR/fa-IR.dic`, affix flags stripped, canonical forms kept) —
+licensed under the **Apache License 2.0**
+(<https://github.com/b00f/lilak>). No frequency/common-words list
+is bundled: none with a clearly verifiable open license was
+available, so correction ranking uses edit distance only and a
+token is rewritten solely when a single candidate is unambiguous.
