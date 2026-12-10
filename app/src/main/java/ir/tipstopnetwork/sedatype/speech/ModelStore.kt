@@ -20,15 +20,23 @@ import java.util.zip.GZIPInputStream
 object ModelStore {
 
     const val MODEL_ID = "en-fa"
+    // v0.9.5: Google Drive is the PRIMARY host for both tinyasr
+    // files (fast + unfiltered from Iran, resumable — verified
+    // 2026-12-10); the original raw.githubusercontent.com URLs are
+    // the last-resort fallback.
     const val MODEL_GZ_URL =
+        "https://drive.usercontent.google.com/download?id=1rfvU-pfTCtkx-feVdRKJ72xeBhPWIYni&export=download&confirm=t"
+    const val MODEL_GZ_FALLBACK_URL =
         "https://raw.githubusercontent.com/dkaraush/tinyasr/main/models/en-fa.tzf.gz"
     const val MODEL_GZ_BYTES = 30_111_631L
     const val VAD_GZ_URL =
+        "https://drive.usercontent.google.com/download?id=1Y3y3Iyvq6X8SfU8_JPjCstVCXLpcWFb9&export=download&confirm=t"
+    const val VAD_GZ_FALLBACK_URL =
         "https://raw.githubusercontent.com/dkaraush/tinyasr/main/models/silero_vad.onnx.gz"
     const val VAD_GZ_BYTES = 1_936_861L
 
-    // v0.9.4: jsDelivr CDN mirror of the small VAD file, used as an
-    // extra fallback host (verified reachable + correct file on
+    // jsDelivr CDN mirror of the small VAD file, first fallback
+    // after Drive (verified reachable + correct file on
     // 2026-12-10). The 30 MB model file is NOT mirrored there —
     // jsDelivr refuses GitHub files over 20 MB (HTTP 403).
     const val VAD_GZ_MIRROR_URL =
@@ -92,7 +100,7 @@ object ModelStore {
             onProgress(1)
             Downloader.fetch(
                 context, VAD_GZ_URL, vadGzTmp, VAD_GZ_BYTES, onFraction = null,
-                extraFallbacks = listOf(VAD_GZ_MIRROR_URL)
+                extraFallbacks = listOf(VAD_GZ_MIRROR_URL, VAD_GZ_FALLBACK_URL)
             )
             gunzip(vadGzTmp, vadTmp)
             vadGzTmp.delete()
@@ -100,7 +108,8 @@ object ModelStore {
             onProgress(5)
 
             // 2) The Persian pack itself.
-            Downloader.fetch(context, MODEL_GZ_URL, gzTmp, MODEL_GZ_BYTES) { frac ->
+            Downloader.fetch(context, MODEL_GZ_URL, gzTmp, MODEL_GZ_BYTES,
+                extraFallbacks = listOf(MODEL_GZ_FALLBACK_URL)) { frac ->
                 onProgress(5 + (frac * 80).toInt())
             }
             onProgress(88)
@@ -139,10 +148,14 @@ object ModelStore {
     // (upstream documents TZF3 packs as drop-in replacements for
     // en-fa.tzf in any tinyasr app, and Telegram Desktop uses this
     // exact file as its fa.tzf). Ships uncompressed on HuggingFace.
-    // v0.9.4: hf-mirror.com primary (Downloader adds huggingface.co
-    // as the automatic fallback host).
+    // v0.9.5: Google Drive primary, then hf-mirror.com, then the
+    // original huggingface.co URL as the last resort.
     const val LOMBALO_URL =
+        "https://drive.usercontent.google.com/download?id=1uua1HtGwRwpDXCdG9-fYEdjNM7j-2ekC&export=download&confirm=t"
+    const val LOMBALO_MIRROR_URL =
         "https://hf-mirror.com/lombalo/persian-lombalo/resolve/main/en-fa.tzf"
+    const val LOMBALO_ORIGINAL_URL =
+        "https://huggingface.co/lombalo/persian-lombalo/resolve/main/en-fa.tzf"
     const val LOMBALO_BYTES = 34_619_127L
 
     /**
@@ -160,13 +173,14 @@ object ModelStore {
                 onProgress(1)
                 Downloader.fetch(
                     context, VAD_GZ_URL, vadGzTmp, VAD_GZ_BYTES, onFraction = null,
-                    extraFallbacks = listOf(VAD_GZ_MIRROR_URL)
+                    extraFallbacks = listOf(VAD_GZ_MIRROR_URL, VAD_GZ_FALLBACK_URL)
                 )
                 gunzip(vadGzTmp, vadTmp)
                 vadGzTmp.delete()
                 replace(vadTmp, vadFile(context))
             }
-            Downloader.fetch(context, LOMBALO_URL, tmp, LOMBALO_BYTES) { frac ->
+            Downloader.fetch(context, LOMBALO_URL, tmp, LOMBALO_BYTES,
+                extraFallbacks = listOf(LOMBALO_MIRROR_URL, LOMBALO_ORIGINAL_URL)) { frac ->
                 onProgress(5 + (frac * 90).toInt())
             }
             val size = tmp.length()
