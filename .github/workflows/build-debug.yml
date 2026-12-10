@@ -177,5 +177,5 @@ jobs:
               --notes "SedaType — latest signed build"
           gh release edit latest \
             --title "SedaType — Latest" \
-            --notes "SedaType v0.9.4 — Shenava-Koochik is now the recommended default offline pack (one-tap download card on Home, auto-activates unless you picked a pack yourself); stronger deterministic ZWNJ/orthography rules (می‌روم، کتاب‌ها، بزرگ‌تر، بی‌نظیر + corrections dictionary); downloads now prefer the hf-mirror.com host for much faster downloads from Iran" || true
+            --notes "SedaType v0.9.5 — model pack downloads now go through the winning combination: Google Drive primary (fast + unfiltered from Iran, resumable), hf-mirror.com first fallback, original HuggingFace/GitHub URLs as last resort; Shenava-Koochik stays the recommended default offline pack with the stronger ZWNJ/orthography rules from v0.9.4" || true
           gh release upload latest app-debug.apk version.json --clobber
