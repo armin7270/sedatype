@@ -68,8 +68,8 @@ object Downloader {
         url: String,
         dest: File,
         expectedTotal: Long = -1L,
-        onFraction: ((Float) -> Unit)? = null,
-        extraFallbacks: List<String> = emptyList()
+        extraFallbacks: List<String> = emptyList(),
+        onFraction: ((Float) -> Unit)? = null
     ): Boolean {
         val candidates = ArrayList<Pair<String, Boolean>>() // url, isMirror
         // v0.9.4: hf-mirror.com is the PRIMARY host for HuggingFace
