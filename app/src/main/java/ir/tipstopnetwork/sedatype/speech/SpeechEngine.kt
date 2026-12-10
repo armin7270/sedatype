@@ -1415,6 +1415,11 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
             PackKind.WHISPER -> bufferedEngines.getOrPut(packId) {
                 RecordedBufferEngine(appContext, packId)
             }
+            // The neural ZWNJ pack is a text pass, never an ASR
+            // engine, and can never become the active pack (its
+            // select button is hidden in the UI). Defensive
+            // fallback so a corrupt setting cannot crash routing.
+            PackKind.NEURAL_ZWNJ -> offline()
         }
     }
 

@@ -341,7 +341,7 @@ object NeuralTextPasses {
     private fun isStrippedSeparator(c: Char): Boolean {
         if (c == ZWNJ_CH) return true
         if (c == '\n' || c == '\r' || c == '' || c == '') return false
-        return c.isWhitespace() || c.isSpaceChar()
+        return c.isWhitespace() || Character.isSpaceChar(c)
     }
 
     private fun isBoundary(c: Char): Boolean =
