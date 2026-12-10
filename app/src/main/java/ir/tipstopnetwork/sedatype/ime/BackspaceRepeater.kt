@@ -27,13 +27,18 @@ import android.view.View
  * consumes DOWN/UP itself, so a tap can never double-delete via a
  * leftover click. Nothing fires on ACTION_UP.
  *
- * v0.9.2: timings are constructor parameters (defaults = the main
- * ⌫ key's 350/55/1200/90 from v0.9.1) so the voice-panel word-delete
- * control can repeat much more gently — reusing the 55 ms char-stage
+ * v0.9.2: timings are constructor parameters so other delete
+ * controls can repeat at their own pace — reusing a fast char-stage
  * tick for whole-WORD deletes made a single press eat two words and
  * a short hold eat a sentence («دوتا دوتا پاک می‌کنه»).
  * An optional [log] hook reports "down" and the first "stage=word"
  * transition of each press (the service samples these into ErrLog).
+ *
+ * v0.9.12: the defaults (the main ⌫ key's rhythm) are gentler
+ * still — 400 ms before the first repeat, one char every 65 ms,
+ * word stage only after 1.4 s of holding, one word every 110 ms —
+ * after the user reported the 350/55/1200/90 rhythm still felt
+ * too fast and deleted two-at-a-time while typing.
  */
 class BackspaceRepeater(
     private val handler: Handler,
@@ -110,9 +115,9 @@ class BackspaceRepeater(
     }
 
     companion object {
-        const val INITIAL_DELAY_MS = 350L
-        const val CHAR_TICK_MS = 55L
-        const val WORD_STAGE_MS = 1200L
-        const val WORD_TICK_MS = 90L
+        const val INITIAL_DELAY_MS = 400L
+        const val CHAR_TICK_MS = 65L
+        const val WORD_STAGE_MS = 1400L
+        const val WORD_TICK_MS = 110L
     }
 }
