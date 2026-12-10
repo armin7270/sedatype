@@ -480,7 +480,11 @@ class SedaTypeInputMethodService : InputMethodService() {
      * behavior, moved to long-press.
      */
     private fun globeKey(): Button {
-        val b = actionKey("🌐", special = true) { toggleLayout() }
+        // v0.9.7 UX: the language switch must be UNMISSABLE —
+        // full-size 20sp glyph on a regular special key face
+        // (same styling/contrast as its neighbours in every
+        // theme; the 0.9.3 17sp emoji read as dim decoration).
+        val b = actionKey("🌐", special = true, textSizeSp = 20f) { toggleLayout() }
         b.setOnLongClickListener {
             showPicker()
             true
@@ -505,10 +509,13 @@ class SedaTypeInputMethodService : InputMethodService() {
         root.addView(keyRow("؟!@#٪&*()_+-="))
         root.addView(keyRow(".,:;'\"/\\|~<>"))
         val back = rowLayout(BOTTOM_ROW_HEIGHT_DP)
-        back.addView(actionKey("ابج", special = true) { showView(layoutPanel()) }, weight = 1.2f)
-        back.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 3.0f)
+        back.addView(actionKey("ابج", special = true) { showView(layoutPanel()) }, weight = 1.1f)
+        back.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 2.6f)
+        // v0.9.7 UX: 🌐 here too, immediately left of the space
+        // bar — FA↔EN hopping must work from every panel.
+        back.addView(globeKey(), weight = 0.9f)
         val del = backspaceKey(special = true)
-        back.addView(del, weight = 1.1f)
+        back.addView(del, weight = 1.0f)
         // v0.9.3 Enter audit: this panel had NO Enter key at all —
         // the user had to leave the panel to send. Same blue
         // rounded-rect enter as the text panels.
@@ -550,17 +557,21 @@ class SedaTypeInputMethodService : InputMethodService() {
             }
         }
 
-        // Bottom row (one_ui_2, RTL add order — the enter ends up
-        // at the visual left): [،] [🌐] [space «فارسی»] [نیم‌فاصله]
+        // Bottom row (RTL add order — the enter ends up at the
+        // visual left): [،] [نیم‌فاصله] [space «فارسی»] [🌐]
         // [.] [blue rounded-rect enter]. There is no ؟۱۲۳ key in
         // this design: the symbols panel opens by LONG-PRESSING [.]
         val util = rowLayout(BOTTOM_ROW_HEIGHT_DP)
         util.addView(textKey(PersianKeyboardLayout.COMMA), weight = 0.9f)
-        util.addView(globeKey(), weight = 0.9f)
-        util.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 3.6f)
         util.addView(actionKey("نیم‌فاصله", smallLabel = true, special = true) {
             commit(PersianKeyboardLayout.ZWNJ)
         }, weight = 1f)
+        util.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 3.6f)
+        // v0.9.7 UX: 🌐 sits IMMEDIATELY LEFT of the space bar
+        // (visual order in this RTL row, right→left: ، /
+        // نیم‌فاصله / space«فارسی» / 🌐 / . / ↵) — the first
+        // place the eye lands when hunting for the language key.
+        util.addView(globeKey(), weight = 0.9f)
         val period = textKey(PersianKeyboardLayout.PERIOD)
         period.setOnLongClickListener {
             showView(symbolsPanel())
@@ -617,7 +628,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_LTR
             setBackgroundColor(palette.background)
-            setPadding(dp(4), dp(4), dp(4), 0)
+            setPadding(dp(3), dp(3), dp(3), 0)
         }
         val toolbar = rowLayout(TOOLBAR_HEIGHT_DP, rtl = false)
         toolbar.addView(iconKey("🎤") { openVoicePanel(en = true) }, weight = 1f)
@@ -1439,11 +1450,10 @@ class SedaTypeInputMethodService : InputMethodService() {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
             setBackgroundColor(bg)
-            // v0.9.1 uniform-4dp grid: 4dp frame on top/sides, and
-            // every row's own 4dp bottom margin supplies the gaps
-            // between rows AND the bottom edge — so all vertical
-            // and horizontal gaps are exactly 4dp everywhere.
-            setPadding(dp(4), dp(4), dp(4), 0)
+            // Uniform grid (v0.9.1; v0.9.7: tightened to 3dp for
+            // the height budget): 3dp frame on top/sides, and every
+            // row's own 3dp bottom margin supplies the gaps.
+            setPadding(dp(3), dp(3), dp(3), 0)
         }
 
     private fun rowLayout(heightDp: Int = KEY_HEIGHT_DP, rtl: Boolean = true): LinearLayout =
@@ -1452,7 +1462,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             layoutDirection = if (rtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(heightDp)
-            ).apply { bottomMargin = dp(4) }
+            ).apply { bottomMargin = dp(3) }
         }
 
     private fun textKey(label: String): Button =
@@ -1691,10 +1701,16 @@ class SedaTypeInputMethodService : InputMethodService() {
         // 44dp, digit row 36dp, bottom/utility rows 48dp, toolbar
         // 48dp (full 48dp touch targets), 4dp gaps everywhere,
         // 10dp key radius, one elevation for all keys.
-        const val KEY_HEIGHT_DP = 44
-        const val NUMBER_ROW_HEIGHT_DP = 36
-        const val TOOLBAR_HEIGHT_DP = 48
-        const val BOTTOM_ROW_HEIGHT_DP = 48
+        // v0.9.7 P0 height budget: the v0.9.6 stack (48 toolbar +
+        // 36 digits + 4×44 letters + 48 bottom + 4dp gaps = 340dp)
+        // exceeded the IME window on the user's Redmi/HyperOS and
+        // the WHOLE BOTTOM ROW was clipped out of view — no space,
+        // no 🌐, no Enter. New stack: 40 + 32 + 4×40 + 44 = 276dp
+        // of rows + 7×3dp gaps + 3dp top padding = 300dp total.
+        const val KEY_HEIGHT_DP = 40
+        const val NUMBER_ROW_HEIGHT_DP = 32
+        const val TOOLBAR_HEIGHT_DP = 40
+        const val BOTTOM_ROW_HEIGHT_DP = 44
         const val DIGIT_TEXT_SIZE_SP = 15f
         const val TOOLBAR_ICON_SIZE_SP = 20f
         const val EMOJI_TEXT_SIZE_SP = 20f
