@@ -6,17 +6,21 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.inputmethodservice.InputMethodService
 import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.PopupWindow
 import android.widget.TextView
 import android.widget.Toast
 import ir.tipstopnetwork.sedatype.MainActivity
@@ -67,6 +71,20 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     private var engine: ModeSpeechEngine? = null
     private lateinit var palette: GboardPalette
+
+    // v0.9.7: the theme actually baked into the cached panels.
+    // Settings changes are picked up in onStartInputView by
+    // comparing against KbSettings — panels rebuild only then.
+    private var appliedTheme: KeyboardTheme? = null
+
+    // v0.9.7 key popup preview (Gboard-style): ONE shared
+    // PopupWindow + label, reused for every character key.
+    private var keyPopup: PopupWindow? = null
+    private var keyPopupLabel: TextView? = null
+    private val popupDismiss = Runnable { dismissKeyPopup() }
+
+    // v0.9.7 mic glow pulse while listening (voice panel).
+    private var micPulse: android.animation.ValueAnimator? = null
 
     // Cached panels — built once per input-view creation.
     private var textKeyboardView: View? = null
@@ -220,13 +238,42 @@ class SedaTypeInputMethodService : InputMethodService() {
             if (on) "keepScreenOn: set (voice panel)" else "keepScreenOn: cleared")
     }
 
+    /** v0.9.7: palette comes from the user's chosen theme (default «روشن»). */
+    private fun paletteFor(theme: KeyboardTheme): GboardPalette = when (theme) {
+        KeyboardTheme.LIGHT -> GboardPalette.Light
+        KeyboardTheme.AMOLED -> GboardPalette.Amoled
+        KeyboardTheme.AURORA -> GboardPalette.Aurora
+    }
+
+    /** Drops every cached panel so the next build uses the current palette. */
+    private fun resetPanels() {
+        stopMicPulse()
+        dismissKeyPopup()
+        textKeyboardView = null
+        enKeyboardView = null
+        voicePanelView = null
+        emojiPanelView = null
+        symbolsPanelView = null
+        enterButtons.clear()
+        enLetterButtons.clear()
+        enShiftButton = null
+        voiceStatus = null
+        voiceMicButton = null
+        waveformView = null
+        lastAppliedPartial = ""
+        awaitingFreshBaseline = false
+        shownView = null
+        updateKeepScreenOn(false)
+    }
+
     override fun onCreate() {
         super.onCreate()
         // Initialize the palette HERE, not only in onCreateInputView:
         // palette is lateinit, and if any view callback ever ran
         // before onCreateInputView the IME died with
         // UninitializedPropertyAccessException (v0.5 audit).
-        palette = if (isNightMode()) GboardPalette.Dark else GboardPalette.Light
+        appliedTheme = KbSettings.getTheme(this)
+        palette = paletteFor(appliedTheme!!)
         engine = ModeSpeechEngine(this)
         // v0.7 forensics: record why the PREVIOUS process died
         // (crash / low-memory / ANR…) and mark this process's birth.
@@ -236,6 +283,8 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     override fun onDestroy() {
         ErrLog.log(this, "ime", "onDestroy")
+        stopMicPulse()
+        dismissKeyPopup()
         updateKeepScreenOn(false)
         backspaceRepeater.stop()
         voiceDeleteRepeater.stop()
@@ -248,19 +297,9 @@ class SedaTypeInputMethodService : InputMethodService() {
         // NEVER throw (v0.5): any failure falls back to a minimal
         // plain keyboard so the user is never left with a dead IME.
         return try {
-            palette = if (isNightMode()) GboardPalette.Dark else GboardPalette.Light
-            textKeyboardView = null
-            enKeyboardView = null
-            voicePanelView = null
-            emojiPanelView = null
-            symbolsPanelView = null
-            enterButtons.clear()
-            enLetterButtons.clear()
-            enShiftButton = null
-            lastAppliedPartial = ""
-            awaitingFreshBaseline = false
-            shownView = null
-            updateKeepScreenOn(false)
+            appliedTheme = KbSettings.getTheme(this)
+            palette = paletteFor(appliedTheme!!)
+            resetPanels()
             textKeyboard().also { shownView = it }
         } catch (e: Throwable) {
             ErrLog.log(this, "ime", "onCreateInputView fallback: $e")
@@ -272,6 +311,14 @@ class SedaTypeInputMethodService : InputMethodService() {
         super.onStartInputView(info, restarting)
         bsLogCount = 0 // v0.9.2: ⌫ sampling budget is per input session
         try {
+            // v0.9.7: a theme change in Settings rebuilds the
+            // panels once, here — never mid-session.
+            val wanted = KbSettings.getTheme(this)
+            if (wanted != appliedTheme) {
+                appliedTheme = wanted
+                palette = paletteFor(wanted)
+                resetPanels()
+            }
             // The keyboard ALWAYS opens in text mode — never the voice panel.
             if (voiceListening) engine?.stopListening()
             voiceListening = false
@@ -295,6 +342,8 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        stopMicPulse()
+        dismissKeyPopup()
         updateKeepScreenOn(false)
         backspaceRepeater.stop()
         voiceDeleteRepeater.stop()
@@ -528,8 +577,11 @@ class SedaTypeInputMethodService : InputMethodService() {
             minHeight = 0; minimumHeight = 0; minWidth = 0; minimumWidth = 0
             stateListAnimator = null
             elevation = dp(1).toFloat()
-            background = keyBackground(palette.accent)
-            setOnClickListener { sendEnter() }
+            background = accentFace()
+            setOnClickListener { v ->
+                keyHaptic(v)
+                sendEnter()
+            }
         }
         enterButtons.add(enter)
         return enter
@@ -586,7 +638,7 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     private fun enLetterKey(ch: Char): Button {
-        val b = keyButton(ch.toString(), smallLabel = false) { commitEnLetter(ch) }
+        val b = keyButton(ch.toString(), smallLabel = false, popup = true) { commitEnLetter(ch) }
         enLetterButtons.add(b to ch)
         return b
     }
@@ -654,7 +706,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         val digits = if (latin) LATIN_DIGITS else PersianKeyboardLayout.NUMBER_ROW
         for (ch in digits) {
             row.addView(
-                keyButton(ch.toString(), smallLabel = false, textSizeSp = DIGIT_TEXT_SIZE_SP) {
+                keyButton(ch.toString(), smallLabel = false, textSizeSp = DIGIT_TEXT_SIZE_SP, popup = true) {
                     commit(ch.toString())
                 },
                 weight = 1f
@@ -719,7 +771,10 @@ class SedaTypeInputMethodService : InputMethodService() {
         voiceStatus = status
         root.addView(status)
 
-        val wave = WaveformView(this, palette.accent)
+        val wave = WaveformView(
+            this,
+            if (palette.accentEnd != palette.accent) palette.accentEnd else palette.accent
+        )
         waveformView = wave
         root.addView(wave, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(32)
@@ -730,11 +785,11 @@ class SedaTypeInputMethodService : InputMethodService() {
             textSize = 38f
             setTextColor(Color.WHITE)
             stateListAnimator = null
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(palette.accent)
+            background = accentFace(oval = true)
+            setOnClickListener { v ->
+                keyHaptic(v)
+                onVoiceMicPressed()
             }
-            setOnClickListener { onVoiceMicPressed() }
         }
         voiceMicButton = mic
         root.addView(mic, LinearLayout.LayoutParams(dp(96), dp(96)).apply {
@@ -887,6 +942,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         lastAppliedPartial = ""
         awaitingFreshBaseline = false
         voiceListening = false
+        stopMicPulse()
         waveformView?.listening = false
         acceptingResults = false
         voiceGeneration++ // invalidate any stragglers from this session
@@ -914,6 +970,7 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     private fun handleError(message: String) {
+        stopMicPulse()
         waveformView?.listening = false
         if (!acceptingResults) return // stale callback
         acceptingResults = false
@@ -949,6 +1006,7 @@ class SedaTypeInputMethodService : InputMethodService() {
      */
     private fun landInterrupted() {
         voiceListening = false
+        stopMicPulse()
         waveformView?.listening = false
         acceptingResults = false
         voiceGeneration++
@@ -967,6 +1025,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             voiceListening = true
             polishApplied = false
             waveformView?.listening = true
+            startMicPulse()
             voiceStatus?.text = "در حال گوش‌دادن…"
             voiceMicButton?.text = "⏹"
             return
@@ -998,6 +1057,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             stopRequested = true
             acceptingResults = true // the pending final is still ours
             engine?.stopListening()
+            stopMicPulse()
             waveformView?.listening = false
             voiceStatus?.text = "در حال پردازش…"
             val gen = voiceGeneration
@@ -1315,7 +1375,8 @@ class SedaTypeInputMethodService : InputMethodService() {
             ).apply { bottomMargin = dp(4) }
         }
 
-    private fun textKey(label: String): Button = keyButton(label, smallLabel = false) { commit(label) }
+    private fun textKey(label: String): Button =
+        keyButton(label, smallLabel = false, popup = true) { commit(label) }
 
     private fun iconKey(label: String, onClick: () -> Unit): Button =
         keyButton(
@@ -1351,11 +1412,130 @@ class SedaTypeInputMethodService : InputMethodService() {
         return b
     }
 
-    /** Borderless One UI key face: flat color, 10dp corners, NO stroke (v0.6). */
-    private fun keyBackground(color: Int): GradientDrawable = GradientDrawable().apply {
+    /**
+     * One key face (v0.6; v0.9.7 polish): flat color, 10dp
+     * corners, plus a PRESSED state that shifts the colour —
+     * darker on light faces, lighter on dark ones — so every tap
+     * is visible. Aurora keys also carry the subtle 1dp glowing
+     * brand-blue stroke (palette.stroke; transparent elsewhere).
+     */
+    private fun keyFace(color: Int): GradientDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
         cornerRadius = dp(10).toFloat()
         setColor(color)
+        if (palette.stroke != Color.TRANSPARENT) setStroke(dp(1), palette.stroke)
+    }
+
+    private fun shifted(color: Int): Int {
+        val r = Color.red(color); val g = Color.green(color); val b = Color.blue(color)
+        val lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+        val f = if (lum > 0.55) 0.88f else 1.18f // darken light faces, lighten dark ones
+        return Color.rgb(
+            (r * f).toInt().coerceIn(0, 255),
+            (g * f).toInt().coerceIn(0, 255),
+            (b * f).toInt().coerceIn(0, 255)
+        )
+    }
+
+    private fun keyBackground(color: Int): StateListDrawable = StateListDrawable().apply {
+        addState(intArrayOf(android.R.attr.state_pressed), keyFace(shifted(color)))
+        addState(intArrayOf(), keyFace(color))
+    }
+
+    /** Accent face for Enter / mic: gradient when the theme defines one (Aurora), else flat accent. */
+    private fun accentFace(oval: Boolean = false): StateListDrawable {
+        fun face(shift: Boolean): GradientDrawable = GradientDrawable().apply {
+            shape = if (oval) GradientDrawable.OVAL else GradientDrawable.RECTANGLE
+            if (!oval) cornerRadius = dp(10).toFloat()
+            if (palette.accentEnd != palette.accent) {
+                orientation = GradientDrawable.Orientation.LEFT_RIGHT
+                colors = intArrayOf(
+                    if (shift) shifted(palette.accent) else palette.accent,
+                    if (shift) shifted(palette.accentEnd) else palette.accentEnd
+                )
+            } else {
+                setColor(if (shift) shifted(palette.accent) else palette.accent)
+            }
+            if (!oval && palette.stroke != Color.TRANSPARENT) setStroke(dp(1), palette.stroke)
+        }
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), face(true))
+            addState(intArrayOf(), face(false))
+        }
+    }
+
+    /** v0.9.7: one soft tick per key press, honouring the Settings toggle + system haptics. */
+    private fun keyHaptic(v: View) {
+        if (!KbSettings.isHapticsEnabled(this)) return
+        runCatching {
+            v.performHapticFeedback(
+                HapticFeedbackConstants.KEYBOARD_TAP,
+                HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING
+            )
+        }
+    }
+
+    // ------------------------------------------------ key popup preview (v0.9.7)
+
+    private fun showKeyPopup(anchor: Button) {
+        val ch = anchor.text?.toString().orEmpty()
+        if (ch.isEmpty()) return
+        runCatching {
+            val label = keyPopupLabel ?: TextView(this).apply {
+                gravity = Gravity.CENTER
+                textSize = 22f
+                includeFontPadding = false
+                setPadding(dp(4), dp(2), dp(4), dp(6))
+            }.also { keyPopupLabel = it }
+            label.text = ch
+            label.setTextColor(palette.onSurface)
+            label.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(palette.key)
+                setStroke(dp(1), if (palette.stroke != Color.TRANSPARENT)
+                    palette.stroke else Color.parseColor("#33000000"))
+            }
+            val w = maxOf(anchor.width, dp(40))
+            val h = maxOf(anchor.height, dp(44))
+            val popup = keyPopup ?: PopupWindow(label, w, h).also { keyPopup = it }
+            popup.width = w; popup.height = h
+            popup.isClippingEnabled = false
+            mainHandler.removeCallbacks(popupDismiss)
+            if (popup.isShowing) popup.dismiss()
+            popup.showAsDropDown(anchor, (anchor.width - w) / 2, -(anchor.height + h + dp(2)))
+            mainHandler.postDelayed(popupDismiss, 110)
+        }
+    }
+
+    private fun dismissKeyPopup() {
+        runCatching { if (keyPopup?.isShowing == true) keyPopup?.dismiss() }
+    }
+
+    // ------------------------------------------------ mic glow pulse (v0.9.7)
+
+    private fun startMicPulse() {
+        val mic = voiceMicButton ?: return
+        stopMicPulse()
+        micPulse = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 950
+            repeatMode = android.animation.ValueAnimator.REVERSE
+            repeatCount = android.animation.ValueAnimator.INFINITE
+            interpolator = android.view.animation.AccelerateDecelerateInterpolator()
+            addUpdateListener { anim ->
+                val t = anim.animatedValue as Float
+                mic.scaleX = 1f + 0.05f * t
+                mic.scaleY = 1f + 0.05f * t
+                mic.alpha = 0.92f + 0.08f * t
+            }
+            start()
+        }
+    }
+
+    private fun stopMicPulse() {
+        micPulse?.cancel()
+        micPulse = null
+        voiceMicButton?.let { it.scaleX = 1f; it.scaleY = 1f; it.alpha = 1f }
     }
 
     private fun keyButton(
@@ -1366,6 +1546,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         flat: Boolean = false,
         alt: Boolean = false,
         textSizeSp: Float? = null,
+        popup: Boolean = false,
         onClick: () -> Unit
     ): Button = Button(this).apply {
         text = label
@@ -1394,13 +1575,25 @@ class SedaTypeInputMethodService : InputMethodService() {
             }
         )
         background = when {
-            accent -> keyBackground(palette.accent)
+            accent -> accentFace()
             flat -> null // toolbar icons sit directly on the surface
             alt -> keyBackground(palette.altKey)
             special -> keyBackground(palette.specialKey)
             else -> keyBackground(palette.key)
         }
-        setOnClickListener { onClick() }
+        setOnClickListener { v ->
+            keyHaptic(v)
+            onClick()
+        }
+        // v0.9.7 popup preview: character keys only, shown on
+        // ACTION_DOWN and dismissed ~110 ms later. Returning
+        // false keeps the normal click flow untouched.
+        if (popup) {
+            setOnTouchListener { v, ev ->
+                if (ev.action == MotionEvent.ACTION_DOWN) showKeyPopup(v as Button)
+                false
+            }
+        }
     }
 
     /** Adds a view to a row with a weight; row height comes from the row itself. */
@@ -1449,9 +1642,14 @@ private data class GboardPalette(
     val altKey: Int,
     val onSurface: Int,
     val statusText: Int,
-    val accent: Int
+    val accent: Int,
+    // v0.9.7: key stroke (TRANSPARENT = borderless) and the
+    // accent gradient's end colour (== accent = flat accent).
+    val stroke: Int = Color.TRANSPARENT,
+    val accentEnd: Int = accent
 ) {
     companion object {
+        /** «روشن» — Samsung light (one_ui_2), refined. */
         val Light = GboardPalette(
             background = Color.parseColor("#F3F3F3"),
             key = Color.parseColor("#FFFFFF"),
@@ -1473,6 +1671,36 @@ private data class GboardPalette(
             onSurface = Color.parseColor("#F1F1F1"),
             statusText = Color.parseColor("#BFC7D4"),
             accent = Color.parseColor("#2196F3")
+        )
+        /** «تیره AMOLED» — true-black board, dark keys (v0.9.7). */
+        val Amoled = GboardPalette(
+            background = Color.parseColor("#000000"),
+            key = Color.parseColor("#1C1C1E"),
+            keyBorder = Color.TRANSPARENT,
+            specialKey = Color.parseColor("#1C1C1E"),
+            altBackground = Color.parseColor("#000000"),
+            altKey = Color.parseColor("#26262A"),
+            onSurface = Color.parseColor("#FFFFFF"),
+            statusText = Color.parseColor("#A7ADB5"),
+            accent = Color.parseColor("#2196F3")
+        )
+        /**
+         * «شفق قطبی» Aurora (v0.9.7) — TipsTopNetwork brand:
+         * deep-navy board #06122F, glass-navy keys with a subtle
+         * glowing brand-blue stroke, blue→cyan gradient accent.
+         */
+        val Aurora = GboardPalette(
+            background = Color.parseColor("#06122F"),
+            key = Color.parseColor("#12275A"),
+            keyBorder = Color.TRANSPARENT,
+            specialKey = Color.parseColor("#0D1E47"),
+            altBackground = Color.parseColor("#081A3D"),
+            altKey = Color.parseColor("#12275A"),
+            onSurface = Color.parseColor("#FFFFFF"),
+            statusText = Color.parseColor("#A9C6E8"),
+            accent = Color.parseColor("#2196F3"),
+            stroke = Color.parseColor("#462196F3"),
+            accentEnd = Color.parseColor("#00DAF3")
         )
     }
 }
