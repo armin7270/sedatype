@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * recognizer-specific open/feed/finish/close steps, all on the
  * engine's single worker thread.
  */
-abstract class StreamingSpeechEngine(context: Context) : SpeechEngine {
+abstract class StreamingSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
 
     protected val appContext: Context = context.applicationContext
     private val worker = Executors.newSingleThreadExecutor { r ->
@@ -49,6 +49,13 @@ abstract class StreamingSpeechEngine(context: Context) : SpeechEngine {
     @Volatile protected var listener: SpeechEngine.Listener? = null
     private val listening = AtomicBoolean(false)
     private val audioEffects = ArrayList<android.media.audiofx.AudioEffect>(3)
+    // v0.9.3 re-baseline request (see SegmentRestartable): set from
+    // any thread, consumed by the record loop on the worker.
+    private val rebaselineRequested = AtomicBoolean(false)
+
+    override fun restartSegment() {
+        if (listening.get()) rebaselineRequested.set(true)
+    }
 
     /** Human tag for ErrLog lines (pack id). */
     protected abstract fun sessionTag(): String
@@ -76,8 +83,18 @@ abstract class StreamingSpeechEngine(context: Context) : SpeechEngine {
      */
     protected abstract fun closeSession()
 
-    override fun startListening(listener: SpeechEngine.Listener) {
+    /**
+     * v0.9.3: throw away the current segment (live hypothesis AND
+     * any segments committed inside this session) and start a fresh
+     * one, keeping the recorder and recognizer model alive. Worker
+     * thread. The discarded text is gone for good — that is the
+     * point: it can never be re-emitted by a later partial.
+     */
+    protected abstract fun recycleSession()
+
+    override fun startListening(listener: SpeechEngine.Listener, english: Boolean) {
         this.listener = listener
+        rebaselineRequested.set(false)
         val err = readyCheck()
         if (err != null) {
             state = SpeechEngine.State.ERROR
@@ -154,6 +171,16 @@ abstract class StreamingSpeechEngine(context: Context) : SpeechEngine {
             val deadlineMs = SystemClock.elapsedRealtime() + 5 * 60_000L
             while (listening.get()) {
                 if (SystemClock.elapsedRealtime() >= deadlineMs) break
+                // v0.9.3 re-baseline: the user edited the composing
+                // text mid-dictation. Recycle the recognizer stream
+                // and reset the display bookkeeping; the forced
+                // empty partial marks the fresh baseline.
+                if (rebaselineRequested.getAndSet(false)) {
+                    runCatching { recycleSession() }
+                    lastSent = ""
+                    lastSentAt = SystemClock.elapsedRealtime()
+                    listener?.onPartialResult("")
+                }
                 val read = rec.read(shortBuf, 0, shortBuf.size)
                 if (read > 0) {
                     for (i in 0 until read) floatBuf[i] = shortBuf[i] / 32768.0f
@@ -328,6 +355,14 @@ class StreamingSherpaEngine(context: Context, private val packId: String) :
         PackTranscribers.closePack(packId)
     }
 
+    override fun recycleSession() {
+        // The live stream's hypothesis dies with the stream, and
+        // this session's committed segments are forgotten.
+        runCatching { stream?.release() }
+        stream = recognizer?.createStream()
+        committed.setLength(0)
+    }
+
     private fun appendSegment(text: String) {
         if (committed.isNotEmpty() && !committed.endsWith(" ")) committed.append(' ')
         committed.append(text)
@@ -409,6 +444,14 @@ class StreamingVoskEngine(context: Context) : StreamingSpeechEngine(context) {
         runCatching { recognizer?.close() }
         recognizer = null
         PackTranscribers.closePack(Packs.ID_VOSK)
+    }
+
+    override fun recycleSession() {
+        runCatching { recognizer?.close() }
+        recognizer = null
+        val model = PackTranscribers.voskModel(appContext)
+        if (model != null) recognizer = org.vosk.Recognizer(model, 16000.0f)
+        committed.setLength(0)
     }
 
     private fun appendSegment(text: String) {
