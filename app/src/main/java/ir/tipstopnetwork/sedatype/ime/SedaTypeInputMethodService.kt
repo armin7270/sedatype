@@ -10,6 +10,7 @@ import android.graphics.drawable.StateListDrawable
 import android.inputmethodservice.InputMethodService
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -211,29 +212,19 @@ class SedaTypeInputMethodService : InputMethodService() {
     // explicit request). One shared controller for the ⌫ keys.
     private val backspaceRepeater = BackspaceRepeater(
         mainHandler,
-        onDeleteChar = { deleteOneChar() },
-        onDeleteWord = { deletePrevWord() },
+        onDeleteChar = { deleteOneChar("repeater") },
+        onDeleteWord = { deletePrevWord("repeater") },
         log = { bsLog("⌫", "⌫ $it") }
     )
 
-    // The voice panel's word-delete control: EVERY stage deletes
-    // exactly one word of the session's dictated text (tap = last
-    // word, hold = word after word, never text from before the
-    // panel opened). v0.9.2: it no longer reuses the main key's
-    // 55 ms char-stage tick — at that rate a slightly long press
-    // ate two words and a 1 s hold ate a sentence. Its repeats
-    // are deliberately gentle: first repeat at 450 ms, then one
-    // word every 250 ms in both stages.
-    private val voiceDeleteRepeater = BackspaceRepeater(
-        mainHandler,
-        onDeleteChar = { deleteSessionWord() },
-        onDeleteWord = { deleteSessionWord() },
-        initialDelayMs = 450L,
-        charTickMs = 250L,
-        wordStageMs = 450L,
-        wordTickMs = 250L,
-        log = { bsLog("voice-del", "voice-del $it") }
-    )
+    // v0.9.12: the voice panel's word-delete control no longer has
+    // a repeater at all — it is strictly TAP-ONLY (one tap = exactly
+    // one session word, wired as a plain click listener in
+    // buildVoicePanel). Even the gentle 450/250 ms repeat could eat
+    // a second word on a slightly long press while recording, and
+    // having a touch repeater AND a click listener on the same
+    // button was exactly the two-mechanism setup the user felt as
+    // «دوتا دوتا پاک می‌کنه».
 
     // The view most recently handed to setInputView (v0.7). Tracked
     // so onStartInputView can skip a redundant re-attach when the
@@ -267,6 +258,15 @@ class SedaTypeInputMethodService : InputMethodService() {
     private val designBottomPadding = mutableMapOf<View, Int>()
     private var lastNavBottomPx = -1
     private var navInsetsLogged = false
+    // v0.9.12: last REAL insets bottom actually delivered to any
+    // panel (-1 = the listener never fired on this device — the
+    // 0.9.11 log had no navBottom line at all on HyperOS, which is
+    // why the padding no longer depends on insets alone).
+    private var lastInsetsBottomPx = -1
+    // v0.9.12 ⌫ dedupe guard state (see bkspGuard).
+    private var lastBkspAtMs = 0L
+    private var lastBkspPath = ""
+    private var bkspDedupeLogged = false
     private fun updateKeepScreenOn(on: Boolean) {
         if (keepScreenOn == on) return // act + log on transitions only
         keepScreenOn = on
@@ -330,7 +330,6 @@ class SedaTypeInputMethodService : InputMethodService() {
         dismissKeyPopup()
         updateKeepScreenOn(false)
         backspaceRepeater.stop()
-        voiceDeleteRepeater.stop()
         engine?.release()
         engine = null
         super.onDestroy()
@@ -383,6 +382,16 @@ class SedaTypeInputMethodService : InputMethodService() {
             // once-per-start log line) for this input session.
             navInsetsLogged = false
             runCatching { ViewCompat.requestApplyInsets(tk) }
+            // v0.9.12: ground truth for the bottom-row diagnosis —
+            // the shown root's measured height, the system nav
+            // dimen actually applied proactively, and the last
+            // real insets bottom (-1 = listener never fired).
+            ErrLog.log(
+                this, "ime",
+                "wininfo: rootH=${tk.height} " +
+                    "navDimen=${systemNavBarHeightPx()} " +
+                    "insetsBottom=$lastInsetsBottomPx"
+            )
             updateEnterLabel(info)
         } catch (e: Throwable) {
             ErrLog.log(this, "ime", "onStartInputView fallback: $e")
@@ -395,7 +404,6 @@ class SedaTypeInputMethodService : InputMethodService() {
         dismissKeyPopup()
         updateKeepScreenOn(false)
         backspaceRepeater.stop()
-        voiceDeleteRepeater.stop()
         if (voiceListening) engine?.stopListening()
         voiceListening = false
         stopRequested = false
@@ -564,7 +572,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         // v0.9.3 Enter audit: this panel had NO Enter key at all —
         // the user had to leave the panel to send. Same blue
         // rounded-rect enter as the text panels.
-        back.addView(enterKey(), weight = 1.2f)
+        back.addView(enterKey("symbols"), weight = 1.2f)
         root.addView(back)
         return root
     }
@@ -609,7 +617,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         // below is the reverse of the screen order (first added
         // = visual right = the round blue enter).
         val util = rowLayout(1.05f)
-        util.addView(enterKey(), weight = 1.2f)
+        util.addView(enterKey("letters"), weight = 1.2f)
         val period = textKey(PersianKeyboardLayout.PERIOD)
         period.setOnLongClickListener {
             showView(symbolsPanel())
@@ -637,7 +645,7 @@ class SedaTypeInputMethodService : InputMethodService() {
      * built enter registers in [enterButtons] so the smart
      * SEND/SEARCH label reaches whichever panel is showing.
      */
-    private fun enterKey(): Button {
+    private fun enterKey(panel: String = "letters"): Button {
         val enter = Button(this).apply {
             text = "↵"
             // v0.9.3: 22sp — the bare arrow must read instantly as
@@ -653,7 +661,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             background = accentFace(pill = true)
             setOnClickListener { v ->
                 keyHaptic(v)
-                sendEnter()
+                sendEnter(panel)
             }
         }
         enterButtons.add(enter)
@@ -715,7 +723,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         util.addView(globeKey(), weight = 0.9f)
         util.addView(actionKey(EN_SPACE_LABEL) { commit(" ") }, weight = 3.6f)
         util.addView(textKey(PersianKeyboardLayout.PERIOD), weight = 0.8f)
-        util.addView(enterKey(), weight = 1.2f)
+        util.addView(enterKey("letters"), weight = 1.2f)
         return root
     }
 
@@ -832,7 +840,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         }, weight = 3.2f)
         // v0.9.3 Enter audit: no Enter here either — add the same
         // blue enter so sending never requires leaving the panel.
-        back.addView(enterKey(), weight = 1.2f)
+        back.addView(enterKey("symbols"), weight = 1.2f)
         root.addView(back)
         return root
     }
@@ -843,9 +851,10 @@ class SedaTypeInputMethodService : InputMethodService() {
         // one_ui_5 layout, v0.9.1 single-action: status text on
         // top, waveform bars, ONE blue mic circle (tap = listen,
         // tap again = stop + commit + back to the text keyboard),
-        // and ONE small «⌫ پاک‌کردن» pill that deletes this
-        // session's dictated text WORD BY WORD. No «ارسال», no
-        // «بازگشت».
+        // and a bottom row with the small «⌫ پاک‌کردن» pill
+        // (session text, word by word). v0.9.12 adds the blue «↵»
+        // send pill next to it (enter-finalize) — still no
+        // separate «بازگشت».
         //
         // v0.9.11 deformation fix: the AREAS stay weight-flexible
         // (status 0.85 / wave 0.5 / mic 1.6 / bottom 1.0 share the
@@ -856,6 +865,15 @@ class SedaTypeInputMethodService : InputMethodService() {
         // ellipse and the delete key became a full-width slab.
         val root = keyboardRoot()
         root.setPadding(dp(12), dp(16), dp(12), dp(12))
+        // v0.9.12: this setPadding just overwrote the proactive
+        // nav padding keyboardRoot applied — restore it with this
+        // panel's own 12dp design floor, and record that floor so
+        // the insets listener (if it ever fires) uses it too.
+        designBottomPadding[root] = dp(12)
+        root.setPadding(
+            dp(12), dp(16), dp(12),
+            maxOf(systemNavBarHeightPx(), dp(12), dp(4))
+        )
 
         fun area(weight: Float): LinearLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -916,25 +934,33 @@ class SedaTypeInputMethodService : InputMethodService() {
             root.addView(a)
         }
 
-        // The single secondary control: a compact pill, centred
-        // horizontally — NOT full-bleed, NOT stretched. Tap =
-        // delete the session's last dictated word; hold = repeat
-        // word-by-word (staged repeater, attached below — it
-        // replaces the click listener by design).
+        // The bottom row (v0.9.12): TWO compact pills, centred —
+        // NOT full-bleed, NOT stretched. «⌫ پاک‌کردن» is strictly
+        // TAP-ONLY now: one tap = exactly one session word (the
+        // 0.9.11 build stacked a hold-repeater AND a click listener
+        // on this button). Next to it, the blue «↵» pill the user
+        // asked for («موقع ارسالم پردازش انجام نمیشه» — the voice
+        // panel had no send key at all): it runs the SAME
+        // enter-finalize path as every other panel's Enter, so the
+        // Shenava-processed final text is what gets sent.
         val del = actionKey("⌫ پاک‌کردن", special = true) {}
-        voiceDeleteRepeater.attachTo(del)
-        // v0.9.9 P0 insurance (the button was reported dead during
-        // recording): the repeater's touch listener consumes taps
-        // itself, so this click only ever fires if that touch
-        // stream is lost — either way exactly one delete happens.
-        // Press feedback comes from the key's StateListDrawable
-        // plus the repeater's isPressed handling.
         del.setOnClickListener { deleteSessionWord() }
         ErrLog.log(this, "voice-del", "voice-del armed")
         del.setPadding(dp(20), 0, dp(20), 0)
+        val bottomRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        bottomRow.addView(del, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)
+        ))
+        bottomRow.addView(enterKey("voice"), LinearLayout.LayoutParams(
+            dp(64), dp(44)
+        ).apply { marginStart = dp(10) })
         area(1.0f).also { a ->
-            a.addView(del, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)
+            a.addView(bottomRow, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
             ))
             root.addView(a)
         }
@@ -1498,9 +1524,34 @@ class SedaTypeInputMethodService : InputMethodService() {
         runCatching { currentInputConnection?.commitText(text, 1) }
     }
 
-    private fun sendBackspace() = deleteOneChar()
+    private fun sendBackspace() = deleteOneChar("click")
 
-    private fun deleteOneChar() {
+    /**
+     * v0.9.12 dedupe guard: a delete arriving <40 ms after the
+     * previous one FROM A DIFFERENT PATH is a duplicate mechanism
+     * firing (touch repeater + a stray click), not a fast user —
+     * the repeater's own ticks are ≥65 ms apart, and genuine taps
+     * are slower still. Skips are logged once per process so the
+     * diagnostics show the guard actually caught something.
+     */
+    private fun bkspGuard(path: String): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (path != lastBkspPath && lastBkspAtMs > 0 &&
+            now - lastBkspAtMs < 40
+        ) {
+            if (!bkspDedupeLogged) {
+                bkspDedupeLogged = true
+                ErrLog.log(this, "bksp", "bksp dedupe")
+            }
+            return false
+        }
+        lastBkspAtMs = now
+        lastBkspPath = path
+        return true
+    }
+
+    private fun deleteOneChar(path: String) {
+        if (!bkspGuard(path)) return
         runCatching {
             val ic = currentInputConnection ?: return
             val selected = ic.getSelectedText(0)
@@ -1519,7 +1570,8 @@ class SedaTypeInputMethodService : InputMethodService() {
      * parts in Persian (می‌رود is one word). A lone punctuation
      * char deletes as a single char.
      */
-    private fun deletePrevWord() {
+    private fun deletePrevWord(path: String) {
+        if (!bkspGuard(path)) return
         runCatching {
             val ic = currentInputConnection ?: return
             val selected = ic.getSelectedText(0)
@@ -1596,9 +1648,18 @@ class SedaTypeInputMethodService : InputMethodService() {
      * included) and only then sends — Armin should not have to
      * tap mic-stop and send as two separate steps.
      */
-    private fun sendEnter() {
+    private fun sendEnter(panel: String = "letters") {
+        // v0.9.12: EVERY Enter press is logged with its panel and
+        // whether a dictation session is live — the «موقع ارسالم
+        // پردازش انجام نمیشه» report was unverifiable without it.
+        val sessionActive = voiceListening || stopRequested
+        ErrLog.log(
+            this, "ime",
+            "enter: panel=$panel " +
+                "sessionActive=${if (sessionActive) 1 else 0}"
+        )
         if (enterFinalizePending) return // locked until finalise completes
-        if (voiceListening || stopRequested) {
+        if (sessionActive) {
             beginEnterFinalize()
             return
         }
@@ -1699,14 +1760,47 @@ class SedaTypeInputMethodService : InputMethodService() {
      * floor, alongside a 4dp minimum for inset-free setups.
      * The applied value is logged once per input start so the
      * diagnostics screen shows the device's real number.
+     *
+     * v0.9.12: the user's 0.9.11 diagnostics contained NO
+     * navBottom line at all — on his HyperOS build the listener
+     * apparently never fires for this IME. The padding therefore
+     * no longer depends on insets alone: the system
+     * navigation_bar_height dimen is applied PROACTIVELY at view
+     * creation, and the listener (when it does fire) can only
+     * raise the padding to the real inset. Ground truth is
+     * logged per input start as `wininfo:` in onStartInputView.
      */
+
+    /** System navigation-bar height from the android dimen (0 if absent). */
+    private fun systemNavBarHeightPx(): Int {
+        val id = resources.getIdentifier(
+            "navigation_bar_height", "dimen", "android"
+        )
+        return if (id > 0) {
+            runCatching { resources.getDimensionPixelSize(id) }
+                .getOrDefault(0)
+        } else 0
+    }
+
     private fun installNavInsetsPadding(root: View) {
+        // Proactive (v0.9.12): apply the dimen-based padding NOW,
+        // at view creation — do not wait for an insets dispatch
+        // that may never come.
+        val design = designBottomPadding.getOrPut(root) { root.paddingBottom }
+        val proactive = maxOf(systemNavBarHeightPx(), design, dp(4))
+        if (root.paddingBottom != proactive) {
+            root.setPadding(
+                root.paddingLeft, root.paddingTop, root.paddingRight,
+                proactive
+            )
+        }
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
-            val design = designBottomPadding.getOrPut(v) { v.paddingBottom }
+            val d = designBottomPadding.getOrPut(v) { v.paddingBottom }
             val navBottom = insets.getInsets(
                 WindowInsetsCompat.Type.navigationBars()
             ).bottom
-            val target = maxOf(navBottom, design, dp(4))
+            lastInsetsBottomPx = navBottom
+            val target = maxOf(navBottom, systemNavBarHeightPx(), d, dp(4))
             if (v.paddingBottom != target) {
                 v.setPadding(v.paddingLeft, v.paddingTop, v.paddingRight, target)
             }
