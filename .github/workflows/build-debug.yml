@@ -177,5 +177,5 @@ jobs:
               --notes "SedaType — latest signed build"
           gh release edit latest \
             --title "SedaType — Latest" \
-            --notes "SedaType v0.9.1 — keyboard visual polish (clean digit row, even toolbar, balanced bottom row); same features as v0.9.0" || true
+            --notes "SedaType v0.9.3 — fix: text deleted during dictation no longer comes back (edit = segment boundary); English (QWERTY) layout added (tap 🌐 to switch, long-press for IME picker); dictation follows the layout language (tinyasr/online); Enter key now present on every panel (symbols/emoji included) with a verified action chain" || true
           gh release upload latest app-debug.apk version.json --clobber
