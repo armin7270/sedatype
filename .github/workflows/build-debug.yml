@@ -177,5 +177,5 @@ jobs:
               --notes "SedaType — latest signed build"
           gh release edit latest \
             --title "SedaType — Latest" \
-            --notes "SedaType v0.9.3 — fix: text deleted during dictation no longer comes back (edit = segment boundary); English (QWERTY) layout added (tap 🌐 to switch, long-press for IME picker); dictation follows the layout language (tinyasr/online); Enter key now present on every panel (symbols/emoji included) with a verified action chain" || true
+            --notes "SedaType v0.9.4 — Shenava-Koochik is now the recommended default offline pack (one-tap download card on Home, auto-activates unless you picked a pack yourself); stronger deterministic ZWNJ/orthography rules (می‌روم، کتاب‌ها، بزرگ‌تر، بی‌نظیر + corrections dictionary); downloads now prefer the hf-mirror.com host for much faster downloads from Iran" || true
           gh release upload latest app-debug.apk version.json --clobber
