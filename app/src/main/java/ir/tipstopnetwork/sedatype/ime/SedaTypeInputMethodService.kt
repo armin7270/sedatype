@@ -852,12 +852,15 @@ class SedaTypeInputMethodService : InputMethodService() {
             }
         }
 
-        // Bottom row, v0.9.11: mirror Gboard's neat utility row
-        // (the user's own reference screenshot). On screen,
-        // left→right: [؟۱۲۳] [😊] [🌐] [space «فارسی»] [.]
-        // [blue ROUND enter]. This row is RTL, so the ADD order
-        // below is the reverse of the screen order (first added
-        // = visual right = the round blue enter).
+        // Bottom row, v0.9.22: TRUE-RTL Samsung layout — control
+        // keys on the LEFT (user-confirmed: پاک‌کردن، تغییر زبان،
+        // اعداد و استیکرها سمت چپ). On screen, left→right:
+        // [blue ↵] [؟۱۲۳] [😊] [🌐] [space «فارسی»] [.].
+        // This row is RTL, so the ADD order below is the reverse
+        // of the screen order (first added = visual right = the
+        // period; last added = visual left = the blue enter).
+        // The letter rows are true-RTL too: row 3's ⌫ is added
+        // last, so it sits at the LEFT end of the row.
         //
         // v0.9.14 (FIX C): the row is actually ATTACHED to the
         // root — in every build up to 0.9.13 this addView was
@@ -867,7 +870,6 @@ class SedaTypeInputMethodService : InputMethodService() {
         // this: the voice and symbols panels, whose bottom rows
         // WERE attached, always rendered theirs.)
         val util = fixedRow()
-        util.addView(enterKey("letters"), weight = 1.2f)
         val period = textKey(PersianKeyboardLayout.PERIOD)
         period.setOnLongClickListener {
             showView(symbolsPanel())
@@ -882,6 +884,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         util.addView(actionKey("؟۱۲۳", special = true) {
             showView(symbolsPanel())
         }, weight = 1.1f)
+        util.addView(enterKey("letters"), weight = 1.2f)
         root.addView(util)
 
         // v0.9.14 (FIX C): arithmetic heights. v0.9.22 Samsung
@@ -1120,11 +1123,11 @@ class SedaTypeInputMethodService : InputMethodService() {
             emojiRows.add(row)
         }
         val back = fixedRow()
-        val del = backspaceKey(alt = true)
-        back.addView(del, weight = 1f)
         back.addView(actionKey("بازگشت به کیبورد", alt = true) {
             showView(layoutPanel())
         }, weight = 3.2f)
+        val del = backspaceKey(alt = true)
+        back.addView(del, weight = 1f)
         // v0.9.3 Enter audit: no Enter here either — add the same
         // blue enter so sending never requires leaving the panel.
         back.addView(enterKey("symbols"), weight = 1.2f)
