@@ -8,14 +8,16 @@ import android.view.View
 import kotlin.math.sin
 
 /**
- * Waveform bars for the One UI voice panel (v0.6, from one_ui_5).
+ * Waveform bars for the voice panel (v0.6; v0.9.7 smoother).
  *
- * Nine rounded bars in the design's height pattern. While
- * [listening] is true they pulse (scaleY 0.35 → 1, ~1.1 s period,
- * staggered phase per bar, mirroring the design's CSS wavePulse);
- * otherwise they rest at the low scale. Deliberately cheap: nine
- * round-rects redrawn on the animation frame clock only while
- * listening — no threads, no allocations in onDraw.
+ * Fifteen rounded bars spread across the full width. While
+ * [listening] is true each bar's scale eases along the sum of
+ * two phase-staggered sines (a slow swell + a faster ripple),
+ * which reads as a smooth living wave instead of the old rigid
+ * single-sine pulse; at rest the bars settle at [REST_SCALE].
+ * Deliberately cheap: fifteen round-rects redrawn on the
+ * animation frame clock only while listening — no threads, no
+ * allocations in onDraw.
  */
 class WaveformView(context: Context, barColor: Int) : View(context) {
 
@@ -24,10 +26,12 @@ class WaveformView(context: Context, barColor: Int) : View(context) {
         style = Paint.Style.FILL
     }
 
-    // Bar heights as fractions of the view height (design: 16/28/20/
-    // 32/24/32/16/28/20 dp inside a 32dp strip).
-    private val baseHeights =
-        floatArrayOf(0.5f, 0.875f, 0.625f, 1f, 0.75f, 1f, 0.5f, 0.875f, 0.625f)
+    // Bar heights as fractions of the view height — an organic
+    // centre-weighted profile across the fifteen bars.
+    private val baseHeights = floatArrayOf(
+        0.38f, 0.55f, 0.72f, 0.6f, 0.85f, 1f, 0.78f, 0.92f,
+        0.68f, 1f, 0.82f, 0.58f, 0.74f, 0.5f, 0.36f
+    )
 
     @Volatile
     var listening: Boolean = false
@@ -39,19 +43,23 @@ class WaveformView(context: Context, barColor: Int) : View(context) {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val density = resources.displayMetrics.density
-        val barW = 4 * density
-        val gap = 6 * density
         val n = baseHeights.size
-        val totalW = n * barW + (n - 1) * gap
-        var x = (width - totalW) / 2f
+        val gap = 5 * density
+        val barW = (width - (n - 1) * gap) / n
         val midY = height / 2f
-        val t = SystemClock.elapsedRealtime()
+        val t = SystemClock.elapsedRealtime().toDouble()
+        var x = 0f
         for (i in 0 until n) {
             var scale = REST_SCALE
             if (listening) {
-                // 1.1 s cycle, phase-staggered per bar.
-                val phase = (t % PERIOD_MS) / PERIOD_MS.toDouble() * 2.0 * Math.PI - i * 0.9
-                scale = REST_SCALE + (1f - REST_SCALE) * (0.5 + 0.5 * sin(phase)).toFloat()
+                // Slow swell (1.6 s) + faster ripple (0.55 s),
+                // phase-staggered per bar, normalised to 0..1 and
+                // shaped with a smoothstep-ish curve for softness.
+                val slow = 0.5 + 0.5 * sin(t / SLOW_MS * 2.0 * Math.PI - i * 0.55)
+                val fast = 0.5 + 0.5 * sin(t / FAST_MS * 2.0 * Math.PI - i * 1.35)
+                var wave = (slow * 0.65 + fast * 0.35).toFloat()
+                wave = wave * wave * (3f - 2f * wave) // smoothstep easing
+                scale = REST_SCALE + (1f - REST_SCALE) * wave
             }
             val h = height * baseHeights[i] * scale
             val r = barW / 2f
@@ -62,7 +70,8 @@ class WaveformView(context: Context, barColor: Int) : View(context) {
     }
 
     private companion object {
-        const val PERIOD_MS = 1100L
-        const val REST_SCALE = 0.35f
+        const val SLOW_MS = 1600.0
+        const val FAST_MS = 550.0
+        const val REST_SCALE = 0.32f
     }
 }
