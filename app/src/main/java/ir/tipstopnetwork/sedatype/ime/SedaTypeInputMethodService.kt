@@ -1275,7 +1275,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         }
 
         val wave = WaveformView(
-            this, palette.accent, palette.accentEnd, palette.glow
+            this, palette.accent, Color.parseColor("#22C55E"), palette.glow
         )
         waveformView = wave
         area().also { a ->
@@ -1295,7 +1295,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             minHeight = 0; minimumHeight = 0; minWidth = 0; minimumWidth = 0
             setPadding(0, 0, 0, 0)
             includeFontPadding = false
-            background = accentFace(oval = true)
+            background = micDisc(active = false)
             setOnClickListener { v ->
                 keyHaptic(v)
                 onVoiceMicPressed()
@@ -2804,6 +2804,52 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     /**
+     * v0.9.24 voice mic as the VPN app's connect disc: a big
+     * glass disc inside a luminous ring with a soft halo.
+     * Idle = brand blue; recording = green (the app's
+     * connected/active colour, used nowhere else as decor).
+     * Touch area (76dp) is unchanged.
+     */
+    private fun micDisc(active: Boolean): StateListDrawable {
+        val ringColor = if (active) Color.parseColor("#22C55E") else palette.accent
+        fun disc(pressed: Boolean): LayerDrawable {
+            val halo = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(withAlpha(ringColor, if (pressed) 120 else 64))
+            }
+            val ring = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(2), withAlpha(ringColor, 200))
+            }
+            val core = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                orientation = GradientDrawable.Orientation.TL_BR
+                val base = if (luminance(palette.background) > 0.55) {
+                    // Light: white-blue glass disc like the app.
+                    intArrayOf(Color.parseColor("#FFFFFF"), Color.parseColor("#DCEBF8"))
+                } else {
+                    // Dark: blue-grey glass disc like the app.
+                    intArrayOf(Color.parseColor("#42557C"), Color.parseColor("#2A3854"))
+                }
+                colors = if (active) intArrayOf(
+                    blend(base[0], ringColor, 0.18f), blend(base[1], ringColor, 0.28f)
+                ) else base
+                setStroke(dp(1), withAlpha(ringColor, 150))
+            }
+            val layers = LayerDrawable(arrayOf(halo, ring, core))
+            layers.setLayerInset(0, 0, 0, 0, 0)
+            layers.setLayerInset(1, dp(3), dp(3), dp(3), dp(3))
+            layers.setLayerInset(2, dp(6), dp(6), dp(6), dp(6))
+            return layers
+        }
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), disc(true))
+            addState(intArrayOf(), disc(false))
+        }
+    }
+
+    /**
      * Accent face for Enter / mic (v0.9.24): brand gradient in
      * EVERY theme now, stronger glow than letter keys — Enter
      * and the mic are the keyboard's hero buttons, like the
@@ -2910,7 +2956,10 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     private fun startMicPulse() {
         val mic = voiceMicButton ?: return
-        stopMicPulse()
+        // v0.9.24: recording = green disc ring (app's connected
+        // state colour); idle returns to brand blue in stop.
+        mic.background = micDisc(active = true)
+        micPulse?.cancel()
         micPulse = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 950
             repeatMode = android.animation.ValueAnimator.REVERSE
@@ -2927,6 +2976,7 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     private fun stopMicPulse() {
+        voiceMicButton?.background = micDisc(active = false)
         micPulse?.cancel()
         micPulse = null
         voiceMicButton?.let { it.scaleX = 1f; it.scaleY = 1f; it.alpha = 1f }
@@ -3064,18 +3114,18 @@ private data class GboardPalette(
          */
         val Light = GboardPalette(
             background = Color.parseColor("#EFF4FA"),
-            key = Color.parseColor("#F7FFFFFF"),
+            key = Color.parseColor("#FFFFFFFF"),
             keyBorder = Color.TRANSPARENT,
             specialKey = Color.parseColor("#E2EEF9"),
-            altBackground = Color.parseColor("#E7EFF8"),
+            altBackground = Color.parseColor("#EAF3EF"),
             altKey = Color.parseColor("#E1ECF7"),
             onSurface = Color.parseColor("#14202E"),
             statusText = Color.parseColor("#43536A"),
             accent = Color.parseColor("#1B7FD4"),
             stroke = Color.parseColor("#662196F3"),
             accentEnd = Color.parseColor("#29A8F5"),
-            bgTop = Color.parseColor("#FAFCFF"),
-            bgBottom = Color.parseColor("#E9F1F9"),
+            bgTop = Color.parseColor("#F7FBF9"),
+            bgBottom = Color.parseColor("#EAF3EF"),
             boardGlow = Color.parseColor("#1F2196F3"),
             glow = Color.parseColor("#262196F3"),
             accentText = Color.parseColor("#1565C0"),
