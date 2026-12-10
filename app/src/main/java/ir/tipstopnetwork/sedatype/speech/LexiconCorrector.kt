@@ -171,7 +171,17 @@ object LexiconCorrector {
     // spelling (کردنها) form-fixes to it instead of being
     // shrunk to کردها by the typo pass.
     private val EXTRA_FORMS = setOf(
-        "کردن‌ها", "شدن‌ها", "گفتن‌ها", "رفتن‌ها", "بودن‌ها", "داشتن‌ها"
+        "کردن‌ها", "شدن‌ها", "گفتن‌ها", "رفتن‌ها", "بودن‌ها", "داشتن‌ها",
+        // v0.9.20: common noun+ها plurals the hunspell list
+        // lacks — بچه‌ها was being "corrected" to بچه‌زا by the
+        // typo pass, found by the v0.9.19 behavioral tests.
+        // Same mechanism: the ZWNJ form is valid, and the
+        // ZWNJ-less ASR spelling بچهها form-fixes to it.
+        // کتاب‌ها is already in the hunspell list.
+        "بچه‌ها", "بچه‌های", "دختر‌ها", "پسر‌ها", "زن‌ها", "مرد‌ها",
+        "دوست‌ها", "همسایه‌ها", "شب‌ها", "سال‌ها", "ماه‌ها", "آدم‌ها",
+        "مردم‌ها", "خانه‌ها", "مدرسه‌ها", "خیابان‌ها", "ماشین‌ها",
+        "گوشی‌ها", "برنامه‌ها", "فیلم‌ها"
     )
 
     // v0.9.15: Persian phonetic confusion groups folded to a
