@@ -3,6 +3,8 @@ package ir.tipstopnetwork.sedatype
 import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -38,6 +40,9 @@ import ir.tipstopnetwork.sedatype.speech.SpeechMode
 import ir.tipstopnetwork.sedatype.speech.SpeechSettings
 import ir.tipstopnetwork.sedatype.speech.speechModeLabel
 import ir.tipstopnetwork.sedatype.update.UpdateChecker
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import ir.tipstopnetwork.sedatype.theme.AuroraColors
 import ir.tipstopnetwork.sedatype.theme.AuroraPalette
 
@@ -79,6 +84,9 @@ class MainActivity : Activity() {
     private lateinit var polishKeyInput: EditText
     private lateinit var diagStatus: TextView
     private lateinit var diagErrors: TextView
+
+    /** v0.9.10: report text waiting for the save-file picker. */
+    private var pendingLogText: String? = null
 
     // v0.9.4: Shenava one-tap download card on Home (hidden once ready).
     private lateinit var shenavaCard: LinearLayout
@@ -454,11 +462,23 @@ class MainActivity : Activity() {
             setPadding(0, 0, 0, dp(10))
         }
         diagCard.addView(diagErrors)
-        diagCard.addView(pillButton("اشتراک‌گذاری گزارش") { shareDiagnostics() },
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ))
+        // v0.9.10: share alone was painful (user feedback) — the
+        // same row now also offers one-tap clipboard copy and
+        // save-to-file, no extra apps involved.
+        val diagBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        fun diagBtnParams() = LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ).apply { marginStart = dp(3); marginEnd = dp(3) }
+        diagBtnRow.addView(
+            pillButton("اشتراک‌گذاری") { shareDiagnostics() }, diagBtnParams())
+        diagBtnRow.addView(
+            pillButton("کپی گزارش") { copyDiagnostics() }, diagBtnParams())
+        diagBtnRow.addView(
+            pillButton("ذخیره در فایل") { saveDiagnostics() }, diagBtnParams())
+        diagCard.addView(diagBtnRow)
         root.addView(diagCard)
 
         // Hero: dictation test screen.
@@ -496,7 +516,7 @@ class MainActivity : Activity() {
         })
 
         root.addView(TextView(this).apply {
-            text = "نسخه ۰٫۹٫۹ — ردیف پایین کیبورد حالا در هر ارتفاع پنجره‌ای کامل دیده می‌شود؛ دکمه ارسال حین دیکته اول پردازش نهایی (شنوا) را کامل می‌کند بعد می‌فرستد؛ " +
+            text = "نسخه ۰٫۹٫۱۰ — ردیف پایین کیبورد (زبان، فاصله، ارسال) حالا بالای نوار ناوبری گوشی می‌نشیند و همیشه دیده می‌شود؛ دکمه ارسال حین دیکته اول پردازش نهایی (شنوا) را کامل می‌کند بعد می‌فرستد؛ " +
                 "فرهنگ لغت داخلی با بیش از ۱۰۰ هزار واژه، غلط‌های املایی مطمئن و نیم‌فاصله را آفلاین اصلاح می‌کند؛ دانلود پک‌ها اول از گوگل درایو انجام می‌شود و صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(TXT_FAINT)
@@ -985,6 +1005,60 @@ class MainActivity : Activity() {
         }
     }
 
+    /** v0.9.10: the FULL report (header + log) onto the clipboard. */
+    private fun copyDiagnostics() {
+        try {
+            val text = ErrLog.fullText(this, diagHeaderText())
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("گزارش صداتایپ", text))
+            Toast.makeText(this, "گزارش کپی شد", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "کپی گزارش ناموفق بود", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /**
+     * v0.9.10: save the same report via the system document
+     * picker (ACTION_CREATE_DOCUMENT) — no storage permission
+     * needed; the actual write happens in onActivityResult.
+     */
+    private fun saveDiagnostics() {
+        try {
+            pendingLogText = ErrLog.fullText(this, diagHeaderText())
+            val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TITLE, "sedatype-log-$stamp.txt")
+            }
+            startActivityForResult(intent, REQ_SAVE_LOG)
+        } catch (e: Exception) {
+            pendingLogText = null
+            Toast.makeText(this, "ذخیره گزارش ناموفق بود", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    @Deprecated("system picker result")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_SAVE_LOG) return
+        val text = pendingLogText
+        pendingLogText = null
+        val uri = data?.data
+        if (resultCode != RESULT_OK || uri == null || text == null) {
+            Toast.makeText(this, "ذخیره گزارش انجام نشد", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(text.toByteArray(Charsets.UTF_8))
+            } ?: throw IllegalStateException("no output stream")
+            Toast.makeText(this, "گزارش ذخیره شد", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "ذخیره گزارش ناموفق بود", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun refreshModeUi() {
         if (!::modeButtons.isInitialized) return
         val current = SpeechSettings.getMode(this)
@@ -1020,6 +1094,7 @@ class MainActivity : Activity() {
 
     private companion object {
         const val REQ_MIC = 102
+        const val REQ_SAVE_LOG = 4102
 
         // Liquid Glass scheme (v0.7) — theme-independent: this
         // screen always renders glass over the blue→violet canvas.
