@@ -134,6 +134,21 @@ class SedaTypeInputMethodService : InputMethodService() {
     private var awaitingFreshBaseline = false
     private var rebaselining = false
 
+    // ---------------------------------------------------------------
+    // v0.9.7 hybrid Shenava replacement state. handleFinal records
+    // exactly what it committed ([lastFinalText]/[lastFinalLen])
+    // and the [editEpoch] at that moment. A Shenava replacement
+    // is applied ONLY when the epoch is unchanged AND the text
+    // right before the cursor is still exactly that final —
+    // otherwise the tinyasr text stays (safe no-op).
+    // ---------------------------------------------------------------
+    private var lastFinalText = ""
+    private var lastFinalLen = 0
+    private var epochAtFinal = -1
+    // True when this session is buffered-Shenava (no tinyasr):
+    // the LISTENING status then carries the live-writing hint.
+    private var voiceHybridHint = false
+
     private var voiceStatus: TextView? = null
     private var voiceMicButton: Button? = null
     private var waveformView: WaveformView? = null
@@ -328,6 +343,8 @@ class SedaTypeInputMethodService : InputMethodService() {
             lastAppliedPartial = ""
             awaitingFreshBaseline = false
             lastPartial = ""
+            lastFinalText = ""
+            lastFinalLen = 0
             // v0.7: skip the re-attach when the current layout's
             // keyboard is already the shown view — swapping to the
             // identical view on every focus change is pure churn.
@@ -821,6 +838,8 @@ class SedaTypeInputMethodService : InputMethodService() {
         sessionText.setLength(0)
         voiceLangEn = en
         lastAppliedPartial = ""
+        lastFinalText = ""
+        lastFinalLen = 0
         awaitingFreshBaseline = false
         stopRequested = false
         showView(voicePanel())
@@ -853,6 +872,11 @@ class SedaTypeInputMethodService : InputMethodService() {
         // Persian-only models — dictation then honestly falls back
         // to Persian and the user is told so.
         val mode = e.effectiveMode()
+        // v0.9.7: buffered-Shenava sessions (tinyasr missing) get
+        // the live-writing hint as their LISTENING status.
+        voiceHybridHint = mode == SpeechMode.OFFLINE &&
+            SpeechSettings.getActivePack(this) == Packs.ID_SHENAVA &&
+            !Packs.isReady(this, Packs.byId(Packs.ID_TINYASR))
         val packKind = Packs.byId(SpeechSettings.getActivePack(this)).kind
         val persianOnly = mode == SpeechMode.OFFLINE &&
             (packKind == PackKind.SHERPA_OFFLINE || packKind == PackKind.SHERPA_ONLINE ||
@@ -895,6 +919,54 @@ class SedaTypeInputMethodService : InputMethodService() {
         override fun onStateChanged(state: SpeechEngine.State) {
             mainHandler.post { handleState(state) }
         }
+        override fun onSegmentReplacement(text: String) {
+            mainHandler.post { handleSegmentReplacement(text) }
+        }
+        override fun onHybridProcessingChanged(processing: Boolean) {
+            mainHandler.post { handleHybridProcessing(processing) }
+        }
+    }
+
+    /** v0.9.7: status while Shenava's offline final pass runs. */
+    private fun handleHybridProcessing(processing: Boolean) {
+        if (processing) {
+            voiceStatus?.text = "در حال پردازش نهایی شنوا…"
+        } else if (voiceStatus?.text?.toString() == "در حال پردازش نهایی شنوا…") {
+            voiceStatus?.text = "متن وارد شد ✅"
+        }
+    }
+
+    /**
+     * v0.9.7 hybrid: swap the just-committed tinyasr final for
+     * Shenava's better version of the same segment — guarded by
+     * the edit epoch AND an exact match of the text before the
+     * cursor, so anything the user touched is never overwritten.
+     */
+    private fun handleSegmentReplacement(text: String) {
+        if (voiceListening) return
+        if (lastFinalLen <= 0 || text.isEmpty()) return
+        if (editEpoch != epochAtFinal) {
+            lastFinalLen = 0
+            return
+        }
+        val ic = currentInputConnection ?: return
+        val before = runCatching {
+            ic.getTextBeforeCursor(lastFinalLen, 0)?.toString()
+        }.getOrNull()
+        if (before != lastFinalText) {
+            lastFinalLen = 0 // user moved/typed — keep the tinyasr text
+            return
+        }
+        runCatching {
+            ic.deleteSurroundingText(lastFinalLen, 0)
+            ic.commitText(text, 1)
+        }
+        val keep = (sessionText.length - lastFinalLen).coerceAtLeast(0)
+        sessionText.setLength(keep)
+        sessionText.append(text)
+        lastFinalText = text
+        lastFinalLen = text.length
+        voiceStatus?.text = "متن وارد شد ✅"
     }
 
     /** v0.9: cloud polish runs upstream of commit — show it, and remember if it applied. */
@@ -950,6 +1022,10 @@ class SedaTypeInputMethodService : InputMethodService() {
         // session so «⌫ پاک‌کردن» can remove it word by word later.
         runCatching { currentInputConnection?.commitText(text, 1) }
         sessionText.append(text)
+        // v0.9.7: hybrid replacement bookkeeping (see field docs).
+        lastFinalText = text
+        lastFinalLen = text.length
+        epochAtFinal = editEpoch
         voiceMicButton?.text = "🎤"
         if (stopRequested) {
             // The user tapped the mic to stop: text is in place —
@@ -1026,7 +1102,11 @@ class SedaTypeInputMethodService : InputMethodService() {
             polishApplied = false
             waveformView?.listening = true
             startMicPulse()
-            voiceStatus?.text = "در حال گوش‌دادن…"
+            voiceStatus?.text = if (voiceHybridHint) {
+                "برای نوشتن زنده، پک tinyasr را هم دانلود کنید"
+            } else {
+                "در حال گوش‌دادن…"
+            }
             voiceMicButton?.text = "⏹"
             return
         }
