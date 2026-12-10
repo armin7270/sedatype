@@ -5,6 +5,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.InsetDrawable
+import android.graphics.drawable.LayerDrawable
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
@@ -130,6 +134,27 @@ class SedaTypeInputMethodService : InputMethodService() {
     private val enLetterButtons = ArrayList<Pair<Button, Char>>()
     private var enShiftButton: Button? = null
     private val enterButtons = ArrayList<Button>()
+
+    // ---------------------------------------------------------------
+    // v0.9.22: suggestion strip + autocorrect for MANUAL typing
+    // (the user's typing comfort reference is Samsung Keyboard:
+    // big keys, generous touch areas, no dead gaps — the strip
+    // and the geometry below follow that, One UI style).
+    // [suggestButtons] holds the strip slots of BOTH layouts
+    // (rebuilt with the panels); [suggestWord] is the word the
+    // strip currently describes. [lastAutocorrect] arms the
+    // Gboard-style backspace revert; [sessionNoCorrect] holds
+    // words the user explicitly un-corrected this session.
+    // ---------------------------------------------------------------
+    private val suggestButtons = ArrayList<Button>()
+    private var suggestWord = ""
+    private var suggestCandidates: List<String> = emptyList()
+    private var appliedSuggest: Boolean? = null
+    private var suggestLogCount = 0
+    private var lastSuggestLoggedWord = ""
+    private data class AutocorrectMark(val original: String, val corrected: String, val trigger: String)
+    private var lastAutocorrect: AutocorrectMark? = null
+    private val sessionNoCorrect = HashSet<String>()
     // Dictation language chosen by the panel the voice panel was
     // opened FROM (EN panel → English session where supported).
     private var voiceLangEn = false
@@ -330,6 +355,9 @@ class SedaTypeInputMethodService : InputMethodService() {
         emojiPanelView = null
         symbolsPanelView = null
         enterButtons.clear()
+        suggestButtons.clear()
+        suggestWord = ""
+        suggestCandidates = emptyList()
         enLetterButtons.clear()
         enShiftButton = null
         voiceStatus = null
@@ -390,12 +418,21 @@ class SedaTypeInputMethodService : InputMethodService() {
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         bsLogCount = 0 // v0.9.2: ⌫ sampling budget is per input session
+        suggestLogCount = 0
+        lastSuggestLoggedWord = ""
+        lastAutocorrect = null
+        sessionNoCorrect.clear()
         try {
             // v0.9.7: a theme change in Settings rebuilds the
             // panels once, here — never mid-session.
             val wanted = KbSettings.getTheme(this)
-            if (wanted != appliedTheme) {
+            // v0.9.22: toggling the suggestion strip in Settings
+            // rebuilds the panels too (the strip is a real row in
+            // the arithmetic height budget, not an overlay).
+            val wantedSuggest = KbSettings.isSuggestEnabled(this)
+            if (wanted != appliedTheme || wantedSuggest != appliedSuggest) {
                 appliedTheme = wanted
+                appliedSuggest = wantedSuggest
                 palette = paletteFor(wanted)
                 resetPanels()
             }
@@ -430,7 +467,10 @@ class SedaTypeInputMethodService : InputMethodService() {
                 "wininfo: rootH=${tk.layoutParams?.height ?: tk.height} " +
                     "budget=$keyboardHeightPx frame=$lastVisibleFramePx " +
                     "display=${lastDisplayWPx}x${lastDisplayHPx} " +
-                    "navDimen=${systemNavBarHeightPx()}"
+                    "navDimen=${systemNavBarHeightPx()} " +
+                    "size=${KbSettings.getSize(this).id} " +
+                    "suggest=${if (KbSettings.isSuggestEnabled(this)) 1 else 0} " +
+                    "autocorrect=${if (KbSettings.isAutocorrectEnabled(this)) 1 else 0}"
             )
             // v0.9.14 (FIX C): decisive coordinate proof, logged
             // once per input start AFTER layout — where the root
@@ -445,6 +485,7 @@ class SedaTypeInputMethodService : InputMethodService() {
                 }
             )
             updateEnterLabel(info)
+            updateSuggestions()
         } catch (e: Throwable) {
             ErrLog.log(this, "ime", "onStartInputView fallback: $e")
             try { showView(buildFallbackKeyboard()) } catch (_: Throwable) {}
@@ -583,6 +624,7 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun toggleLayout() {
         currentLayout = if (currentLayout == Layout.FA) Layout.EN else Layout.FA
         showView(layoutPanel())
+        updateSuggestions()
     }
 
     /**
@@ -638,10 +680,130 @@ class SedaTypeInputMethodService : InputMethodService() {
         // v0.9.14 (FIX C): arithmetic heights.
         registerPanelRows(
             root, listOf(digits, sym1, sym2, back),
-            listOf(0.75f, 1f, 1f, 1.05f),
-            topPadPx = dp(3), bottomPadPx = 0, marginPx = dp(3)
+            listOf(0.70f, 1.05f, 1.05f, 1.10f),
+            topPadPx = dp(3), bottomPadPx = 0, marginPx = 0
         )
         return root
+    }
+
+    // ------------------------------------------------------ suggestion strip (v0.9.22)
+
+    /**
+     * Samsung-style suggestion strip: three full-cell slots
+     * (verbatim word / best candidate bold in the centre /
+     * alternative). The buttons' touch area is the WHOLE cell —
+     * no margins, no dead gaps (v0.9.22 hitbox rule, same as the
+     * keys). Slots register in [suggestButtons] so both layouts'
+     * strips update together.
+     */
+    private fun suggestionStrip(rtl: Boolean): View {
+        val row = fixedRow(rtl = rtl)
+        for (slot in 0..2) {
+            val b = Button(this).apply {
+                text = ""
+                textSize = 16f
+                isAllCaps = false
+                setSingleLine(true)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                includeFontPadding = false
+                minHeight = 0; minimumHeight = 0; minWidth = 0; minimumWidth = 0
+                stateListAnimator = null
+                elevation = 0f
+                setPadding(dp(4), 0, dp(4), 0)
+                setTextColor(palette.onSurface)
+                background = null
+                if (slot == 1) setTypeface(typeface, Typeface.BOLD)
+                setOnClickListener { v ->
+                    keyHaptic(v)
+                    onSuggestionTapped(text?.toString().orEmpty())
+                }
+            }
+            suggestButtons.add(b)
+            row.addView(b, weight = 1f)
+        }
+        return row
+    }
+
+    /** The word immediately before the cursor (letters + ZWNJ), or "". */
+    private fun currentTypedWord(): String {
+        val ic = currentInputConnection ?: return ""
+        return try {
+            if (!ic.getSelectedText(0).isNullOrEmpty()) return ""
+            val before = ic.getTextBeforeCursor(48, 0)?.toString().orEmpty()
+            var i = before.length
+            while (i > 0 && (before[i - 1].isLetter() || before[i - 1] == '\u200C')) i--
+            before.substring(i).trimEnd('\u200C')
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    /**
+     * Refresh the strip from the editor state. Cheap by design
+     * (personal map + confusion bucket + binary-search prefix
+     * completions — no typo scan on the UI thread) and fully
+     * guarded: suggestions must never break typing.
+     */
+    private fun updateSuggestions() {
+        if (!KbSettings.isSuggestEnabled(this)) return
+        if (suggestButtons.isEmpty()) return
+        try {
+            val word = currentTypedWord()
+            suggestWord = word
+            suggestCandidates = when {
+                word.length < 2 -> emptyList()
+                currentLayout == Layout.EN ->
+                    LexiconCorrector.suggestEnglish(word)
+                else -> LexiconCorrector.suggest(this, word)
+            }
+            val slots = listOf(
+                word,
+                suggestCandidates.getOrElse(0) { "" },
+                suggestCandidates.getOrElse(1) { "" }
+            )
+            // Both layouts' strips share the slot order; each
+            // strip is 3 consecutive buttons in suggestButtons.
+            for ((idx, b) in suggestButtons.withIndex()) {
+                b.text = slots[idx % 3]
+            }
+            if (word.length >= 2 && suggestCandidates.isNotEmpty() &&
+                word != lastSuggestLoggedWord && suggestLogCount < 30
+            ) {
+                suggestLogCount++
+                lastSuggestLoggedWord = word
+                ErrLog.log(
+                    this, "suggest",
+                    "suggest shown: $word -> ${suggestCandidates.joinToString("/")}"
+                )
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * Tap on a strip slot: replace the typed word with the
+     * candidate and append a space (standard behaviour). Tapping
+     * the verbatim slot just commits the space. A correction tap
+     * (not a completion) feeds personal learning.
+     */
+    private fun onSuggestionTapped(candidate: String) {
+        if (candidate.isEmpty()) return
+        val word = currentTypedWord()
+        if (word.isEmpty()) return
+        lastAutocorrect = null
+        runCatching {
+            val ic = currentInputConnection ?: return
+            ic.deleteSurroundingText(word.length, 0)
+            ic.commitText(candidate + " ", 1)
+        }
+        ErrLog.log(this, "suggest", "suggest tapped: $word -> $candidate")
+        if (candidate != word && !candidate.startsWith(word) &&
+            currentLayout == Layout.FA
+        ) {
+            PersonalDictionary.learnFromEdit(this, word, candidate)
+        }
+        updateSuggestions()
     }
 
     // ------------------------------------------------------ text mode
@@ -659,6 +821,14 @@ class SedaTypeInputMethodService : InputMethodService() {
         toolbar.addView(iconKey("⚙") { openApp() }, weight = 1f)
         toolbar.addView(iconKey("⌨") { showPicker() }, weight = 1f)
         root.addView(toolbar)
+
+        // v0.9.22: suggestion strip (Samsung-style) directly
+        // under the toolbar, a real row in the height budget.
+        val strip = if (KbSettings.isSuggestEnabled(this)) {
+            suggestionStrip(rtl = true).also { root.addView(it) }
+        } else {
+            null
+        }
 
         // Number row: Persian digits ONLY (۱..۰) — exactly ten
         // equal-width keys, 36dp, uniform digit labels (one_ui_2).
@@ -714,12 +884,19 @@ class SedaTypeInputMethodService : InputMethodService() {
         }, weight = 1.1f)
         root.addView(util)
 
-        // v0.9.14 (FIX C): arithmetic heights (toolbar 0.85,
-        // digits 0.75, letters 1.0 each, bottom 1.05).
+        // v0.9.14 (FIX C): arithmetic heights. v0.9.22 Samsung
+        // geometry: taller letter rows (the budget grew to
+        // 280dp medium), slimmer toolbar/digits, strip 0.78,
+        // bottom 1.08, and NO row margins — vertical gaps are
+        // visual insets inside each key's full-cell touch area.
+        val faRows = listOf(toolbar) + listOfNotNull(strip) +
+            listOf(digits) + letterRows + listOf(util)
+        val faUnits = listOf(0.70f) +
+            (if (strip != null) listOf(0.78f) else emptyList()) +
+            listOf(0.62f) + List(letterRows.size) { 1f } + listOf(1.08f)
         registerPanelRows(
-            root, listOf(toolbar, digits) + letterRows + listOf(util),
-            listOf(0.85f, 0.75f) + List(letterRows.size) { 1f } + listOf(1.05f),
-            topPadPx = dp(3), bottomPadPx = 0, marginPx = dp(3)
+            root, faRows, faUnits,
+            topPadPx = dp(3), bottomPadPx = 0, marginPx = 0
         )
         return root
     }
@@ -783,6 +960,11 @@ class SedaTypeInputMethodService : InputMethodService() {
         toolbar.addView(iconKey("⚙") { openApp() }, weight = 1f)
         toolbar.addView(iconKey("⌨") { showPicker() }, weight = 1f)
         root.addView(toolbar)
+        val strip = if (KbSettings.isSuggestEnabled(this)) {
+            suggestionStrip(rtl = false).also { root.addView(it) }
+        } else {
+            null
+        }
 
         val digits = numberRow(latin = true)
         val qwerty = enLetterRow("qwertyuiop")
@@ -818,10 +1000,14 @@ class SedaTypeInputMethodService : InputMethodService() {
         util.addView(textKey(PersianKeyboardLayout.PERIOD), weight = 0.8f)
         util.addView(enterKey("letters"), weight = 1.2f)
         root.addView(util)
+        val enRows = listOf(toolbar) + listOfNotNull(strip) +
+            listOf(digits, qwerty, asdf, r3, util)
+        val enUnits = listOf(0.70f) +
+            (if (strip != null) listOf(0.78f) else emptyList()) +
+            listOf(0.62f, 1f, 1f, 1f, 1.08f)
         registerPanelRows(
-            root, listOf(toolbar, digits, qwerty, asdf, r3, util),
-            listOf(0.85f, 0.75f, 1f, 1f, 1f, 1.05f),
-            topPadPx = dp(3), bottomPadPx = 0, marginPx = dp(3)
+            root, enRows, enUnits,
+            topPadPx = dp(3), bottomPadPx = 0, marginPx = 0
         )
         return root
     }
@@ -946,8 +1132,8 @@ class SedaTypeInputMethodService : InputMethodService() {
         // v0.9.14 (FIX C): arithmetic heights.
         registerPanelRows(
             root, emojiRows + listOf(back),
-            List(emojiRows.size) { 1f } + listOf(1.05f),
-            topPadPx = dp(3), bottomPadPx = 0, marginPx = dp(3)
+            List(emojiRows.size) { 1.1f } + listOf(1.10f),
+            topPadPx = dp(3), bottomPadPx = 0, marginPx = 0
         )
         return root
     }
@@ -1712,8 +1898,52 @@ class SedaTypeInputMethodService : InputMethodService() {
     // Android takes seconds to restart it, exactly the reported
     // "keyboard closes by itself" symptom. Typing must never throw.
 
+    /**
+     * Manual-typing commit (v0.9.22 autocorrect lives here —
+     * dictation never passes through this path). A space or
+     * punctuation trigger first runs the typed word through
+     * [LexiconCorrector.correct] — the SAME confident-only
+     * pipeline with every guard (PROTECTED_FORMS, TECH_TERMS,
+     * ZWNJ rule, ی/ه suffix guard, inflection guard) — and only
+     * a confident change is applied, logged as
+     * `autocorrect a→b` and armed for backspace-revert.
+     */
     private fun commit(text: String) {
+        val isTrigger = text.length == 1 &&
+            (text[0] == ' ' || text[0] in ".,،؟!؛:")
+        if (isTrigger && KbSettings.isAutocorrectEnabled(this) &&
+            currentLayout == Layout.FA && !voiceListening
+        ) {
+            if (maybeAutocorrect(text)) {
+                updateSuggestions()
+                return
+            }
+        }
+        lastAutocorrect = null
         runCatching { currentInputConnection?.commitText(text, 1) }
+        updateSuggestions()
+    }
+
+    /** Returns true when the trigger was consumed by autocorrect. */
+    private fun maybeAutocorrect(trigger: String): Boolean {
+        return try {
+            val word = currentTypedWord()
+            if (word.length < 3 || word in sessionNoCorrect) return false
+            if (!LexiconCorrector.isLoaded) {
+                LexiconCorrector.preload(this)
+                return false
+            }
+            val corrected = LexiconCorrector.correct(this, word)
+            if (corrected == word || corrected.isBlank()) return false
+            val ic = currentInputConnection ?: return false
+            ic.deleteSurroundingText(word.length, 0)
+            ic.commitText(corrected + trigger, 1)
+            lastAutocorrect = AutocorrectMark(word, corrected, trigger)
+            ErrLog.log(this, "autocorrect", "autocorrect $word→$corrected")
+            true
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun sendBackspace() = deleteOneChar("click")
@@ -1744,6 +1974,33 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     private fun deleteOneChar(path: String) {
         if (!bkspGuard(path)) return
+        // v0.9.22: backspace IMMEDIATELY after an autocorrect
+        // restores the originally typed word (Samsung/Gboard
+        // behaviour) and that word is not corrected again this
+        // session. Verified against the editor text, so a stale
+        // mark can never eat unrelated text.
+        val mark = lastAutocorrect
+        if (mark != null) {
+            lastAutocorrect = null
+            val reverted = runCatching {
+                val ic = currentInputConnection ?: return@runCatching false
+                val tail = mark.corrected + mark.trigger
+                val before = ic.getTextBeforeCursor(tail.length, 0)?.toString()
+                if (before != tail) return@runCatching false
+                ic.deleteSurroundingText(tail.length, 0)
+                ic.commitText(mark.original, 1)
+                true
+            }.getOrDefault(false)
+            if (reverted) {
+                sessionNoCorrect.add(mark.original)
+                ErrLog.log(
+                    this, "autocorrect",
+                    "autocorrect revert: ${mark.corrected}→${mark.original}"
+                )
+                updateSuggestions()
+                return
+            }
+        }
         runCatching {
             val ic = currentInputConnection ?: return
             val selected = ic.getSelectedText(0)
@@ -1753,6 +2010,7 @@ class SedaTypeInputMethodService : InputMethodService() {
                 ic.commitText("", 1)
             }
         }
+        updateSuggestions()
     }
 
     /**
@@ -1780,6 +2038,8 @@ class SedaTypeInputMethodService : InputMethodService() {
             if (count == 0) count = 1
             ic.deleteSurroundingText(count, 0)
         }
+        lastAutocorrect = null
+        updateSuggestions()
     }
 
     /**
@@ -2008,7 +2268,11 @@ class SedaTypeInputMethodService : InputMethodService() {
         val h = bounds?.height() ?: resources.displayMetrics.heightPixels
         lastDisplayWPx = w
         lastDisplayHPx = h
-        var budget = dp(245)
+        // v0.9.22: Samsung-class budget from the size setting
+        // (کوچک 252 / متوسط 280 / بزرگ 315dp total). The old
+        // fixed 245dp was LatinIME's FIVE-row height stretched
+        // over SedaType's six rows — keys too small, mistaps.
+        var budget = dp(KbSettings.getSize(this).heightDp)
         val minH = (0.618f * w).toInt()
         val maxH = (0.46f * h).toInt()
         if (maxH > 0) budget = minOf(budget, maxH)
@@ -2148,9 +2412,12 @@ class SedaTypeInputMethodService : InputMethodService() {
         LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutDirection = if (rtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+            // v0.9.22 hitbox rule: NO bottom margin — the row's
+            // full height is touchable; the visual gap is an
+            // inset inside each key's background (keyBackground).
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0
-            ).apply { bottomMargin = dp(3) }
+            )
         }
 
     /** v0.9.14 (FIX C): where the panel root and its bottom row sit on screen. */
@@ -2168,10 +2435,16 @@ class SedaTypeInputMethodService : InputMethodService() {
             }
             val rect = Rect()
             window?.window?.decorView?.getWindowVisibleDisplayFrame(rect)
+            val density = resources.displayMetrics.density
+            val rowHeightsDp = panelRows[root]?.rows
+                ?.joinToString("/") { (it.height / density).toInt().toString() }
+                ?: "-"
             ErrLog.log(
                 this, "ime",
                 "coords: rootTop=${rootLoc[1]} " +
                     "rootBottom=${rootLoc[1] + root.height} " +
+                    "rootH=${root.height} rootHdp=${(root.height / density).toInt()} " +
+                    "rowsDp=$rowHeightsDp size=${KbSettings.getSize(this).id} " +
                     "bottomRowTop=$brTop bottomRowBottom=$brBottom " +
                     "screenH=$lastDisplayHPx frameBottom=${rect.bottom}"
             )
@@ -2265,12 +2538,69 @@ class SedaTypeInputMethodService : InputMethodService() {
      * is visible. Aurora keys also carry the subtle 1dp glowing
      * brand-blue stroke (palette.stroke; transparent elsewhere).
      */
-    private fun keyFace(color: Int): GradientDrawable = GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        // v0.9.11: 7dp corners — Gboard's tighter key radius.
-        cornerRadius = dp(7).toFloat()
-        setColor(color)
-        if (palette.stroke != Color.TRANSPARENT) setStroke(dp(1), palette.stroke)
+    private fun scaled(color: Int, f: Float): Int = Color.rgb(
+        (Color.red(color) * f).toInt().coerceIn(0, 255),
+        (Color.green(color) * f).toInt().coerceIn(0, 255),
+        (Color.blue(color) * f).toInt().coerceIn(0, 255)
+    )
+
+    private fun luminance(color: Int): Double =
+        (0.299 * Color.red(color) + 0.587 * Color.green(color) +
+            0.114 * Color.blue(color)) / 255.0
+
+    /**
+     * v0.9.22 raised KEYCAP face (Samsung/Gboard depth, like a
+     * physical keyboard key): a soft shadow under the key, a
+     * darker bottom side-wall, and a gentle top-light gradient
+     * with a bright top edge — in all three themes. Built ONCE
+     * per panel (panels are cached), so typing render cost is
+     * unchanged; the touch area stays the full cell (the depth
+     * lives inside the 2dp visual inset, see [insetFace]).
+     * Pressed state sits lower: thinner wall, deeper shade.
+     */
+    private fun keycap(base: GradientDrawable, color: Int, pressed: Boolean, cornerDp: Int): LayerDrawable {
+        val dark = luminance(color) <= 0.55
+        val shadow = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(cornerDp).toFloat()
+            setColor(Color.argb(if (dark) 120 else 52, 0, 0, 0))
+        }
+        val wall = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(cornerDp).toFloat()
+            setColor(scaled(color, if (dark) 0.55f else 0.82f))
+        }
+        val layers = LayerDrawable(arrayOf(shadow, wall, base))
+        // Shadow peeks out at the bottom; face sits on the wall,
+        // leaving a 3dp side-wall rim (1dp when pressed down).
+        layers.setLayerInset(0, dp(1), dp(3), dp(1), 0)
+        layers.setLayerInset(1, 0, dp(1), 0, 0)
+        layers.setLayerInset(2, 0, 0, 0, dp(if (pressed) 1 else 3))
+        return layers
+    }
+
+    private fun keyFace(color: Int, pressed: Boolean = false): LayerDrawable {
+        val dark = luminance(color) <= 0.55
+        val face = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(8).toFloat()
+            orientation = GradientDrawable.Orientation.TOP_BOTTOM
+            colors = intArrayOf(
+                scaled(color, if (dark) 1.22f else 1.03f),
+                color,
+                scaled(color, if (dark) 0.92f else 0.97f)
+            )
+            // Bright top edge highlight (keycap rim light).
+            setStroke(
+                dp(1),
+                if (dark) Color.argb(70, 255, 255, 255)
+                else Color.argb(160, 255, 255, 255)
+            )
+            if (palette.stroke != Color.TRANSPARENT) {
+                setStroke(dp(1), palette.stroke)
+            }
+        }
+        return keycap(face, color, pressed, cornerDp = 8)
     }
 
     private fun shifted(color: Int): Int {
@@ -2284,9 +2614,21 @@ class SedaTypeInputMethodService : InputMethodService() {
         )
     }
 
+    /**
+     * v0.9.22: the key FACE is inset 2dp inside the button, so
+     * the visual Samsung gap survives while the touch area is
+     * the full cell — bigger hitbox than the visible key, zero
+     * dead space between keys.
+     */
+    private fun insetFace(face: Drawable): InsetDrawable =
+        InsetDrawable(face, dp(2), dp(2), dp(2), dp(2))
+
     private fun keyBackground(color: Int): StateListDrawable = StateListDrawable().apply {
-        addState(intArrayOf(android.R.attr.state_pressed), keyFace(shifted(color)))
-        addState(intArrayOf(), keyFace(color))
+        addState(
+            intArrayOf(android.R.attr.state_pressed),
+            insetFace(keyFace(shifted(color), pressed = true))
+        )
+        addState(intArrayOf(), insetFace(keyFace(color)))
     }
 
     /** Accent face for Enter / mic: gradient when the theme defines one (Aurora), else flat accent. */
@@ -2307,9 +2649,23 @@ class SedaTypeInputMethodService : InputMethodService() {
             }
             if (!oval && palette.stroke != Color.TRANSPARENT) setStroke(dp(1), palette.stroke)
         }
+        // The oval mic keeps its flat circle (keycap layers are
+        // rectangular); the enter pill gets the raised depth.
+        if (oval) {
+            return StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_pressed), face(true))
+                addState(intArrayOf(), face(false))
+            }
+        }
         return StateListDrawable().apply {
-            addState(intArrayOf(android.R.attr.state_pressed), face(true))
-            addState(intArrayOf(), face(false))
+            addState(
+                intArrayOf(android.R.attr.state_pressed),
+                insetFace(keycap(face(true), shifted(palette.accent), true, if (pill) 999 else 10))
+            )
+            addState(
+                intArrayOf(),
+                insetFace(keycap(face(false), palette.accent, false, if (pill) 999 else 10))
+            )
         }
     }
 
@@ -2447,9 +2803,10 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     /** Adds a view to a row with a weight; row height comes from the row itself. */
     private fun LinearLayout.addView(child: View, weight: Float) {
+        // v0.9.22: zero cell margins — every key's touch area is
+        // its full cell, so a touch near a border lands on the
+        // nearest key, never in a dead gap (Samsung feel).
         val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, weight)
-        lp.marginStart = dp(2)
-        lp.marginEnd = dp(2)
         addView(child, lp)
     }
 

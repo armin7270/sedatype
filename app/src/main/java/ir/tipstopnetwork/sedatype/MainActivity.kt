@@ -30,6 +30,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import ir.tipstopnetwork.sedatype.ime.KbSettings
+import ir.tipstopnetwork.sedatype.ime.KeyboardSize
 import ir.tipstopnetwork.sedatype.ime.KeyboardTheme
 import ir.tipstopnetwork.sedatype.speech.ErrLog
 import ir.tipstopnetwork.sedatype.speech.ContributionClient
@@ -81,6 +82,10 @@ class MainActivity : Activity() {
     // v0.9.7: keyboard theme chips + haptics toggle.
     private lateinit var themeButtons: Map<KeyboardTheme, Button>
     private lateinit var hapticsToggle: Button
+    // v0.9.22: suggestion strip + autocorrect toggles, keyboard size.
+    private lateinit var suggestToggle: Button
+    private lateinit var autocorrectToggle: Button
+    private var sizeButtons: Map<KeyboardSize, Button> = emptyMap()
     private lateinit var polishToggle: Button
     private lateinit var polishStatus: TextView
     private lateinit var polishKeyInput: EditText
@@ -387,7 +392,61 @@ class MainActivity : Activity() {
         }
         kbCard.addView(hapticsToggle, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
+        ).apply { bottomMargin = dp(8) })
+        // ---- v0.9.22: typing comfort (Samsung-style) -------------
+        kbCard.addView(TextView(this).apply {
+            text = "تایپ دستی: نوار پیشنهاد بالای کیبورد و تصحیح خودکار هنگام فاصله؛ " +
+                "ارتفاع کیبورد هم قابل تنظیم است (پیش‌فرض «متوسط» با کلیدهای درشت‌تر)."
+            textSize = 12f
+            setTextColor(TXT_SUB)
+            setPadding(0, dp(2), 0, dp(10))
+        })
+        val typingRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        suggestToggle = pillButton("پیشنهاد کلمه: روشن") {
+            KbSettings.setSuggestEnabled(
+                this@MainActivity, !KbSettings.isSuggestEnabled(this@MainActivity)
+            )
+            refreshThemeUi()
+        }
+        autocorrectToggle = pillButton("تصحیح خودکار: روشن") {
+            KbSettings.setAutocorrectEnabled(
+                this@MainActivity, !KbSettings.isAutocorrectEnabled(this@MainActivity)
+            )
+            refreshThemeUi()
+        }
+        typingRow.addView(suggestToggle, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ).apply { marginStart = dp(3); marginEnd = dp(3) })
+        typingRow.addView(autocorrectToggle, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ).apply { marginStart = dp(3); marginEnd = dp(3) })
+        kbCard.addView(typingRow)
+        kbCard.addView(TextView(this).apply {
+            text = "ارتفاع کیبورد"
+            textSize = 12.5f
+            setTextColor(TXT)
+            setPadding(0, dp(12), 0, dp(6))
+        })
+        val sizeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val createdSizes = mutableMapOf<KeyboardSize, Button>()
+        for (size in KeyboardSize.entries) {
+            val b = pillButton(size.labelFa) {
+                KbSettings.setSize(this@MainActivity, size)
+                refreshThemeUi()
+            }
+            createdSizes[size] = b
+            sizeRow.addView(b, LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { marginStart = dp(3); marginEnd = dp(3) })
+        }
+        sizeButtons = createdSizes
+        kbCard.addView(sizeRow)
         root.addView(kbCard)
 
         // ---- Cloud polish (v0.9) ---------------------------------
@@ -646,8 +705,9 @@ class MainActivity : Activity() {
         })
 
         root.addView(TextView(this).apply {
-            text = "صدای من — نسخه ۰٫۹٫۲۱ — موتور نیم‌فاصلهٔ عصبی روی گوشی واقعاً اجرا می‌شود: کتابخانهٔ اجرایی مایکروسافت با نام جدا (libonnxruntime_ms) کنار کتابخانهٔ شنوا قرار گرفت تا خطای لود نسخهٔ قبل رفع شود؛ " +
-                "فرهنگ لغت کامل‌تر نسخهٔ قبل و بقیهٔ امکانات سر جایشان است و صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
+            text = "صدای من — نسخه ۰٫۹٫۲۲ — تایپ دستی سامسونگی شد: کلیدهای درشت‌تر با ناحیه لمس سخاوتمندانه و بدون فاصله مرده، "
+                + "نوار پیشنهاد کلمه و تصحیح خودکار روی فرهنگ لغت داخلی و شخصی، و تنظیم ارتفاع کیبورد (کوچک/متوسط/بزرگ) در تنظیمات؛ "
+                + "دیکته و موتور نیم‌فاصله عصبی سر جایشان است و صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(TXT_FAINT)
             gravity = Gravity.CENTER
@@ -1068,6 +1128,21 @@ class MainActivity : Activity() {
         hapticsToggle.setTypeface(
             hapticsToggle.typeface, if (haptics) Typeface.BOLD else Typeface.NORMAL
         )
+        // v0.9.22 typing toggles + size chips.
+        val suggest = KbSettings.isSuggestEnabled(this)
+        suggestToggle.text = if (suggest) "پیشنهاد کلمه: روشن" else "پیشنهاد کلمه: خاموش"
+        suggestToggle.background = if (suggest) primaryGradient() else glassPill()
+        val autocorrect = KbSettings.isAutocorrectEnabled(this)
+        autocorrectToggle.text =
+            if (autocorrect) "تصحیح خودکار: روشن" else "تصحیح خودکار: خاموش"
+        autocorrectToggle.background =
+            if (autocorrect) primaryGradient() else glassPill()
+        val currentSize = KbSettings.getSize(this)
+        for ((size, b) in sizeButtons) {
+            val active = size == currentSize
+            b.background = if (active) primaryGradient() else glassPill()
+            b.setTypeface(b.typeface, if (active) Typeface.BOLD else Typeface.NORMAL)
+        }
     }
 
     // ----------------------------------------------------- polish (v0.9)

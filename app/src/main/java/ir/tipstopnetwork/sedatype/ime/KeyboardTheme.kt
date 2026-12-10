@@ -24,10 +24,35 @@ enum class KeyboardTheme(val id: String, val labelFa: String) {
     }
 }
 
+/**
+ * Keyboard height presets (v0.9.22). The dp value is the TOTAL
+ * keyboard budget (toolbar + suggestion strip + digits + letter
+ * rows + bottom row). MEDIUM is the Gboard-class default: the
+ * old 245dp budget squeezed six rows into LatinIME's five-row
+ * height, so letter keys landed near 40dp tall and ~26dp wide
+ * (13-key FA row) — the user's «دکمه‌ها خیلی کوچیکه» mistaps.
+ * LatinIME itself budgets 205.6dp for 4 rows + a 40dp strip;
+ * SedaType carries a toolbar and a digit row on top of that,
+ * hence 280dp medium / 315dp large.
+ */
+enum class KeyboardSize(val id: String, val labelFa: String, val heightDp: Int) {
+    SMALL("small", "کوچک", 252),
+    MEDIUM("medium", "متوسط", 280),
+    LARGE("large", "بزرگ", 315);
+
+    companion object {
+        fun fromId(id: String?): KeyboardSize =
+            entries.firstOrNull { it.id == id } ?: MEDIUM
+    }
+}
+
 object KbSettings {
     private const val PREFS = "sedatype_keyboard"
     private const val KEY_THEME = "kb_theme"
     private const val KEY_HAPTICS = "kb_haptics"
+    private const val KEY_SUGGEST = "kb_suggest"
+    private const val KEY_AUTOCORRECT = "kb_autocorrect"
+    private const val KEY_SIZE = "kb_size"
 
     fun getTheme(context: Context): KeyboardTheme =
         KeyboardTheme.fromId(
@@ -48,5 +73,37 @@ object KbSettings {
     fun setHapticsEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_HAPTICS, enabled).apply()
+    }
+
+    /** Suggestion strip above the keyboard (v0.9.22); default ON. */
+    fun isSuggestEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SUGGEST, true)
+
+    fun setSuggestEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_SUGGEST, enabled).apply()
+    }
+
+    /** Autocorrect on space/punctuation (v0.9.22); default ON, independent of the strip. */
+    fun isAutocorrectEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUTOCORRECT, true)
+
+    fun setAutocorrectEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_AUTOCORRECT, enabled).apply()
+    }
+
+    /** Keyboard height preset (v0.9.22); default MEDIUM (Gboard-class). */
+    fun getSize(context: Context): KeyboardSize =
+        KeyboardSize.fromId(
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_SIZE, KeyboardSize.MEDIUM.id)
+        )
+
+    fun setSize(context: Context, size: KeyboardSize) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_SIZE, size.id).apply()
     }
 }

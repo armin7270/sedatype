@@ -197,7 +197,56 @@ object LexiconCorrector {
         for (c in "کگ") put(c, 'ک')
     }
 
+    // v0.9.22: frequent-word ranking for the suggestion strip.
+    // The Lilak asset carries no frequency data, so completions
+    // rank by: this list first, then inflectional-suffix forms
+    // (کتاب‌ها/کتابی), then shorter length.
+    private val COMMON_WORDS = listOf(
+        "من", "تو", "او", "ما", "شما", "آنها", "این", "آن", "که", "را",
+        "به", "از", "در", "با", "برای", "است", "هست", "بود", "شد", "می‌شود",
+        "نمی‌شود", "می‌کنم", "می‌کنی", "می‌کند", "کردم", "کرد", "گفت", "گفتم",
+        "سلام", "خوب", "بد", "بزرگ", "کوچک", "جدید", "امروز", "فردا", "دیروز",
+        "حالا", "بعد", "قبل", "هم", "همه", "خیلی", "کم", "زیاد", "دیگر",
+        "کتاب", "خانه", "مدرسه", "کار", "روز", "شب", "سال", "ماه", "وقت",
+        "دوست", "مادر", "پدر", "بچه", "آدم", "مردم", "شهر", "ایران", "زندگی",
+        "می‌خواهم", "می‌خواهی", "می‌خواهد", "نمی‌خواهم", "می‌توانم", "باید",
+        "شاید", "اگر", "چون", "اما", "ولی", "یا", "تا", "روی", "زیر",
+        "پیش", "پس", "بین", "بدون", "درباره", "مثل", "هر", "هیچ", "کدام"
+    )
+    private val COMMON_RANK: Map<String, Int> =
+        COMMON_WORDS.withIndex().associate { (i, w) -> w to i }
+
+    // v0.9.22: small built-in English completion list for the EN
+    // layout's strip (no English autocorrect — completions only,
+    // so nothing Latin is ever mangled).
+    private val COMMON_EN = listOf(
+        "the", "be", "to", "of", "and", "a", "in", "that", "it", "was",
+        "for", "on", "are", "with", "as", "his", "they", "at", "this",
+        "have", "from", "one", "had", "by", "but", "not", "what", "all",
+        "were", "when", "your", "can", "said", "there", "use", "each",
+        "which", "she", "how", "their", "will", "other", "about", "out",
+        "many", "then", "them", "these", "two", "more", "write", "like",
+        "see", "him", "has", "look", "day", "could", "come", "did",
+        "hello", "thanks", "please", "yes", "okay", "good", "morning",
+        "today", "tomorrow", "time", "people", "way", "man", "thing",
+        "woman", "life", "child", "world", "school", "state", "family",
+        "student", "group", "country", "problem", "hand", "part",
+        "place", "case", "week", "company", "system", "program",
+        "question", "work", "night", "point", "home", "water", "room",
+        "mother", "area", "money", "story", "fact", "month", "right",
+        "study", "book", "eye", "job", "word", "business", "issue",
+        "side", "kind", "head", "house", "service", "friend", "father",
+        "power", "hour", "game", "line", "end", "member", "law", "car",
+        "city", "name", "team", "minute", "idea", "body", "back",
+        "parent", "face", "level", "office", "door", "health", "person"
+    )
+
     @Volatile private var entries: Set<String>? = null
+    // v0.9.22: entries sorted by normalized key, for binary-search
+    // prefix completion in the suggestion strip (per-keystroke,
+    // must stay sub-millisecond on the UI thread).
+    @Volatile private var sortedKeys: Array<String>? = null
+    @Volatile private var sortedWords: Array<String>? = null
     @Volatile private var byKey: Map<String, List<String>>? = null
     @Volatile private var byLength: Map<Int, List<String>>? = null
     @Volatile private var byConfKey: Map<String, List<String>>? = null
@@ -263,6 +312,11 @@ object LexiconCorrector {
                     byKey = keyMap
                     byLength = lenMap
                     byConfKey = confMap
+                    // v0.9.22: prefix-completion index.
+                    val pairs = set.map { keyOf(it) to it }
+                        .sortedBy { it.first }
+                    sortedKeys = pairs.map { it.first }.toTypedArray()
+                    sortedWords = pairs.map { it.second }.toTypedArray()
                     entries = set
                     entryCount = set.size
                     ErrLog.log(app, "lexicon", "lexicon loaded: entries=${set.size}")
@@ -355,6 +409,105 @@ object LexiconCorrector {
                 isProtected(split.first))
         ) return true
         return false
+    }
+
+    /**
+     * v0.9.22 suggestion-strip candidates for the word being
+     * typed (manual typing, UI thread — cheap paths only, never
+     * the typo scan): learned PERSONAL forms first (the user's
+     * own vocabulary outranks the general lexicon), then a
+     * confident correction when one exists (form fix / confusion
+     * candidate — ایرانسر→ایرانسل), then prefix completions
+     * ranked common-first. The typed word itself is never
+     * returned (the strip shows it verbatim in its own slot).
+     */
+    fun suggest(context: Context, word: String, limit: Int = 2): List<String> {
+        val core = word.trimEnd('‌', 'ـ')
+        if (core.length < 2 || core.length > MAX_TOKEN_LEN) return emptyList()
+        if (core.any { it.isDigit() }) return emptyList()
+        val out = ArrayList<String>(limit + 1)
+        fun add(w: String?) {
+            if (w != null && w != core && w !in out && out.size < limit) out.add(w)
+        }
+        // Personal first: exact learned replacement, then learned
+        // forms the typed prefix is heading toward.
+        try {
+            add(PersonalDictionary.replacementFor(context, core))
+            val pk = keyOf(core)
+            for (pair in PersonalDictionary.allPairs(context)) {
+                if (out.size >= limit) break
+                if (keyOf(pair.right).startsWith(pk) &&
+                    keyOf(pair.right) != pk
+                ) {
+                    add(pair.right)
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        val set = entries ?: return out
+        val key = keyOf(core)
+        // Confident correction (cheap paths only): canonical form
+        // sharing the key, else the unique confusion candidate.
+        // Protected tokens and lexicon words get completions only.
+        if (!set.contains(core) && !isProtected(core)) {
+            val tokenZwnj = core.contains('‌')
+            val wholeForm = byKey?.get(key)
+                ?.filter { !tokenZwnj || it.contains('‌') }
+                ?.maxByOrNull { it.length }
+                ?.takeIf { it != core }
+            add(wholeForm)
+            if (wholeForm == null && core.length >= 4) {
+                byConfKey?.let { add(confusionCandidate(core, key, it, tokenZwnj)) }
+            }
+        }
+        // Prefix completions via the sorted index.
+        if (out.size < limit) {
+            for (w in completions(key, limit - out.size + 2)) add(w)
+        }
+        return out
+    }
+
+    /** Ranked prefix completions for a normalized [prefixKey]. */
+    private fun completions(prefixKey: String, want: Int): List<String> {
+        val keys = sortedKeys ?: return emptyList()
+        val words = sortedWords ?: return emptyList()
+        if (prefixKey.length < 2) return emptyList()
+        var lo = 0
+        var hi = keys.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (keys[mid] < prefixKey) lo = mid + 1 else hi = mid
+        }
+        val found = ArrayList<String>()
+        var i = lo
+        // Bounded scan: a 2-letter prefix can match thousands.
+        while (i < keys.size && found.size < 400 &&
+            keys[i].startsWith(prefixKey)
+        ) {
+            if (keys[i].length > prefixKey.length) found.add(words[i])
+            i++
+        }
+        if (found.isEmpty()) return emptyList()
+        fun score(w: String): Int {
+            COMMON_RANK[w]?.let { return it }
+            val rest = keyOf(w).removePrefix(prefixKey)
+            val suffixBonus = when (rest) {
+                "ها", "های", "هایی", "ی" -> 0
+                "ام", "ات", "اش", "مان", "تان", "شان" -> 8
+                "م", "ت", "ش" -> 16
+                else -> 40
+            }
+            return 1000 + suffixBonus + w.length * 4
+        }
+        return found.sortedBy { score(it) }.take(want)
+    }
+
+    /** v0.9.22: English completions for the EN strip (list-only). */
+    fun suggestEnglish(word: String, limit: Int = 2): List<String> {
+        val w = word.lowercase()
+        if (w.length < 2 || !w.all { it in 'a'..'z' }) return emptyList()
+        return COMMON_EN.filter { it.length > w.length && it.startsWith(w) }
+            .take(limit)
     }
 
     /** Normalized lookup key: ZWNJ removed, Arabic letter variants folded. */
