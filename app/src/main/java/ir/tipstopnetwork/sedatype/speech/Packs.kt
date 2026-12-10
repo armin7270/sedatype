@@ -182,6 +182,20 @@ object Packs {
 
     fun readyPacks(context: Context): List<PackDef> = ALL.filter { isReady(context, it) }
 
+    /**
+     * v0.9.6: STRICT readiness — every declared file must exist with
+     * its EXACT expected byte size (no tolerance). Used as a
+     * pre-flight before any native recognizer call, so a corrupt or
+     * truncated download can never reach the native layer.
+     */
+    fun strictReady(context: Context, def: PackDef): Boolean {
+        if (def.files.isEmpty()) return isReady(context, def)
+        return def.files.all {
+            val f = file(context, def, it.rel)
+            f.exists() && f.length() == it.bytes
+        }
+    }
+
     /** Bytes currently on disk for this pack (best effort). */
     fun diskSize(context: Context, def: PackDef): Long = when (def.kind) {
         PackKind.TINYASR_STOCK -> ModelStore.downloadedSize(context) +
@@ -328,6 +342,8 @@ object Packs {
                 }
             }
             if (!isReady(context, def)) throw IOException("راستی‌آزمایی پک کامل نشد")
+            // v0.9.6: a fresh Shenava download clears the broken flag.
+            if (def.id == ID_SHENAVA) SpeechSettings.setShenavaBroken(context, false)
             mirrorUsed[def.id] = mirror
             onProgress(100, total)
             finishLog(true, mirror, null)
