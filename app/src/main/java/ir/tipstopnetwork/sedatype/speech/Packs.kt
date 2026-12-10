@@ -46,8 +46,11 @@ data class PackDef(
     val shownBytes: Long get() = if (displayBytes > 0L) displayBytes else totalBytes
 }
 
+// v0.9.4: hf-mirror.com is the PRIMARY host (huggingface.co is
+// barely reachable/slow from Iran); Downloader.fetch automatically
+// adds huggingface.co as the fallback host for these URLs.
 private fun hf(repo: String, file: String, bytes: Long) =
-    PackFile("https://huggingface.co/$repo/resolve/main/$file", file, bytes)
+    PackFile("https://hf-mirror.com/$repo/resolve/main/$file", file, bytes)
 
 object Packs {
 
