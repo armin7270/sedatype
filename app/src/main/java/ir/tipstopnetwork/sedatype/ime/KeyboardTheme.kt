@@ -33,12 +33,15 @@ enum class KeyboardTheme(val id: String, val labelFa: String) {
  * (13-key FA row) — the user's «دکمه‌ها خیلی کوچیکه» mistaps.
  * LatinIME itself budgets 205.6dp for 4 rows + a 40dp strip;
  * SedaType carries a toolbar and a digit row on top of that,
- * hence 280dp medium / 315dp large.
+ * hence 280dp medium / 315dp large. v0.9.25: the Gboard
+ * layout brings the separate digit row back, so every preset
+ * grows (288/320/356) — letter rows keep their Samsung-era
+ * height instead of shrinking into mistap territory.
  */
 enum class KeyboardSize(val id: String, val labelFa: String, val heightDp: Int) {
-    SMALL("small", "کوچک", 252),
-    MEDIUM("medium", "متوسط", 280),
-    LARGE("large", "بزرگ", 315);
+    SMALL("small", "کوچک", 288),
+    MEDIUM("medium", "متوسط", 320),
+    LARGE("large", "بزرگ", 356);
 
     companion object {
         fun fromId(id: String?): KeyboardSize =
@@ -53,6 +56,7 @@ object KbSettings {
     private const val KEY_SUGGEST = "kb_suggest"
     private const val KEY_AUTOCORRECT = "kb_autocorrect"
     private const val KEY_SIZE = "kb_size"
+    private const val KEY_SPEECH_CORRECT = "kb_speech_correct"
 
     fun getTheme(context: Context): KeyboardTheme =
         KeyboardTheme.fromId(
@@ -101,6 +105,23 @@ object KbSettings {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getString(KEY_SIZE, KeyboardSize.MEDIUM.id)
         )
+
+    /**
+     * Speech spelling correction (v0.9.25, «تصحیح املایی
+     * گفتار»): when ON (default) dictation finals pass the
+     * conservative lexicon guards; when OFF the raw ASR text
+     * is kept exactly as recognized (cleaner + neural ZWNJ
+     * only) — the user's escape hatch if correction ever
+     * mangles healthy words again.
+     */
+    fun isSpeechCorrectEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SPEECH_CORRECT, true)
+
+    fun setSpeechCorrectEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_SPEECH_CORRECT, enabled).apply()
+    }
 
     fun setSize(context: Context, size: KeyboardSize) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

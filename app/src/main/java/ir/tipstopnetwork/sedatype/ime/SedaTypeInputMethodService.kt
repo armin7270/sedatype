@@ -579,7 +579,7 @@ class SedaTypeInputMethodService : InputMethodService() {
                 0, LinearLayout.LayoutParams.MATCH_PARENT, 3f))
             // v0.9.3 Enter audit: even the fallback gets an Enter.
             val enter = Button(this).apply {
-                text = "↵"
+                text = "→"
                 setOnClickListener { sendEnter() }
             }
             util.addView(enter, LinearLayout.LayoutParams(
@@ -605,7 +605,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         val noEnterAction = options and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0
         val label = if (!noEnterAction &&
             (action == EditorInfo.IME_ACTION_SEND || action == EditorInfo.IME_ACTION_SEARCH)
-        ) "➜" else "↵"
+        ) "➜" else "→"
         for (b in enterButtons) b.text = label
     }
 
@@ -671,14 +671,14 @@ class SedaTypeInputMethodService : InputMethodService() {
         root.addView(digits)
         root.addView(sym1)
         root.addView(sym2)
-        // Bottom row, visual left→right (controls on the left,
-        // as the user asked): [↵] [⌫] [🌐] [space] [ابج].
+        // Bottom row, visual left→right (v0.9.25 Gboard order):
+        // [ابج] [🌐] [space] [⌫] [blue circle Enter].
         val back = fixedRow(rtl = false)
-        back.addView(enterKey("symbols"), weight = 1.2f)
+        back.addView(actionKey("ابج", special = true) { showView(layoutPanel()) }, weight = 1.45f)
+        back.addView(globeKey(), weight = 0.95f)
+        back.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 2.9f)
         back.addView(backspaceKey(special = true), weight = 1.0f)
-        back.addView(globeKey(), weight = 0.9f)
-        back.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 2.6f)
-        back.addView(actionKey("ابج", special = true) { showView(layoutPanel()) }, weight = 1.1f)
+        back.addView(enterKey("symbols"), weight = 1.55f)
         root.addView(back)
         // v0.9.14 (FIX C): arithmetic heights.
         registerPanelRows(
@@ -729,7 +729,12 @@ class SedaTypeInputMethodService : InputMethodService() {
                 // pills, centre candidate in brand accent. The
                 // touch cell is unchanged (full slot).
                 setTextColor(if (slot == 1) palette.accentText else palette.onSurface)
-                background = suggestionPill(centre = slot == 1)
+                // v0.9.25: the glass pill is cached in the tag
+                // and only shown while the slot carries text —
+                // an empty slot must not draw an empty pill
+                // (user screenshot: blank chips in the strip).
+                tag = suggestionPill(centre = slot == 1)
+                background = null
                 if (slot == 1) setTypeface(typeface, Typeface.BOLD)
                 setOnClickListener { v ->
                     keyHaptic(v)
@@ -739,7 +744,9 @@ class SedaTypeInputMethodService : InputMethodService() {
             suggestButtons.add(b)
             row.addView(b, weight = 1f)
         }
-        row.addView(iconKey("⚙") { openApp() }, weight = 0.62f)
+        // v0.9.25 Gboard top bar: mic left, suggestion chips
+        // centre, apps/settings grid at the right.
+        row.addView(iconKey("⊞") { openApp() }, weight = 0.62f)
         return row
     }
 
@@ -769,7 +776,10 @@ class SedaTypeInputMethodService : InputMethodService() {
             // suggestion slots go blank.
             suggestWord = ""
             suggestCandidates = emptyList()
-            for (b in suggestButtons) b.text = ""
+            for (b in suggestButtons) {
+                b.text = ""
+                b.background = null
+            }
             return
         }
         if (suggestButtons.isEmpty()) return
@@ -791,6 +801,12 @@ class SedaTypeInputMethodService : InputMethodService() {
             // strip is 3 consecutive buttons in suggestButtons.
             for ((idx, b) in suggestButtons.withIndex()) {
                 b.text = slots[idx % 3]
+                // v0.9.25: pill only behind real text.
+                b.background = if (slots[idx % 3].isEmpty()) {
+                    null
+                } else {
+                    b.tag as? android.graphics.drawable.Drawable
+                }
             }
             if (word.length >= 2 && suggestCandidates.isNotEmpty() &&
                 word != lastSuggestLoggedWord && suggestLogCount < 30
@@ -848,76 +864,81 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun buildTextKeyboard(): View {
         val root = keyboardRoot()
 
-        // v0.9.23 Samsung top bar: ONE row — [🎤] suggestions [⚙]
-        // (see suggestionStrip). No separate toolbar row and NO
-        // separate number row (Samsung reference): digits are
-        // long-press hints on row 1, so the freed height goes to
-        // bigger letter rows (units below; coords rowsDp proves
-        // it in the device log).
+        // v0.9.25 Gboard top bar: [🎤] suggestion chips [⊞]
+        // (see suggestionStrip), then the separate Persian
+        // digit row, three letter rows and the Gboard bottom
+        // row — exact visual left→right order from the user's
+        // own Gboard screenshot (his hand's habit; supersedes
+        // the v0.9.23 Samsung layout).
         val strip = suggestionStrip(english = false)
         root.addView(strip)
+        val digits = numberRow()
+        root.addView(digits)
 
-        // Letter rows in exact visual left→right order (specs in
-        // PersianKeyboardLayout; direction = user's decision:
-        // controls LEFT, ض at the RIGHT end of row 1):
-        //   چ ج ح خ ه ع غ ف ق ص ض   (long-press ~ ۰ ۹ … ۱)
-        //   گ ک م ن ت ا ل ب ی س ش   (long-press ) ك * & ة آ ریال # ئ @ !)
-        //   ⌫ ث و پ د ذ ر ز ژ ط ظ   (پ long-press = نیم‌فاصله)
+        // Letter rows visual left→right (PersianKeyboardLayout):
+        //   ض ص ث ق ف غ ع ه خ ح ج
+        //   ش س ی ب ل ا ت ن م ک گ
+        //   ظ ط ژ ز ر ذ د پ و چ ⌫   (grey backspace at the RIGHT)
         val letterRows = ArrayList<View>()
         PersianKeyboardLayout.LETTER_ROWS.forEachIndexed { index, row ->
             val r = fixedRow(rtl = false)
-            if (index == PersianKeyboardLayout.LETTER_ROWS.lastIndex) {
-                // Wide backspace at the LEFT end of row 3.
-                r.addView(backspaceKey(special = true), weight = 1.35f)
-            }
             for ((letter, hint) in row) {
                 r.addView(faLetterKey(letter, hint), weight = 1f)
+            }
+            if (index == PersianKeyboardLayout.LETTER_ROWS.lastIndex) {
+                r.addView(backspaceKey(special = true), weight = 1f)
             }
             root.addView(r)
             letterRows.add(r)
         }
 
-        // Bottom row, visual left→right (Samsung structure,
-        // controls on the left per the user's decision):
-        // [blue ↵] [!#1] [😊] [🌐] [space «فارسی»] [⇆] [،] [.]
-        // Space long-press commits ZWNJ (نیم‌فاصله); the cursor
-        // key taps = one step back, long-press = one step fwd.
+        // Bottom row, visual left→right (Gboard screenshot):
+        // [؟۱۲۳ grey pill] [😊/،] [🌐] [space «فارسی»] [⇆]
+        // [.] [blue circle Enter]. Emoji tap opens the panel,
+        // long-press commits ،; space long-press commits ZWNJ;
+        // the cursor key taps = one step back, long-press fwd.
         val util = fixedRow(rtl = false)
-        util.addView(enterKey("letters"), weight = 1.35f)
-        util.addView(symbolsKey(), weight = 1.1f)
-        util.addView(actionKey("😊", special = true, textSizeSp = 20f) {
+        util.addView(symbolsKey(english = false), weight = 1.45f)
+        val emoji = actionKey("😊", special = true, textSizeSp = 20f) {
             showView(emojiPanel())
-        }, weight = 0.9f)
-        util.addView(globeKey(), weight = 0.9f)
+        }
+        emoji.setOnLongClickListener { v ->
+            keyHaptic(v)
+            commit(PersianKeyboardLayout.COMMA)
+            true
+        }
+        util.addView(emoji, weight = 0.95f)
+        util.addView(globeKey(), weight = 0.95f)
         val space = actionKey(SPACE_LABEL) { commit(" ") }
         space.setOnLongClickListener { v ->
             keyHaptic(v)
             commit(PersianKeyboardLayout.ZWNJ)
             true
         }
-        util.addView(space, weight = 3.2f)
+        util.addView(space, weight = 2.9f)
         val cursor = actionKey("⇆", special = true) { moveCursor(-1) }
         cursor.setOnLongClickListener { v ->
             keyHaptic(v)
             moveCursor(1)
             true
         }
-        util.addView(cursor, weight = 0.85f)
-        util.addView(textKey(PersianKeyboardLayout.COMMA), weight = 0.75f)
+        util.addView(cursor, weight = 0.9f)
         val period = textKey(PersianKeyboardLayout.PERIOD)
         period.setOnLongClickListener {
             showView(symbolsPanel())
             true
         }
-        util.addView(period, weight = 0.75f)
+        util.addView(period, weight = 0.8f)
+        util.addView(enterKey("letters"), weight = 1.55f)
         root.addView(util)
 
-        // Arithmetic heights: strip 0.78 + 3 letter rows at
-        // 1.21 (the removed number row's 0.62 redistributed)
-        // + bottom 1.08 — same total budget, bigger letters.
-        val faRows = listOf(strip) + letterRows + listOf(util)
-        val faUnits = listOf(0.78f) +
-            List(letterRows.size) { 1.21f } + listOf(1.08f)
+        // Arithmetic heights: strip 0.72 + digits 0.78 + three
+        // letter rows at 1.0 + bottom 1.12. The size presets
+        // grew with the digit row's return (288/320/356dp), so
+        // letter rows keep their height — no mistap shrink.
+        val faRows = listOf(strip, digits) + letterRows + listOf(util)
+        val faUnits = listOf(0.72f, 0.78f) +
+            List(letterRows.size) { 1.0f } + listOf(1.12f)
         registerPanelRows(
             root, faRows, faUnits,
             topPadPx = dp(3), bottomPadPx = 0, marginPx = 0
@@ -926,7 +947,7 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     /**
-     * One Persian letter key with its Samsung corner hint
+     * One Persian letter key with its corner hint
      * (v0.9.23): tap commits the letter, long-press commits the
      * hint (digit / secondary symbol / ریال / ZWNJ). The hint is
      * a non-clickable overlay in the top corner; the button
@@ -935,10 +956,12 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun faLetterKey(letter: String, hint: String): View {
         val cell = FrameLayout(this)
         val b = textKey(letter)
-        b.setOnLongClickListener { v ->
-            keyHaptic(v)
-            commit(hint)
-            true
+        if (hint.isNotEmpty()) {
+            b.setOnLongClickListener { v ->
+                keyHaptic(v)
+                commit(hint)
+                true
+            }
         }
         cell.addView(
             b,
@@ -982,20 +1005,25 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     /**
-     * The !#1 symbols key (v0.9.23): Samsung's label, forced LTR
-     * so it can never render reversed (the old ؟۱۲۳ showed as
-     * ۱۲۳؟ in the user's screenshot).
+     * The symbols key (v0.9.25 Gboard): FA label ۱۲۳؟ renders
+     * RTL exactly like the user's screenshot; EN label ?123
+     * forced LTR. Grey pill face via the special key colour.
      */
-    private fun symbolsKey(): Button =
-        actionKey(PersianKeyboardLayout.SYMBOLS_LABEL, special = true) {
+    private fun symbolsKey(english: Boolean): Button =
+        actionKey(
+            if (english) PersianKeyboardLayout.EN_SYMBOLS_LABEL
+            else PersianKeyboardLayout.SYMBOLS_LABEL,
+            special = true
+        ) {
             showView(symbolsPanel())
-        }.apply { textDirection = View.TEXT_DIRECTION_LTR }
+        }.apply {
+            if (english) textDirection = View.TEXT_DIRECTION_LTR
+        }
 
     /**
-     * The blue enter, shared by all panels (v0.9.3). v0.9.23:
-     * a normal Samsung-style rounded RECTANGLE again — the
-     * v0.9.11 fully-rounded pill rendered as a big blue circle
-     * that wrecked the bottom row in the user's screenshot.
+     * The blue enter, shared by all panels (v0.9.3). v0.9.25:
+     * Gboard's blue CIRCLE at the right end of the bottom row
+     * (the user's habitual keyboard), arrow pointing right.
      * It still flows
      * through the same weighted layout as every other key
      * (uniform 2dp side margins, full row height), and every
@@ -1015,7 +1043,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             minHeight = 0; minimumHeight = 0; minWidth = 0; minimumWidth = 0
             stateListAnimator = null
             elevation = dp(1).toFloat()
-            background = accentFace(pill = false)
+            background = accentFace(oval = true)
             setOnClickListener { v ->
                 keyHaptic(v)
                 sendEnter(panel)
@@ -1067,23 +1095,27 @@ class SedaTypeInputMethodService : InputMethodService() {
         r3.addView(del, weight = 1.3f)
         root.addView(r3)
 
-        // v0.9.11: mirror the FA row (LTR here, so add order =
-        // screen order): [123] [😊] [🌐] [space «English»] [.]
-        // [blue round enter].
-        // v0.9.14 (FIX C): attached to the root (was missing,
-        // same as the FA panel) + arithmetic heights.
+        // v0.9.25 Gboard bottom row, same control places as FA:
+        // [?123 grey pill] [😊/,] [🌐] [space «English»] [.]
+        // [blue circle Enter].
         val util = fixedRow(rtl = false)
-        util.addView(symbolsKey(), weight = 1.1f)
-        util.addView(actionKey("😊", special = true, textSizeSp = 20f) {
+        util.addView(symbolsKey(english = true), weight = 1.45f)
+        val emoji = actionKey("😊", special = true, textSizeSp = 20f) {
             showView(emojiPanel())
-        }, weight = 0.9f)
-        util.addView(globeKey(), weight = 0.9f)
-        util.addView(actionKey(EN_SPACE_LABEL) { commit(" ") }, weight = 3.6f)
+        }
+        emoji.setOnLongClickListener { v ->
+            keyHaptic(v)
+            commit(",")
+            true
+        }
+        util.addView(emoji, weight = 0.95f)
+        util.addView(globeKey(), weight = 0.95f)
+        util.addView(actionKey(EN_SPACE_LABEL) { commit(" ") }, weight = 3.4f)
         util.addView(textKey(PersianKeyboardLayout.PERIOD), weight = 0.8f)
-        util.addView(enterKey("letters"), weight = 1.2f)
+        util.addView(enterKey("letters"), weight = 1.55f)
         root.addView(util)
         val enRows = listOf(strip, digits, qwerty, asdf, r3, util)
-        val enUnits = listOf(0.78f, 0.62f, 1f, 1f, 1f, 1.08f)
+        val enUnits = listOf(0.72f, 0.78f, 1f, 1f, 1f, 1.12f)
         registerPanelRows(
             root, enRows, enUnits,
             topPadPx = dp(3), bottomPadPx = 0, marginPx = 0
@@ -1329,7 +1361,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)
         ))
         bottomRow.addView(enterKey("voice"), LinearLayout.LayoutParams(
-            dp(64), dp(44)
+            dp(52), dp(52)
         ).apply { marginStart = dp(10) })
         area().also { a ->
             a.addView(bottomRow, LinearLayout.LayoutParams(
@@ -2547,7 +2579,7 @@ class SedaTypeInputMethodService : InputMethodService() {
                     "rowsDp=$rowHeightsDp size=${KbSettings.getSize(this).id} " +
                     "bottomRowTop=$brTop bottomRowBottom=$brBottom " +
                     "screenH=$lastDisplayHPx frameBottom=${rect.bottom} " +
-                    "skin=tipstop24 theme=${appliedTheme?.id}"
+                    "skin=tipstop24 layout=gboard25 theme=${appliedTheme?.id}"
             )
         }
     }
@@ -3113,19 +3145,19 @@ private data class GboardPalette(
          * glow; readability first, effect second.
          */
         val Light = GboardPalette(
-            background = Color.parseColor("#EFF4FA"),
+            background = Color.parseColor("#E8ECF3"),
             key = Color.parseColor("#FFFFFFFF"),
             keyBorder = Color.TRANSPARENT,
-            specialKey = Color.parseColor("#E2EEF9"),
-            altBackground = Color.parseColor("#EAF3EF"),
-            altKey = Color.parseColor("#E1ECF7"),
+            specialKey = Color.parseColor("#D9E1ED"),
+            altBackground = Color.parseColor("#E8ECF3"),
+            altKey = Color.parseColor("#D9E1ED"),
             onSurface = Color.parseColor("#14202E"),
             statusText = Color.parseColor("#43536A"),
             accent = Color.parseColor("#1B7FD4"),
             stroke = Color.parseColor("#662196F3"),
             accentEnd = Color.parseColor("#29A8F5"),
-            bgTop = Color.parseColor("#F7FBF9"),
-            bgBottom = Color.parseColor("#EAF3EF"),
+            bgTop = Color.parseColor("#F2F5FA"),
+            bgBottom = Color.parseColor("#E6EBF3"),
             boardGlow = Color.parseColor("#1F2196F3"),
             glow = Color.parseColor("#262196F3"),
             accentText = Color.parseColor("#1565C0"),

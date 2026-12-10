@@ -73,6 +73,22 @@ import java.util.zip.GZIPInputStream
  *    one-letter deletion (کردنها→کردها — rejected; ASR
  *    emits plurals ZWNJ-less, and [EXTRA_FORMS] now gives
  *    کردنها its canonical ZWNJ form-fix instead).
+ *  - v0.9.25: the 0.9.24 device log showed the lexicon
+ *    mangling valid spoken Persian and tech plurals
+ *    (نمی‌کنه→نمی‌کنده، نمیشه→همیشه، مشتری‌ها→مشتری‌گرا،
+ *    سرورهای→سروده‌ای، بی‌بی‌پی→بی‌بی‌سی، مرسی→ملسی).
+ *    Four new guards: PLURAL tokens (…ها/…های/…هایی with a
+ *    valid or ≥4-char stem) get form fixes only, never a
+ *    confusion/typo replacement; colloquial paradigms
+ *    (می‌کنه/نمی‌کنه، می‌خوام، می‌شه/نمیشه، تونستی، اینجوری،
+ *    مرسی…) are protected and می/نمی-shaped tokens are never
+ *    register-formalized; the confusion pass needs ≥5 chars
+ *    (≤1 differing position under 7); and a typo candidate
+ *    must be a common/proper/tech word or a pure phonetic
+ *    (confusion-group) substitution — rare look-alikes
+ *    (پرتکلای→پرتکلفی، کانفلی→کانلی، اینوی→مینوی) no longer
+ *    win. Tech vocabulary grew (بی‌بی‌پی، کانفیگ، مشتری،
+ *    دامنه، کیبورد + their plurals).
  *
  * Loading is lazy and off-thread: the first final kicks off the
  * load and is itself left uncorrected; later finals are checked
@@ -115,7 +131,25 @@ object LexiconCorrector {
         "بودم", "بودی", "بوده", "بودیم", "بودید", "بودن",
         "خوردم", "خوردی", "خورده", "خوردیم", "خوردید", "خوردن",
         "دادم", "دادی", "داده", "دادیم", "دادید", "دادن",
-        "بذار", "بذارم", "بذاری", "بذاره", "بذاریم", "بذارید", "بذارن"
+        "بذار", "بذارم", "بذاری", "بذاره", "بذاریم", "بذارید", "بذارن",
+        "می‌کنم", "می‌کنی", "می‌کنه", "می‌کنیم", "می‌کنین", "می‌کنن",
+        "نمی‌کنم", "نمی‌کنی", "نمی‌کنه", "نمی‌کنیم", "نمی‌کنین", "نمی‌کنن",
+        "می‌خوام", "می‌خوای", "می‌خواد", "می‌خوایم", "می‌خواین", "می‌خوان",
+        "نمی‌خوام", "نمی‌خوای", "نمی‌خواد", "نمی‌خوایم", "نمی‌خواین", "نمی‌خوان",
+        "می‌شه", "نمی‌شه", "میشه", "نمیشه", "بشه", "نشه",
+        "می‌تونم", "می‌تونی", "می‌تونه", "می‌تونیم", "می‌تونین", "می‌تونن",
+        "نمی‌تونم", "نمی‌تونی", "نمی‌تونه", "نمی‌تونیم", "نمی‌تونین", "نمی‌تونن",
+        "تونستم", "تونستی", "تونست", "تونستیم", "تونستین", "تونستن",
+        "نتونستم", "نتونستی", "نتونست", "نتونستیم", "نتونستین", "نتونستن",
+        "میام", "میای", "میاد", "میایم", "میاین", "میان",
+        "نمیام", "نمیای", "نمیاد", "نمیایم", "نمیاین", "نمیان",
+        "میرم", "میری", "میره", "میریم", "میرین", "میرن",
+        "نمیرم", "نمیری", "نمیره", "نمیریم", "نمی‌رین", "نمی‌رن",
+        "میگم", "میگی", "میگه", "میگیم", "میگین", "میگن",
+        "نمیگم", "نمیگی", "نمیگه", "نمیگیم", "نمیگین", "نمیگن",
+        "میدونم", "میدونی", "میدونه", "میدونیم", "میدونین", "میدونن",
+        "نمیدونم", "نمیدونی", "نمیدونه", "نمیدونیم", "نمیدونین", "نمیدونن",
+        "اینجوری", "اونجوری", "همینجوری", "همونجوری", "مرسی"
     )
     private val PROTECTED_KEYS: Set<String> = PROTECTED_FORMS.map { keyOf(it) }.toSet()
 
@@ -160,7 +194,12 @@ object LexiconCorrector {
     // ZWNJ component (بی‌پنل is protected via پنل).
     private val TECH_TERMS = setOf(
         "کلودفلر", "وی‌پی‌ان", "پروتکل", "دیزاین", "پنل",
-        "بی‌پی‌بی", "ورکر", "تونل", "سرور"
+        "بی‌پی‌بی", "ورکر", "تونل", "سرور",
+        "بی‌بی‌پی", "کانفیگ", "مشتری", "دامنه", "کیبورد",
+        "سرورها", "سرور‌های", "دامنه‌ها", "دامنه‌های",
+        "مشتری‌ها", "مشتری‌های", "کیبوردها", "کیبوردهای",
+        "کانفیگ‌ها", "کانفیگ‌های", "پروتکل‌ها", "پروتکل‌های",
+        "بی‌بی‌پی‌ها", "پنل‌ها", "تونل‌ها", "ورکرها"
     )
     private val TECH_KEYS: Set<String> = TECH_TERMS.map { keyOf(it) }.toSet()
 
@@ -181,7 +220,9 @@ object LexiconCorrector {
         "بچه‌ها", "بچه‌های", "دختر‌ها", "پسر‌ها", "زن‌ها", "مرد‌ها",
         "دوست‌ها", "همسایه‌ها", "شب‌ها", "سال‌ها", "ماه‌ها", "آدم‌ها",
         "مردم‌ها", "خانه‌ها", "مدرسه‌ها", "خیابان‌ها", "ماشین‌ها",
-        "گوشی‌ها", "برنامه‌ها", "فیلم‌ها"
+        "گوشی‌ها", "برنامه‌ها", "فیلم‌ها",
+        "سرور‌ها", "دامنه‌ها", "مشتری‌ها", "کیبورد‌ها",
+        "کانفیگ‌ها", "پروتکل‌ها"
     )
 
     // v0.9.15: Persian phonetic confusion groups folded to a
@@ -365,6 +406,7 @@ object LexiconCorrector {
         if (isProtected(w)) return true
         val set = entries
         if (set != null && w in set) return true
+        if (set != null && isPluralGuarded(w, set)) return true
         if (keyOf(w) in PROPER_KEYS) return true
         return try {
             PersonalDictionary.allPairs(context).any {
@@ -392,11 +434,12 @@ object LexiconCorrector {
         if (w.length !in 3..MAX_TOKEN_LEN) return false
         if (PersonalDictionary.replacementFor(context, w) != null) return true
         if (set.contains(w) || isProtected(w)) return true
+        if (isPluralGuarded(w, set)) return true
         val key = keyOf(w)
         if (!byKey?.get(key).isNullOrEmpty()) return true
         val tokenZwnj = w.contains('‌')
         val confMap = byConfKey
-        if (w.length >= 4 && confMap != null &&
+        if (w.length >= 5 && confMap != null &&
             confusionCandidate(w, key, confMap, tokenZwnj) != null
         ) return true
         val lenMap = byLength
@@ -449,14 +492,16 @@ object LexiconCorrector {
         // Confident correction (cheap paths only): canonical form
         // sharing the key, else the unique confusion candidate.
         // Protected tokens and lexicon words get completions only.
-        if (!set.contains(core) && !isProtected(core)) {
+        if (!set.contains(core) && !isProtected(core) &&
+            !isPluralGuarded(core, set)
+        ) {
             val tokenZwnj = core.contains('‌')
             val wholeForm = byKey?.get(key)
                 ?.filter { !tokenZwnj || it.contains('‌') }
                 ?.maxByOrNull { it.length }
                 ?.takeIf { it != core }
             add(wholeForm)
-            if (wholeForm == null && core.length >= 4) {
+            if (wholeForm == null && core.length >= 5) {
                 byConfKey?.let { add(confusionCandidate(core, key, it, tokenZwnj)) }
             }
         }
@@ -694,7 +739,13 @@ object LexiconCorrector {
                         // it runs BEFORE the suffix/typo logic
                         // because ASR letter swaps are the most
                         // common dictation error class.
-                        val conf = if (core.length >= 4) {
+                        // v0.9.25 plural guard: a …ها/…های
+                        // token with a valid stem is a real
+                        // plural — form fix above may respell
+                        // it, but no confusion/typo replacement
+                        // may touch it (مشتری‌ها، سرورهای).
+                        val pluralGuarded = isPluralGuarded(core, set)
+                        val conf = if (core.length >= 5 && !pluralGuarded) {
                             confusionCandidate(core, key, confMap, tokenZwnj)
                         } else {
                             null
@@ -735,7 +786,7 @@ object LexiconCorrector {
                                     formFix++
                                 }
                             }
-                        } else {
+                        } else if (!pluralGuarded) {
                             val cand = uniqueCandidate(core, key, set, lenMap, tokenZwnj)
                             if (cand != null) {
                                 replacement = cand
@@ -805,6 +856,79 @@ object LexiconCorrector {
     }
 
     /**
+     * v0.9.25 plural guard. Splits a token ending in
+     * ها/های/هایی (ZWNJ before the suffix optional) into its
+     * stem; the token is guarded when the stem is a known
+     * word / protected form, or simply ≥4 chars — plurals are
+     * productive in Persian, so a long stem + ها is a real
+     * plural even when the stem itself is an ASR garble
+     * (کیبردها must not become کردها). Short stems stay
+     * unguarded so نهایی/تنهایی-class words keep normal
+     * correction. Guarded tokens still get whole-token FORM
+     * fixes (کتابها→کتاب‌ها); only replacement passes stop.
+     */
+    private fun isPluralGuarded(core: String, set: Set<String>): Boolean {
+        for (suffix in PLURAL_SUFFIXES) {
+            if (core.length > suffix.length && core.endsWith(suffix)) {
+                val stem = core.dropLast(suffix.length).trimEnd('‌', 'ـ')
+                val stemKey = keyOf(stem)
+                if (stemKey.length < 3) continue
+                if (stemKey.length >= 4) return true
+                if (set.contains(stem) || isProtected(stem) ||
+                    stemKey in PROPER_KEYS
+                ) return true
+            }
+        }
+        return false
+    }
+
+    private val PLURAL_SUFFIXES = listOf("هایی", "های", "ها")
+
+    /**
+     * v0.9.25 register guard: a می/نمی-shaped token is a
+     * present-tense verb form whose colloquial spelling
+     * (می‌کنه، نمی‌خوام) must never be formalized or swapped
+     * for a look-alike (نمی‌کنه→نمی‌کنده). Whole-token form
+     * fixes (میروم→می‌روم) run before this and stay allowed.
+     */
+    private fun isColloquialShaped(key: String): Boolean =
+        key.length >= 5 && (key.startsWith("می") || key.startsWith("نمی"))
+
+    /**
+     * v0.9.25 typo-candidate confidence: the candidate must
+     * be a word the user plausibly meant — a common word, a
+     * proper noun, a tech term, a canonical extra form — or
+     * differ from the token ONLY by phonetic confusion-group
+     * substitutions (the ASR error class). Rare look-alikes
+     * reached by insertion/deletion/arbitrary substitution
+     * (اینوی→مینوی، کانفلی→کانلی، پرتکلای→پرتکلفی) are
+     * rejected; long tokens (≥9) keep a distance-1 allowance
+     * in [uniqueCandidate].
+     */
+    private fun isConfidentTypoCandidate(
+        key: String,
+        wk: String,
+        w: String
+    ): Boolean {
+        if (w in COMMON_RANK || w in PROPER_NOUNS ||
+            w in TECH_TERMS || w in EXTRA_FORMS
+        ) return true
+        // Short tokens are too ambiguous for a phonetic swap
+        // toward a non-anchor word (سرطه→سلطه).
+        if (key.length < 5 || wk.length != key.length) return false
+        var diff = 0
+        for (i in key.indices) {
+            if (key[i] != wk[i]) {
+                diff++
+                if ((CONF_REP[key[i]] ?: key[i]) !=
+                    (CONF_REP[wk[i]] ?: wk[i])
+                ) return false
+            }
+        }
+        return diff in 1..2
+    }
+
+    /**
      * v0.9.15: the confusion-pass candidate for a token — among
      * the entries sharing the token's confusion-normalized key
      * (see [confKeyOf]), the one whose normalized key differs
@@ -820,6 +944,10 @@ object LexiconCorrector {
         confMap: Map<String, List<String>>,
         requireZwnj: Boolean = false
     ): String? {
+        // v0.9.25: short tokens are too ambiguous for a
+        // phonetic swap (مرسی→ملسی، سرطه→سلطه were both
+        // 4 chars); colloquial verb shapes never swap.
+        if (key.length < 5 || isColloquialShaped(key)) return null
         val bucket = confMap[confKeyOf(key)] ?: return null
         var best: String? = null
         var bestDiff = Int.MAX_VALUE
@@ -844,7 +972,20 @@ object LexiconCorrector {
                 tie = true
             }
         }
-        return if (best != null && !tie && bestDiff <= 2) best else null
+        // v0.9.25 precision-over-coverage: the phonetic pass
+        // is nearly OFF. It fires only for a unique single
+        // differing position on a LONG token (≥8), or when
+        // the candidate is an anchor word the user plausibly
+        // meant — a proper noun / tech term / common word
+        // (ایرانسر→ایرانسل، آسیاتگ→آسیاتک). Everything else
+        // keeps the raw ASR text: a healthy word must never
+        // be touched (مرسی→ملسی، طراش→تراش، سرطه→سلطه).
+        val anchor = best != null && (best in COMMON_RANK ||
+            best in PROPER_NOUNS || best in TECH_TERMS ||
+            best in EXTRA_FORMS)
+        return if (best != null && !tie && bestDiff == 1 &&
+            (key.length >= 8 || anchor)
+        ) best else null
     }
 
     /**
@@ -860,6 +1001,7 @@ object LexiconCorrector {
         lenMap: Map<Int, List<String>>,
         requireZwnj: Boolean = false
     ): String? {
+        if (isColloquialShaped(key)) return null
         val maxDist = if (core.length < 7) 1 else 2
         var best = Int.MAX_VALUE
         var bestWord: String? = null
@@ -888,7 +1030,16 @@ object LexiconCorrector {
                     wk.length == key.length - 1
                 ) continue
                 val d = editDistance(key, wk, maxDist)
-                if (d in 1..maxDist) {
+                // v0.9.25: distance-2 fixes only toward anchor
+                // words; distance-1 needs the confidence rule
+                // above (or a ≥9-char token).
+                val anchor = w in COMMON_RANK || w in PROPER_NOUNS ||
+                    w in TECH_TERMS || w in EXTRA_FORMS
+                if (d in 1..maxDist &&
+                    (anchor || (d == 1 &&
+                        (isConfidentTypoCandidate(key, wk, w) ||
+                            key.length >= 9)))
+                ) {
                     if (d < best) {
                         best = d
                         bestWord = w

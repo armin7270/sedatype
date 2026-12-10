@@ -85,6 +85,7 @@ class MainActivity : Activity() {
     // v0.9.22: suggestion strip + autocorrect toggles, keyboard size.
     private lateinit var suggestToggle: Button
     private lateinit var autocorrectToggle: Button
+    private lateinit var speechCorrectToggle: Button
     private var sizeButtons: Map<KeyboardSize, Button> = emptyMap()
     private lateinit var polishToggle: Button
     private lateinit var polishStatus: TextView
@@ -424,6 +425,19 @@ class MainActivity : Activity() {
             0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
         ).apply { marginStart = dp(3); marginEnd = dp(3) })
         kbCard.addView(typingRow)
+        // v0.9.25: speech spelling correction switch — default
+        // ON in its new conservative mode; OFF keeps raw ASR.
+        speechCorrectToggle = pillButton("تصحیح املایی گفتار: روشن") {
+            KbSettings.setSpeechCorrectEnabled(
+                this@MainActivity,
+                !KbSettings.isSpeechCorrectEnabled(this@MainActivity)
+            )
+            refreshThemeUi()
+        }
+        kbCard.addView(speechCorrectToggle, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(8) })
         kbCard.addView(TextView(this).apply {
             text = "ارتفاع کیبورد"
             textSize = 12.5f
@@ -705,8 +719,8 @@ class MainActivity : Activity() {
         })
 
         root.addView(TextView(this).apply {
-            text = "صدای من — نسخه ۰٫۹٫۲۴ — پوست کیبورد با زبان طراحی TipsTopNetwork تازه شد: دکمه‌های گرد شیشه‌ای با هاله و لبه نورانی آبی، " +
-                "اینتر و میکروفون نورانی‌تر و حس هوش مصنوعی آینده؛ چیدمان سامسونگی و جای همه کلیدها دقیقاً مثل قبل است. " +
+            text = "صدای من — نسخه ۰٫۹٫۲۵ — چیدمان کیبورد عین Gboard فارسی شد: ردیف اعداد جدا، جای حروف و کنترل‌ها مثل عادت دست شما و اینتر دایره آبی؛ " +
+                "لغتنامه هم دیگر فرم‌های محاوره‌ای، جمع‌ها و اصطلاحات فنی را اشتباهی «اصلاح» نمی‌کند. " +
                 "دیکته و موتور نیم‌فاصله عصبی سر جایشان است و صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(TXT_FAINT)
@@ -1137,6 +1151,16 @@ class MainActivity : Activity() {
             if (autocorrect) "تصحیح خودکار: روشن" else "تصحیح خودکار: خاموش"
         autocorrectToggle.background =
             if (autocorrect) primaryGradient() else glassPill()
+        if (::speechCorrectToggle.isInitialized) {
+            val speechCorrect = KbSettings.isSpeechCorrectEnabled(this)
+            speechCorrectToggle.text = if (speechCorrect) {
+                "تصحیح املایی گفتار: روشن"
+            } else {
+                "تصحیح املایی گفتار: خاموش"
+            }
+            speechCorrectToggle.background =
+                if (speechCorrect) primaryGradient() else glassPill()
+        }
         val currentSize = KbSettings.getSize(this)
         for ((size, b) in sizeButtons) {
             val active = size == currentSize

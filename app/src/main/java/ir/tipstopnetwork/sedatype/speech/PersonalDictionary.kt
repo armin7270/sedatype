@@ -70,6 +70,10 @@ object PersonalDictionary {
             return null
         }
         val pair = map[LexiconCorrector.keyOf(core)] ?: return null
+        // v0.9.25: a shortened-form pair learned from an
+        // incomplete edit (کاربری‌شون→کاربری‌شو) never applies,
+        // even if an older build already stored it.
+        if (isShortenedPair(pair.wrong, pair.right)) return null
         return if (pair.count >= APPLY_MIN_COUNT) pair.right else null
     }
 
@@ -154,8 +158,22 @@ object PersonalDictionary {
         return out
     }
 
+    /**
+     * v0.9.25: [right] is just [wrong] with its tail cut off
+     * (کاربری‌شون→کاربری‌شو) — the signature of an edit
+     * snapshot taken mid-typing/deleting, not a correction
+     * the user meant to teach. Such pairs are never learned
+     * and never applied.
+     */
+    fun isShortenedPair(wrong: String, right: String): Boolean {
+        val wk = LexiconCorrector.keyOf(wrong)
+        val rk = LexiconCorrector.keyOf(right)
+        return rk.length < wk.length && wk.startsWith(rk)
+    }
+
     private fun isConfidentPair(wrong: String, right: String): Boolean {
         if (wrong == right) return false
+        if (isShortenedPair(wrong, right)) return false
         if (wrong.length !in 3..24 || right.length !in 3..24) return false
         // Tokens carrying digits are likely personal data or
         // codes — never learned, never sent anywhere.

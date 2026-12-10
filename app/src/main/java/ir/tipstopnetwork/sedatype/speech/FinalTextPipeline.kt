@@ -1,6 +1,7 @@
 package ir.tipstopnetwork.sedatype.speech
 
 import android.content.Context
+import ir.tipstopnetwork.sedatype.ime.KbSettings
 
 /**
  * The single final-text pipeline for offline dictation
@@ -47,7 +48,13 @@ object FinalTextPipeline {
         } else {
             cleaned
         }
-        val lexed = LexiconCorrector.correct(context, reglued)
+        // v0.9.25 «تصحیح املایی گفتار» switch: OFF keeps the
+        // raw ASR wording untouched (precision escape hatch).
+        val lexed = if (KbSettings.isSpeechCorrectEnabled(context)) {
+            LexiconCorrector.correct(context, reglued)
+        } else {
+            reglued
+        }
         return NeuralTextPasses.applyPunctuation(context, lexed)
     }
 }
