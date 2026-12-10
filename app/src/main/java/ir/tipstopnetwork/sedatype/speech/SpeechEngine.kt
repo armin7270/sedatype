@@ -141,7 +141,14 @@ interface SpeechEngine {
     /** True once the Persian offline model is present on device. */
     fun isModelDownloaded(): Boolean
 
-    fun startListening(listener: Listener)
+    /**
+     * Start a listening session. [english] (v0.9.3) asks for an
+     * English dictation session when the backing recognizer
+     * supports it (online recognizer → en-US; tinyasr → language
+     * order "en,fa"). Persian-only packs ignore it and dictate
+     * Persian — the IME warns the user in that case.
+     */
+    fun startListening(listener: Listener, english: Boolean = false)
     fun stopListening()
     fun release()
 
@@ -180,11 +187,29 @@ object EngineSessionGuard {
     const val BUSY_MESSAGE = "موتور دیگری در حال استفاده است — چند ثانیه صبر کنید"
 }
 
+/**
+ * v0.9.3 — mid-session segment restart ("user edit = segment
+ * boundary"). Streaming engines re-apply their FULL hypothesis on
+ * every partial, so text the user deletes inside the composing
+ * region would be resurrected by the next partial. When the IME
+ * detects such an edit it locks the edited text in and calls
+ * [restartSegment]: the engine discards the current segment's
+ * hypothesis and starts a fresh segment WITHOUT ending the
+ * session — no final/error is delivered for the discarded segment,
+ * the [EngineSessionGuard] stays held, the microphone keeps
+ * running, and the next partials contain only newly-spoken words.
+ * Each engine signals the fresh baseline by emitting exactly one
+ * empty partial ("") right after the recycle.
+ */
+interface SegmentRestartable {
+    fun restartSegment()
+}
+
 // =====================================================================
 // Offline engine — tinyasr
 // =====================================================================
 
-class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
+class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
 
     private val appContext = context.applicationContext
     private val worker = Executors.newSingleThreadExecutor { r ->
@@ -205,6 +230,20 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
     private val listening = AtomicBoolean(false)
     @Volatile private var listener: SpeechEngine.Listener? = null
     @Volatile private var pinnedBigCores = 0
+    // v0.9.3: session language (English layout → English-first
+    // session) + the re-baseline request flag (see SegmentRestartable).
+    @Volatile private var sessionEnglish = false
+    private val rebaselineRequested = AtomicBoolean(false)
+
+    /**
+     * Discard the current segment's hypothesis and start a fresh
+     * native session mid-stream (v0.9.3). Only sets a flag — the
+     * worker loop performs the recycle on its own thread, between
+     * chunks, with the recorder and the session guard untouched.
+     */
+    override fun restartSegment() {
+        if (listening.get()) rebaselineRequested.set(true)
+    }
 
     // ---------------------------------------------------------------
     // Device profile for decode cost (v0.9.2).
@@ -238,7 +277,9 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
     /** Open a native session with the profile's beam / low_cpu settings. */
     private fun newNativeSession(): Long =
         TinyAsrNative.nativeSessionNew(
-            modelPtr, "fa,en", "fa",
+            modelPtr,
+            if (sessionEnglish) "en,fa" else "fa,en",
+            if (sessionEnglish) "en" else "fa",
             deviceProfile.beam, if (deviceProfile.lowCpu) 1 else 0
         )
 
@@ -247,8 +288,10 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
             (SpeechSettings.getFaModel(appContext) == SpeechSettings.FA_MODEL_LOMBALO &&
                 ModelStore.isLombaloDownloaded(appContext))
 
-    override fun startListening(listener: SpeechEngine.Listener) {
+    override fun startListening(listener: SpeechEngine.Listener, english: Boolean) {
         this.listener = listener
+        sessionEnglish = english
+        rebaselineRequested.set(false)
         if (!isModelDownloaded()) {
             state = SpeechEngine.State.MODEL_MISSING
             listener.onStateChanged(state)
@@ -421,6 +464,29 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
             val deadlineMs = android.os.SystemClock.elapsedRealtime() + 5 * 60_000L
             while (listening.get()) {
                 if (android.os.SystemClock.elapsedRealtime() >= deadlineMs) break
+                // v0.9.3 re-baseline: the user edited the composing
+                // text, so this segment's hypothesis is poisoned —
+                // the next full-text partial would resurrect the
+                // deleted words. Recycle the native session and
+                // FORGET its text (unlike rotateSession, which keeps
+                // it): free the handle WITHOUT finishing/dispatching,
+                // reset both buffers, open a fresh session. The
+                // recorder and the guard never notice. The forced
+                // empty partial tells the IME the fresh baseline is
+                // live; new partials contain only new speech.
+                if (rebaselineRequested.getAndSet(false)) {
+                    runCatching { TinyAsrNative.nativeSessionFree(sp) }
+                    sessionPtr = 0L
+                    committed.setLength(0)
+                    lastPartial = ""
+                    fedSinceCommit = 0
+                    pushedSilenceMs = 0
+                    val nsp = newNativeSession()
+                    if (nsp == 0L) break // finish with what little we have
+                    sp = nsp
+                    sessionPtr = nsp
+                    postPartial(force = true) // posts "" — fresh baseline
+                }
                 val read = rec.read(shortBuf, 0, shortBuf.size)
                 if (read > 0) {
                     var peak = 0
@@ -752,7 +818,7 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine {
 // Online engine — Android system SpeechRecognizer (fa-IR)
 // =====================================================================
 
-class OnlineSpeechEngine(context: Context) : SpeechEngine {
+class OnlineSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
 
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -785,6 +851,44 @@ class OnlineSpeechEngine(context: Context) : SpeechEngine {
     private var segmentStartedAt = 0L
     private var pendingRestart: Runnable? = null
     private var stopFallback: Runnable? = null
+    // v0.9.3: English sessions (en-US) + re-baseline support.
+    // [swallowCallbacks] mutes the destroyed recognizer's straggler
+    // callbacks between a re-baseline and the fresh segment's
+    // onReadyForSpeech.
+    @Volatile private var sessionEnglish = false
+    @Volatile private var swallowCallbacks = false
+
+    /**
+     * Discard the current hypothesis and restart the segment chain
+     * (v0.9.3): accumulated text and the live partial are dropped,
+     * the recognizer is recreated, and NO final is delivered for
+     * the discarded text. The guard stays held throughout. One
+     * empty partial marks the fresh baseline for the IME.
+     */
+    override fun restartSegment() {
+        mainHandler.post {
+            if (!sessionActive || stopRequested) return@post
+            swallowCallbacks = true
+            cancelPendingRestart()
+            destroyRecognizer()
+            accumulated.setLength(0)
+            currentPartial = ""
+            segmentActive = false
+            listener?.onPartialResult("")
+            startSegment(recreate = true)
+            // Stall safety: if the fresh recognizer dies BEFORE
+            // onReadyForSpeech, its error is swallowed above and
+            // the chain would hang. If we're still swallowing after
+            // 1.5 s, force the chain forward.
+            mainHandler.postDelayed({
+                if (sessionActive && swallowCallbacks) {
+                    swallowCallbacks = false
+                    segmentActive = false
+                    scheduleRestart(RESTART_DELAY_MS, recreate = true)
+                }
+            }, 1_500L)
+        }
+    }
 
     init {
         // Diagnostics (v0.9): which component actually serves
@@ -810,8 +914,10 @@ class OnlineSpeechEngine(context: Context) : SpeechEngine {
 
     override fun isModelDownloaded(): Boolean = ModelStore.isDownloaded(appContext)
 
-    override fun startListening(listener: SpeechEngine.Listener) {
+    override fun startListening(listener: SpeechEngine.Listener, english: Boolean) {
         this.listener = listener
+        sessionEnglish = english
+        swallowCallbacks = false
         if (!isAvailable()) {
             state = SpeechEngine.State.UNAVAILABLE
             listener.onStateChanged(state)
@@ -965,7 +1071,7 @@ class OnlineSpeechEngine(context: Context) : SpeechEngine {
                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                 RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
             )
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "fa-IR")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (sessionEnglish) "en-US" else "fa-IR")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             // Best-effort segment lengthening; vendors may ignore.
@@ -981,7 +1087,11 @@ class OnlineSpeechEngine(context: Context) : SpeechEngine {
         }
 
     private val recognitionListener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) {}
+        override fun onReadyForSpeech(params: Bundle?) {
+            // The fresh segment (post re-baseline) is live — stop
+            // swallowing callbacks.
+            swallowCallbacks = false
+        }
         override fun onBeginningOfSpeech() {
             // Real speech started: any later failure is not "instant".
             consecutiveInstantFails = 0
@@ -990,12 +1100,14 @@ class OnlineSpeechEngine(context: Context) : SpeechEngine {
         override fun onBufferReceived(buffer: ByteArray?) {}
         override fun onEndOfSpeech() {}
         override fun onPartialResults(partialResults: Bundle?) {
+            if (swallowCallbacks) return // straggler from the pre-edit recognizer
             if (!sessionActive || stopRequested) return
             currentPartial = firstText(partialResults) ?: ""
             listener?.onPartialResult(displayText())
         }
         override fun onEvent(eventType: Int, params: Bundle?) {}
         override fun onResults(results: Bundle?) {
+            if (swallowCallbacks) return // discarded segment — its text stays dead
             if (!sessionActive) return
             segmentActive = false
             segmentCount++
@@ -1011,6 +1123,7 @@ class OnlineSpeechEngine(context: Context) : SpeechEngine {
             }
         }
         override fun onError(error: Int) {
+            if (swallowCallbacks) return // pre-edit recognizer dying — expected
             if (!sessionActive) return
             segmentActive = false
             currentPartial = ""
@@ -1198,7 +1311,7 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
 
     override fun isModelDownloaded(): Boolean = activePackReady()
 
-    override fun startListening(listener: SpeechEngine.Listener) {
+    override fun startListening(listener: SpeechEngine.Listener, english: Boolean) {
         val mode = effectiveMode()
         val delegate: SpeechEngine = when (mode) {
             SpeechMode.OFFLINE -> offlineDelegate()
@@ -1218,6 +1331,15 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
         // them again would be waste.
         val cleaning = object : SpeechEngine.Listener by listener {
             override fun onFinalResult(text: String) {
+                if (english) {
+                    // v0.9.3: English sessions bypass the Persian
+                    // pipeline entirely — no normalization/ZWNJ
+                    // rules, no FA punctuation detection (the
+                    // engine's own marks are kept as-is), and no
+                    // Persian-spelling polish.
+                    listener.onFinalResult(text.trim())
+                    return
+                }
                 val cleaned = PersianTextCleaner.clean(text)
                 // v0.9.2: punctuation-pass accounting (same thread
                 // as clean() → the stats read is exact).
@@ -1241,7 +1363,7 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
             }
         }
         try {
-            delegate.startListening(cleaning)
+            delegate.startListening(cleaning, english)
         } catch (e: Exception) {
             ErrLog.log(appContext, "engine", "startListening: ${e.message}")
             listener.onError(e.message ?: "خطای موتور گفتار")
@@ -1250,6 +1372,16 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
 
     override fun stopListening() {
         active?.stopListening()
+    }
+
+    /**
+     * v0.9.3: forward a mid-session re-baseline to the active
+     * delegate when it supports one. The whisper (buffered) engine
+     * has no live hypothesis to resurrect text with — its finals
+     * are append-only commits — so it silently no-ops.
+     */
+    fun restartSegment() {
+        (active as? SegmentRestartable)?.restartSegment()
     }
 
     /**
