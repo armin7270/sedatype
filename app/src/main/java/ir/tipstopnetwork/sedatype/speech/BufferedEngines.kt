@@ -100,7 +100,7 @@ abstract class BufferSpeechEngine(context: Context) : SpeechEngine {
     protected abstract fun transcribe(samples: FloatArray): String?
     protected open fun readyCheck(): String? = null // returns error if not usable
 
-    override fun startListening(listener: SpeechEngine.Listener) {
+    override fun startListening(listener: SpeechEngine.Listener, english: Boolean) {
         this.listener = listener
         val err = readyCheck()
         if (err != null) {
