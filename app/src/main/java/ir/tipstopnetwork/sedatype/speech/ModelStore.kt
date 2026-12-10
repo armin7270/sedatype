@@ -27,6 +27,13 @@ object ModelStore {
         "https://raw.githubusercontent.com/dkaraush/tinyasr/main/models/silero_vad.onnx.gz"
     const val VAD_GZ_BYTES = 1_936_861L
 
+    // v0.9.4: jsDelivr CDN mirror of the small VAD file, used as an
+    // extra fallback host (verified reachable + correct file on
+    // 2026-12-10). The 30 MB model file is NOT mirrored there —
+    // jsDelivr refuses GitHub files over 20 MB (HTTP 403).
+    const val VAD_GZ_MIRROR_URL =
+        "https://cdn.jsdelivr.net/gh/dkaraush/tinyasr@main/models/silero_vad.onnx.gz"
+
     fun modelsDir(context: Context): File =
         File(context.filesDir, "models").apply { if (!exists()) mkdirs() }
 
@@ -83,7 +90,10 @@ object ModelStore {
         return try {
             // 1) VAD (small, needed by tinyasr_load).
             onProgress(1)
-            Downloader.fetch(context, VAD_GZ_URL, vadGzTmp, VAD_GZ_BYTES, onFraction = null)
+            Downloader.fetch(
+                context, VAD_GZ_URL, vadGzTmp, VAD_GZ_BYTES, onFraction = null,
+                extraFallbacks = listOf(VAD_GZ_MIRROR_URL)
+            )
             gunzip(vadGzTmp, vadTmp)
             vadGzTmp.delete()
             replace(vadTmp, vadFile(context))
@@ -129,8 +139,10 @@ object ModelStore {
     // (upstream documents TZF3 packs as drop-in replacements for
     // en-fa.tzf in any tinyasr app, and Telegram Desktop uses this
     // exact file as its fa.tzf). Ships uncompressed on HuggingFace.
+    // v0.9.4: hf-mirror.com primary (Downloader adds huggingface.co
+    // as the automatic fallback host).
     const val LOMBALO_URL =
-        "https://huggingface.co/lombalo/persian-lombalo/resolve/main/en-fa.tzf"
+        "https://hf-mirror.com/lombalo/persian-lombalo/resolve/main/en-fa.tzf"
     const val LOMBALO_BYTES = 34_619_127L
 
     /**
@@ -146,7 +158,10 @@ object ModelStore {
         return try {
             if (!vadFile(context).exists()) {
                 onProgress(1)
-                Downloader.fetch(context, VAD_GZ_URL, vadGzTmp, VAD_GZ_BYTES, onFraction = null)
+                Downloader.fetch(
+                    context, VAD_GZ_URL, vadGzTmp, VAD_GZ_BYTES, onFraction = null,
+                    extraFallbacks = listOf(VAD_GZ_MIRROR_URL)
+                )
                 gunzip(vadGzTmp, vadTmp)
                 vadGzTmp.delete()
                 replace(vadTmp, vadFile(context))
