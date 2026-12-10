@@ -31,9 +31,10 @@ import java.util.Collections
  *    exponential backoff (2 s doubling, capped at 30 s), always
  *    keeping the partial file — the download only ends on success
  *    or after every attempt on every host failed,
- *  - huggingface.co URLs fall back to the public mirror
- *    hf-mirror.com with the identical path (often reachable from
- *    Iran),
+ *  - HuggingFace URLs are symmetric since v0.9.4: callers pass
+ *    hf-mirror.com as the primary host (much faster from Iran)
+ *    and huggingface.co is added as the fallback (and vice versa
+ *    for legacy callers), always with the identical path,
  *  - 20 s connect timeout, 30 s read timeout: a stalled read throws
  *    and is retried instead of hanging forever,
  *  - host switches and resume events (with byte offset) are written
@@ -67,14 +68,26 @@ object Downloader {
         url: String,
         dest: File,
         expectedTotal: Long = -1L,
-        onFraction: ((Float) -> Unit)? = null
+        onFraction: ((Float) -> Unit)? = null,
+        extraFallbacks: List<String> = emptyList()
     ): Boolean {
         val candidates = ArrayList<Pair<String, Boolean>>() // url, isMirror
-        candidates.add(url to false)
+        // v0.9.4: hf-mirror.com is the PRIMARY host for HuggingFace
+        // files (much faster from Iran); the candidates below are
+        // symmetric — whichever HF host was passed in, the other one
+        // is added as the fallback.
+        candidates.add(url to url.startsWith("https://hf-mirror.com/"))
         if (url.startsWith("https://huggingface.co/")) {
             candidates.add(
                 ("https://hf-mirror.com/" + url.removePrefix("https://huggingface.co/")) to true
             )
+        } else if (url.startsWith("https://hf-mirror.com/")) {
+            candidates.add(
+                ("https://huggingface.co/" + url.removePrefix("https://hf-mirror.com/")) to false
+            )
+        }
+        for (extra in extraFallbacks) {
+            if (extra != url) candidates.add(extra to extra.startsWith("https://hf-mirror.com/"))
         }
         // Prefer hosts that still honour Range; non-resumable hosts
         // go last (they restart big files from zero on every drop).
