@@ -102,7 +102,7 @@ object UpdateChecker {
         try {
             AlertDialog.Builder(activity)
                 .setTitle("نسخه جدید (${faDigits(versionName)}) آماده است")
-                .setMessage("نسخه تازه‌ای از صداتایپ منتشر شده است. همین حالا دانلود و نصب شود؟ (تنظیمات و پک‌هایتان حفظ می‌شود)")
+                .setMessage("نسخه تازه‌ای از صدای من منتشر شده است. همین حالا دانلود و نصب شود؟ (تنظیمات و پک‌هایتان حفظ می‌شود)")
                 .setPositiveButton("دانلود و نصب") { _, _ -> startDownload(activity) }
                 .setNegativeButton("بعداً", null)
                 .show()
@@ -116,7 +116,7 @@ object UpdateChecker {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !activity.packageManager.canRequestPackageInstalls()
         ) {
-            toast(activity, "برای نصب خودکار، «نصب برنامه‌های ناشناخته» را برای صداتایپ فعال کنید و دوباره تلاش کنید")
+            toast(activity, "برای نصب خودکار، «نصب برنامه‌های ناشناخته» را برای صدای من فعال کنید و دوباره تلاش کنید")
             try {
                 activity.startActivity(
                     Intent(
