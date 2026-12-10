@@ -23,6 +23,8 @@ import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import ir.tipstopnetwork.sedatype.MainActivity
 import ir.tipstopnetwork.sedatype.speech.ErrLog
 import ir.tipstopnetwork.sedatype.speech.ExitInfo
@@ -257,6 +259,14 @@ class SedaTypeInputMethodService : InputMethodService() {
     // every lifecycle exit clears the flag again. All calls are
     // guarded: a window-flag hiccup must never crash the IME.
     private var keepScreenOn = false
+
+    // v0.9.10: navigation-bar inset bookkeeping for
+    // installNavInsetsPadding — the design (pre-inset) bottom
+    // padding of each panel root, remembered at first dispatch,
+    // and the once-per-start diagnostics log gate.
+    private val designBottomPadding = mutableMapOf<View, Int>()
+    private var lastNavBottomPx = -1
+    private var navInsetsLogged = false
     private fun updateKeepScreenOn(on: Boolean) {
         if (keepScreenOn == on) return // act + log on transitions only
         keepScreenOn = on
@@ -280,6 +290,8 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun resetPanels() {
         stopMicPulse()
         dismissKeyPopup()
+        designBottomPadding.clear()
+        lastNavBottomPx = -1
         textKeyboardView = null
         enKeyboardView = null
         voicePanelView = null
@@ -367,6 +379,10 @@ class SedaTypeInputMethodService : InputMethodService() {
             // v0.9.3: the layout is the last-used one (FA/EN).
             val tk = layoutPanel()
             if (shownView !== tk) showView(tk)
+            // v0.9.10: refresh the nav-bar inset padding (and its
+            // once-per-start log line) for this input session.
+            navInsetsLogged = false
+            runCatching { ViewCompat.requestApplyInsets(tk) }
             updateEnterLabel(info)
         } catch (e: Throwable) {
             ErrLog.log(this, "ime", "onStartInputView fallback: $e")
@@ -463,6 +479,8 @@ class SedaTypeInputMethodService : InputMethodService() {
             util.addView(enter, LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
             root.addView(util)
+            // v0.9.10: the fallback obeys the same nav-bar inset.
+            installNavInsetsPadding(root)
             root
         } catch (_: Throwable) {
             LinearLayout(this)
@@ -560,7 +578,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         // distributed EVENLY across the full width — equal weights,
         // identical 48dp hit areas, vertically centered, one icon
         // size. No clustering, no awkward gaps.
-        val toolbar = rowLayout(0.85f)
+        val toolbar = rowLayout(0.8f)
         toolbar.addView(iconKey("🎤") { openVoicePanel() }, weight = 1f)
         toolbar.addView(iconKey("😊") { showView(emojiPanel()) }, weight = 1f)
         toolbar.addView(iconKey("⚙") { openApp() }, weight = 1f)
@@ -662,7 +680,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             setBackgroundColor(palette.background)
             setPadding(dp(3), dp(3), dp(3), 0)
         }
-        val toolbar = rowLayout(0.85f, rtl = false)
+        val toolbar = rowLayout(0.8f, rtl = false)
         toolbar.addView(iconKey("🎤") { openVoicePanel(en = true) }, weight = 1f)
         toolbar.addView(iconKey("😊") { showView(emojiPanel()) }, weight = 1f)
         toolbar.addView(iconKey("⚙") { openApp() }, weight = 1f)
@@ -762,7 +780,7 @@ class SedaTypeInputMethodService : InputMethodService() {
      * gives the EN panel its 1..0 Latin row on an LTR strip.
      */
     private fun numberRow(latin: Boolean = false): View {
-        val row = rowLayout(0.75f, rtl = !latin)
+        val row = rowLayout(0.65f, rtl = !latin)
         val digits = if (latin) LATIN_DIGITS else PersianKeyboardLayout.NUMBER_ROW
         for (ch in digits) {
             row.addView(
@@ -1615,12 +1633,65 @@ class SedaTypeInputMethodService : InputMethodService() {
             // the height budget): 3dp frame on top/sides, and every
             // row's own 3dp bottom margin supplies the gaps.
             setPadding(dp(3), dp(3), dp(3), 0)
+            // v0.9.10: keep the whole weight stack ABOVE the
+            // system navigation/gesture bar (see helper below).
+            installNavInsetsPadding(this)
         }
 
     /**
+     * v0.9.10 — THE bottom-row fix. Diagnosis across 0.9.7–0.9.9:
+     * exactly one row (always the LAST) was missing in every
+     * screenshot, even after the weight-based stack landed. The
+     * IME window on HyperOS is measured over the full screen
+     * height INCLUDING the strip hidden behind the system
+     * gesture bar (~48dp): the stack dutifully spread over the
+     * full measured ~280dp while only the top ~230dp is visible,
+     * so the bottom row lived in the obscured zone.
+     *
+     * Fix: pad every panel root by the REAL navigation-bar
+     * bottom inset. The weight stack then lives inside the
+     * padded (visible) area and the bottom row is compressed
+     * into the region above the gesture bar. The view's design
+     * bottom padding (0 for text panels, 12dp on the voice
+     * panel) is remembered at first dispatch and kept as a
+     * floor, alongside a 4dp minimum for inset-free setups.
+     * The applied value is logged once per input start so the
+     * diagnostics screen shows the device's real number.
+     */
+    private fun installNavInsetsPadding(root: View) {
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val design = designBottomPadding.getOrPut(v) { v.paddingBottom }
+            val navBottom = insets.getInsets(
+                WindowInsetsCompat.Type.navigationBars()
+            ).bottom
+            val target = maxOf(navBottom, design, dp(4))
+            if (v.paddingBottom != target) {
+                v.setPadding(v.paddingLeft, v.paddingTop, v.paddingRight, target)
+            }
+            if (navBottom != lastNavBottomPx || !navInsetsLogged) {
+                lastNavBottomPx = navBottom
+                navInsetsLogged = true
+                val navDp = (navBottom / resources.displayMetrics.density)
+                    .toInt()
+                ErrLog.log(this, "insets", "navBottom=${navBottom}px (${navDp}dp)")
+            }
+            insets
+        }
+        root.addOnAttachStateChangeListener(
+            object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    ViewCompat.requestApplyInsets(v)
+                }
+
+                override fun onViewDetachedFromWindow(v: View) {}
+            }
+        )
+    }
+
+    /**
      * v0.9.9: rows are FLEXIBLE — height 0 + [weight] share of the
-     * root's measured height (toolbar 0.85, digits 0.75, letter
-     * rows 1.0, bottom row 1.05). The pre-0.9.9 fixed-dp rows
+     * root's measured height (toolbar 0.8, digits 0.65, letter
+     * rows 1.0, bottom row 1.05 — rebalanced in v0.9.10). The pre-0.9.9 fixed-dp rows
      * summed past the system-capped IME window height and the
      * last row was clipped off-screen. Keys inside already use
      * MATCH_PARENT height, so they follow the row.
