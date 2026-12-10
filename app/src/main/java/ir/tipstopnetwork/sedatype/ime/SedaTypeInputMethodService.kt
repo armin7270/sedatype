@@ -1788,7 +1788,8 @@ class SedaTypeInputMethodService : InputMethodService() {
      */
     private fun computeKeyboardHeightPx(): Int {
         val bounds = runCatching {
-            windowManager.currentWindowMetrics.bounds
+            getSystemService(WindowManager::class.java)
+                ?.currentWindowMetrics?.bounds
         }.getOrNull()
         val w = bounds?.width() ?: resources.displayMetrics.widthPixels
         val h = bounds?.height() ?: resources.displayMetrics.heightPixels
