@@ -78,14 +78,31 @@ object ExitInfo {
         } catch (_: Throwable) { /* never throw */ }
     }
 
+    /** Own-process PSS in MB, or -1 when unavailable. Never throws. */
+    fun pssMb(context: Context): Int {
+        return try {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE)
+                as? ActivityManager ?: return -1
+            val info = am.getProcessMemoryInfo(intArrayOf(android.os.Process.myPid()))
+                .firstOrNull() ?: return -1
+            info.totalPss / 1024
+        } catch (_: Throwable) { -1 }
+    }
+
+    @Volatile private var baselineLogged = false
+
     /** One-line own-process memory snapshot (PSS in MB), for ErrLog. */
     fun logMemory(context: Context, where: String) {
         try {
-            val am = context.getSystemService(Context.ACTIVITY_SERVICE)
-                as? ActivityManager ?: return
-            val info = am.getProcessMemoryInfo(intArrayOf(android.os.Process.myPid()))
-                .firstOrNull() ?: return
-            val pssMb = info.totalPss / 1024
+            val pssMb = pssMb(context)
+            if (pssMb < 0) return
+            // v0.9.10: the FIRST memory reading of each process is
+            // also emitted as the process baseline, so cross-session
+            // PSS creep is visible at a glance in future logs.
+            if (!baselineLogged) {
+                baselineLogged = true
+                ErrLog.log(context, "mem", "mem baseline: PSS=${pssMb}MB")
+            }
             ErrLog.log(context, "mem", "$where: PSS=${pssMb}MB")
         } catch (_: Throwable) { /* never throw */ }
     }
