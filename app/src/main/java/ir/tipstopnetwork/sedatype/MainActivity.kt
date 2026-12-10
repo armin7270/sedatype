@@ -27,6 +27,8 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import ir.tipstopnetwork.sedatype.ime.KbSettings
+import ir.tipstopnetwork.sedatype.ime.KeyboardTheme
 import ir.tipstopnetwork.sedatype.speech.ErrLog
 import ir.tipstopnetwork.sedatype.speech.ExitInfo
 import ir.tipstopnetwork.sedatype.speech.PackDef
@@ -65,6 +67,9 @@ class MainActivity : Activity() {
     private lateinit var storageText: TextView
     private lateinit var modeButtons: Map<SpeechMode, Button>
     private lateinit var modeDescription: TextView
+    // v0.9.7: keyboard theme chips + haptics toggle.
+    private lateinit var themeButtons: Map<KeyboardTheme, Button>
+    private lateinit var hapticsToggle: Button
     private lateinit var polishToggle: Button
     private lateinit var polishStatus: TextView
     private lateinit var polishKeyInput: EditText
@@ -330,6 +335,38 @@ class MainActivity : Activity() {
         modeCard.addView(modeDescription)
         root.addView(modeCard)
 
+        // ---- Keyboard theme + haptics (v0.9.7) -------------------
+        val kbCard = cardContainer()
+        kbCard.addView(cardTitle("تم کیبورد"))
+        val themeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(0, dp(10), 0, dp(8))
+        }
+        val createdThemes = mutableMapOf<KeyboardTheme, Button>()
+        for (theme in KeyboardTheme.entries) {
+            val b = pillButton(theme.labelFa) {
+                KbSettings.setTheme(this@MainActivity, theme)
+                refreshThemeUi()
+            }
+            createdThemes[theme] = b
+            themeRow.addView(b, LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { marginStart = dp(3); marginEnd = dp(3) })
+        }
+        themeButtons = createdThemes
+        kbCard.addView(themeRow)
+        hapticsToggle = pillButton("لرزش کلیدها: روشن") {
+            KbSettings.setHapticsEnabled(
+                this@MainActivity, !KbSettings.isHapticsEnabled(this@MainActivity)
+            )
+            refreshThemeUi()
+        }
+        kbCard.addView(hapticsToggle, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        root.addView(kbCard)
+
         // ---- Cloud polish (v0.9) ---------------------------------
         val polishCard = cardContainer()
         polishCard.addView(cardTitle("پالایش ابری املا و نگارش"))
@@ -442,8 +479,8 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(10) })
 
         root.addView(TextView(this).apply {
-            text = "نسخه ۰٫۹٫۶ — کرش شنوا رفع شد (شنوا با موتور آفلاین خودش اجرا می‌شود و اگر خراب باشد خودکار tinyasr جایگزین می‌شود)؛ قوانین نیم‌فاصله قوی‌تر شده و " +
-                "دانلود پک‌ها حالا اول از گوگل درایو (سریع و بدون فیلتر) انجام می‌شود؛ صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
+            text = "نسخه ۰٫۹٫۷ — سه تم کیبورد (روشن، تیره AMOLED و شفق قطبی هم‌خانواده برند) از تنظیمات قابل انتخاب است، با پیش‌نمایش حروف روی کلیدها و لرزش ظریف؛ " +
+                "شنوا با موتور آفلاین خودش اجرا می‌شود و دانلود پک‌ها اول از گوگل درایو انجام می‌شود؛ صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(TXT_FAINT)
             gravity = Gravity.CENTER
@@ -833,8 +870,30 @@ class MainActivity : Activity() {
         micButton.visibility = if (micGranted) View.GONE else View.VISIBLE
 
         refreshModeUi()
+        refreshThemeUi()
         refreshPolishUi()
         refreshDiagnostics()
+    }
+
+    // ------------------------------------------------ keyboard theme (v0.9.7)
+
+    private fun refreshThemeUi() {
+        if (!::themeButtons.isInitialized) return
+        val current = KbSettings.getTheme(this)
+        for ((theme, button) in themeButtons) {
+            val selected = theme == current
+            button.background = if (selected) primaryGradient() else glassPill()
+            button.setTextColor(Color.WHITE)
+            button.setTypeface(
+                button.typeface, if (selected) Typeface.BOLD else Typeface.NORMAL
+            )
+        }
+        val haptics = KbSettings.isHapticsEnabled(this)
+        hapticsToggle.text = if (haptics) "لرزش کلیدها: روشن" else "لرزش کلیدها: خاموش"
+        hapticsToggle.background = if (haptics) primaryGradient() else glassPill()
+        hapticsToggle.setTypeface(
+            hapticsToggle.typeface, if (haptics) Typeface.BOLD else Typeface.NORMAL
+        )
     }
 
     // ----------------------------------------------------- polish (v0.9)
