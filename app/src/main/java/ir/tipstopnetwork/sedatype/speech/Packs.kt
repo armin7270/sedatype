@@ -29,7 +29,13 @@ import java.util.zip.ZipInputStream
  */
 enum class PackKind { TINYASR_STOCK, TINYASR_LOMBALO, SHERPA_OFFLINE, SHERPA_ONLINE, WHISPER, VOSK }
 
-data class PackFile(val url: String, val rel: String, val bytes: Long)
+data class PackFile(
+    val url: String,
+    val rel: String,
+    val bytes: Long,
+    /** Ordered fallback URLs tried after [url] (v0.9.5). */
+    val fallbacks: List<String> = emptyList()
+)
 
 data class PackDef(
     val id: String,
@@ -46,11 +52,22 @@ data class PackDef(
     val shownBytes: Long get() = if (displayBytes > 0L) displayBytes else totalBytes
 }
 
-// v0.9.4: hf-mirror.com is the PRIMARY host (huggingface.co is
-// barely reachable/slow from Iran); Downloader.fetch automatically
-// adds huggingface.co as the fallback host for these URLs.
-private fun hf(repo: String, file: String, bytes: Long) =
-    PackFile("https://hf-mirror.com/$repo/resolve/main/$file", file, bytes)
+// v0.9.5: Google Drive is the PRIMARY host for every pack file
+// (fast + unfiltered from Iran, resumable — verified 2026-12-10,
+// see sedatype-models/URLS.md); hf-mirror.com is the first
+// fallback and the original huggingface.co URL the last resort.
+// Downloader.fetch tries the candidates in order.
+private fun driveUrl(id: String) =
+    "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t"
+
+private fun hf(repo: String, file: String, bytes: Long, driveId: String) =
+    PackFile(
+        driveUrl(driveId), file, bytes,
+        fallbacks = listOf(
+            "https://hf-mirror.com/$repo/resolve/main/$file",
+            "https://huggingface.co/$repo/resolve/main/$file"
+        )
+    )
 
 object Packs {
 
@@ -86,10 +103,10 @@ object Packs {
             "خطای گزارش‌شده ~۱۰٫۶٪ روی FLEURS-fa؛ سریع و استریمی",
             "Apache-2.0", PackKind.SHERPA_OFFLINE,
             listOf(
-                hf("Reza2kn/Shenava-Koochik-v1.5-RNNT-sherpa-onnx", "encoder.int8.onnx", 131_342_912L),
-                hf("Reza2kn/Shenava-Koochik-v1.5-RNNT-sherpa-onnx", "decoder.int8.onnx", 3_956_194L),
-                hf("Reza2kn/Shenava-Koochik-v1.5-RNNT-sherpa-onnx", "joiner.int8.onnx", 1_408_514L),
-                hf("Reza2kn/Shenava-Koochik-v1.5-RNNT-sherpa-onnx", "tokens.txt", 12_236L)
+                hf("Reza2kn/Shenava-Koochik-v1.5-RNNT-sherpa-onnx", "encoder.int8.onnx", 131_342_912L, "1x2i-GlYYroDiPxW8CU9cfc0vbpkUEhuI"),
+                hf("Reza2kn/Shenava-Koochik-v1.5-RNNT-sherpa-onnx", "decoder.int8.onnx", 3_956_194L, "1psQwKa3weNQQo5QpItF6Z0iFIYJhvgaf"),
+                hf("Reza2kn/Shenava-Koochik-v1.5-RNNT-sherpa-onnx", "joiner.int8.onnx", 1_408_514L, "1-acXZ1X6-W-cUr-ZSaYtTMzMoBX3FTqq"),
+                hf("Reza2kn/Shenava-Koochik-v1.5-RNNT-sherpa-onnx", "tokens.txt", 12_236L, "1IVPtmHtNu-3kMeZTjxcNvUcivO4HFqhE")
             )
         ),
         PackDef(
@@ -97,10 +114,10 @@ object Packs {
             "خطای گزارش‌شده ۸٫۸۱٪ روی FLEURS؛ استریمی ولی سنگین (~۱٫۷ گیگ رم)؛ تأخیر ذاتی حدود ۱ ثانیه (پردازش چانکی)",
             "OpenMDW-1.1", PackKind.SHERPA_ONLINE,
             listOf(
-                hf("mentisialog/sherpa-onnx-nemotron-asr-streaming-farsi-1120ms-int8", "encoder.int8.onnx", 657_573_705L),
-                hf("mentisialog/sherpa-onnx-nemotron-asr-streaming-farsi-1120ms-int8", "decoder.int8.onnx", 7_257_753L),
-                hf("mentisialog/sherpa-onnx-nemotron-asr-streaming-farsi-1120ms-int8", "joiner.int8.onnx", 1_735_861L),
-                hf("mentisialog/sherpa-onnx-nemotron-asr-streaming-farsi-1120ms-int8", "tokens.txt", 15_037L)
+                hf("mentisialog/sherpa-onnx-nemotron-asr-streaming-farsi-1120ms-int8", "encoder.int8.onnx", 657_573_705L, "1dTkj4j7BoF079Kp57MamzNvKBUclG52m"),
+                hf("mentisialog/sherpa-onnx-nemotron-asr-streaming-farsi-1120ms-int8", "decoder.int8.onnx", 7_257_753L, "1OBao5-xDvwP_MBumzeAsNs3jf2mhUc0y"),
+                hf("mentisialog/sherpa-onnx-nemotron-asr-streaming-farsi-1120ms-int8", "joiner.int8.onnx", 1_735_861L, "1i1ldOz-PODzVsUezFvi_kJPAUPXXvnDq"),
+                hf("mentisialog/sherpa-onnx-nemotron-asr-streaming-farsi-1120ms-int8", "tokens.txt", 15_037L, "1znpMtvkN24zl-SWyRBx1tJgkmnHfYZ1I")
             )
         ),
         PackDef(
@@ -108,7 +125,7 @@ object Packs {
             "دقیق‌ترین عدد منتشرشده: ۶٫۴٪ روی زیرمجموعه FLEURS (داده هم‌دامنه آموزش)؛ کند و سنگین؛ پردازش بعد از توقف (زنده نیست)",
             "مدل CC-BY-4.0 / کد MIT", PackKind.WHISPER,
             listOf(
-                hf("pejmans21/whisper-large-v3-turbo-persian-ggml", "ggml-large-v3-turbo-persian-q5_0.bin", 574_041_195L)
+                hf("pejmans21/whisper-large-v3-turbo-persian-ggml", "ggml-large-v3-turbo-persian-q5_0.bin", 574_041_195L, "1akFIDnFhHzMWWljKdXwxaNnk2fPN6IVn")
             )
         ),
         PackDef(
@@ -116,7 +133,7 @@ object Packs {
             "خطای گزارش‌شده ۸٫۷٪ روی FLEURS و ۱۱٫۷٪ روی گفت‌وگوی واقعی؛ کند و سنگین؛ پردازش بعد از توقف (زنده نیست)",
             "MIT", PackKind.WHISPER,
             listOf(
-                hf("Nimruz/Nava-ggml", "ggml-nava-q5_0.bin", 574_041_195L)
+                hf("Nimruz/Nava-ggml", "ggml-nava-q5_0.bin", 574_041_195L, "1xY0YScJm-Xue718QaRy3D1A1EU7j7rOB")
             )
         ),
         PackDef(
@@ -125,8 +142,11 @@ object Packs {
             "Apache-2.0", PackKind.VOSK,
             listOf(
                 PackFile(
-                    "https://alphacephei.com/vosk/models/vosk-model-small-fa-0.42.zip",
-                    "vosk-model-small-fa-0.42.zip", 53_431_220L
+                    driveUrl("1khXfdP7Kz_oMRu1lxWyfb4U0Csp2U1RL"),
+                    "vosk-model-small-fa-0.42.zip", 53_431_220L,
+                    fallbacks = listOf(
+                        "https://alphacephei.com/vosk/models/vosk-model-small-fa-0.42.zip"
+                    )
                 )
             )
         )
@@ -283,7 +303,8 @@ object Packs {
             var mirror = false
             for (pf in def.files) {
                 val tmp = File(dir, pf.rel + ".tmp")
-                if (Downloader.fetch(context, pf.url, tmp, pf.bytes) { frac ->
+                if (Downloader.fetch(context, pf.url, tmp, pf.bytes,
+                        extraFallbacks = pf.fallbacks) { frac ->
                         val done = doneBefore + (frac * pf.bytes).toLong()
                         onProgress((done * 100 / total).toInt(), done)
                     }
