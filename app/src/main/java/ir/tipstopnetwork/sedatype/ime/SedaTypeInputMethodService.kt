@@ -2821,7 +2821,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             )
             setStroke(dp(1), withAlpha(Color.WHITE, 90))
         }
-        val glow = withAlpha(palette.accent, 105)
+        val glow = withAlpha(palette.accent, 80)
         if (oval) {
             fun micFace(pressed: Boolean): LayerDrawable {
                 val halo = GradientDrawable().apply {
@@ -3066,13 +3066,13 @@ private data class GboardPalette(
             background = Color.parseColor("#EFF4FA"),
             key = Color.parseColor("#F7FFFFFF"),
             keyBorder = Color.TRANSPARENT,
-            specialKey = Color.parseColor("#EAF3FC"),
+            specialKey = Color.parseColor("#E2EEF9"),
             altBackground = Color.parseColor("#E7EFF8"),
             altKey = Color.parseColor("#E1ECF7"),
             onSurface = Color.parseColor("#14202E"),
             statusText = Color.parseColor("#43536A"),
             accent = Color.parseColor("#1B7FD4"),
-            stroke = Color.parseColor("#402196F3"),
+            stroke = Color.parseColor("#662196F3"),
             accentEnd = Color.parseColor("#29A8F5"),
             bgTop = Color.parseColor("#FAFCFF"),
             bgBottom = Color.parseColor("#E9F1F9"),
@@ -3115,12 +3115,12 @@ private data class GboardPalette(
             onSurface = Color.parseColor("#E8EEF7"),
             statusText = Color.parseColor("#8CA3BF"),
             accent = Color.parseColor("#2196F3"),
-            stroke = Color.parseColor("#662196F3"),
+            stroke = Color.parseColor("#592196F3"),
             accentEnd = Color.parseColor("#00C2F3"),
             bgTop = Color.parseColor("#0B1220"),
             bgBottom = Color.parseColor("#000000"),
-            boardGlow = Color.parseColor("#382196F3"),
-            glow = Color.parseColor("#4D2196F3"),
+            boardGlow = Color.parseColor("#2E2196F3"),
+            glow = Color.parseColor("#3D2196F3"),
             accentText = Color.parseColor("#64B5F6"),
             hint = Color.parseColor("#6E87A8")
         )
@@ -3139,12 +3139,12 @@ private data class GboardPalette(
             onSurface = Color.parseColor("#EAF2FF"),
             statusText = Color.parseColor("#A9C6E8"),
             accent = Color.parseColor("#2196F3"),
-            stroke = Color.parseColor("#7A2196F3"),
+            stroke = Color.parseColor("#662196F3"),
             accentEnd = Color.parseColor("#00DAF3"),
             bgTop = Color.parseColor("#10254D"),
             bgBottom = Color.parseColor("#0B1220"),
-            boardGlow = Color.parseColor("#4D2196F3"),
-            glow = Color.parseColor("#732196F3"),
+            boardGlow = Color.parseColor("#382196F3"),
+            glow = Color.parseColor("#592196F3"),
             accentText = Color.parseColor("#7FD4FF"),
             hint = Color.parseColor("#84AEDD")
         )
