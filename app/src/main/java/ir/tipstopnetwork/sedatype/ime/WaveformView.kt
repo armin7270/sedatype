@@ -2,7 +2,9 @@ package ir.tipstopnetwork.sedatype.ime
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Shader
 import android.os.SystemClock
 import android.view.View
 import kotlin.math.sin
@@ -24,11 +26,30 @@ import kotlin.math.sin
  * 0.9.11 panel let the view fill its tall flexible area and the
  * bars rendered as huge stretched blocks.
  */
-class WaveformView(context: Context, barColor: Int) : View(context) {
+class WaveformView(
+    context: Context,
+    private val colorStart: Int,
+    private val colorEnd: Int,
+    glowColor: Int
+) : View(context) {
 
+    // v0.9.24: brand gradient bars over a soft glow pass —
+    // the voice panel wears the TipsTopNetwork skin too.
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = barColor
         style = Paint.Style.FILL
+    }
+    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = glowColor
+        style = Paint.Style.FILL
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0) {
+            paint.shader = LinearGradient(
+                0f, 0f, w.toFloat(), 0f, colorStart, colorEnd, Shader.TileMode.CLAMP
+            )
+        }
     }
 
     // Bar heights as fractions of the view height — an organic
@@ -71,6 +92,12 @@ class WaveformView(context: Context, barColor: Int) : View(context) {
             }
             val h = bandH * baseHeights[i] * scale
             val r = barW / 2f
+            val glowPad = 2.5f * density
+            canvas.drawRoundRect(
+                x - glowPad, midY - h / 2 - glowPad,
+                x + barW + glowPad, midY + h / 2 + glowPad,
+                r + glowPad, r + glowPad, glowPaint
+            )
             canvas.drawRoundRect(x, midY - h / 2, x + barW, midY + h / 2, r, r, paint)
             x += barW + gap
         }

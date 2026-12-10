@@ -725,8 +725,11 @@ class SedaTypeInputMethodService : InputMethodService() {
                 stateListAnimator = null
                 elevation = 0f
                 setPadding(dp(4), 0, dp(4), 0)
-                setTextColor(palette.onSurface)
-                background = null
+                // v0.9.24 TipsTopNetwork skin: glass suggestion
+                // pills, centre candidate in brand accent. The
+                // touch cell is unchanged (full slot).
+                setTextColor(if (slot == 1) palette.accentText else palette.onSurface)
+                background = suggestionPill(centre = slot == 1)
                 if (slot == 1) setTypeface(typeface, Typeface.BOLD)
                 setOnClickListener { v ->
                     keyHaptic(v)
@@ -948,7 +951,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             val hintView = TextView(this).apply {
                 text = hint
                 textSize = if (hint.length > 1) 8f else 10f
-                setTextColor(palette.statusText)
+                setTextColor(palette.hint)
                 includeFontPadding = false
                 isClickable = false
                 isFocusable = false
@@ -1040,7 +1043,7 @@ class SedaTypeInputMethodService : InputMethodService() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 panelHeightPx()
             )
-            setBackgroundColor(palette.background)
+            background = boardBackground()
             setPadding(dp(3), dp(3), dp(3), 0)
         }
         // v0.9.23: same combined Samsung top bar as FA.
@@ -1182,7 +1185,7 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun buildEmojiPanel(): View {
         // one_ui_1: panel on surface-container (#EEEEEE light),
         // emoji keys on surface-container-high (#E8E8E8 light).
-        val root = keyboardRoot(palette.altBackground)
+        val root = keyboardRoot(alt = true)
         val rows = listOf(
             listOf("😀", "😁", "😂", "😅", "😊", "😍", "😘", "😎"),
             listOf("👍", "🙏", "👏", "🔥", "❤️", "💯", "🎉", "✅"),
@@ -1272,8 +1275,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         }
 
         val wave = WaveformView(
-            this,
-            if (palette.accentEnd != palette.accent) palette.accentEnd else palette.accent
+            this, palette.accent, palette.accentEnd, palette.glow
         )
         waveformView = wave
         area().also { a ->
@@ -2286,7 +2288,7 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     // ------------------------------------------------------ view builders
 
-    private fun keyboardRoot(bg: Int = palette.background): LinearLayout =
+    private fun keyboardRoot(alt: Boolean = false): LinearLayout =
         LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
@@ -2299,7 +2301,7 @@ class SedaTypeInputMethodService : InputMethodService() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 panelHeightPx()
             )
-            setBackgroundColor(bg)
+            background = boardBackground(alt)
             // Uniform grid (v0.9.1; v0.9.7: tightened to 3dp for
             // the height budget): 3dp frame on top/sides, and every
             // row's own 3dp bottom margin supplies the gaps.
@@ -2544,7 +2546,8 @@ class SedaTypeInputMethodService : InputMethodService() {
                     "rootH=${root.height} rootHdp=${(root.height / density).toInt()} " +
                     "rowsDp=$rowHeightsDp size=${KbSettings.getSize(this).id} " +
                     "bottomRowTop=$brTop bottomRowBottom=$brBottom " +
-                    "screenH=$lastDisplayHPx frameBottom=${rect.bottom}"
+                    "screenH=$lastDisplayHPx frameBottom=${rect.bottom} " +
+                    "skin=tipstop24 theme=${appliedTheme?.id}"
             )
         }
     }
@@ -2599,7 +2602,11 @@ class SedaTypeInputMethodService : InputMethodService() {
         keyButton(
             label, smallLabel = false, special = true, flat = true,
             textSizeSp = TOOLBAR_ICON_SIZE_SP, onClick = onClick
-        ).apply { setTextColor(palette.statusText) }
+        ).apply {
+            // v0.9.24: mic/gear sit in a round glass chip.
+            setTextColor(palette.accentText)
+            background = glassChip()
+        }
 
     private fun actionKey(
         label: String,
@@ -2636,44 +2643,121 @@ class SedaTypeInputMethodService : InputMethodService() {
      * is visible. Aurora keys also carry the subtle 1dp glowing
      * brand-blue stroke (palette.stroke; transparent elsewhere).
      */
-    private fun scaled(color: Int, f: Float): Int = Color.rgb(
+    private fun scaled(color: Int, f: Float): Int = Color.argb(
+        Color.alpha(color),
         (Color.red(color) * f).toInt().coerceIn(0, 255),
         (Color.green(color) * f).toInt().coerceIn(0, 255),
         (Color.blue(color) * f).toInt().coerceIn(0, 255)
     )
+
+    /** Blend [color] toward [toward] by [f] (0..1), keeping alpha. */
+    private fun blend(color: Int, toward: Int, f: Float): Int = Color.argb(
+        Color.alpha(color),
+        (Color.red(color) + (Color.red(toward) - Color.red(color)) * f).toInt(),
+        (Color.green(color) + (Color.green(toward) - Color.green(color)) * f).toInt(),
+        (Color.blue(color) + (Color.blue(toward) - Color.blue(color)) * f).toInt()
+    )
+
+    private fun withAlpha(color: Int, alpha: Int): Int =
+        Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
 
     private fun luminance(color: Int): Double =
         (0.299 * Color.red(color) + 0.587 * Color.green(color) +
             0.114 * Color.blue(color)) / 255.0
 
     /**
-     * v0.9.22 raised KEYCAP face (Samsung/Gboard depth, like a
-     * physical keyboard key): a soft shadow under the key, a
-     * darker bottom side-wall, and a gentle top-light gradient
-     * with a bright top edge — in all three themes. Built ONCE
-     * per panel (panels are cached), so typing render cost is
-     * unchanged; the touch area stays the full cell (the depth
-     * lives inside the 2dp visual inset, see [insetFace]).
-     * Pressed state sits lower: thinner wall, deeper shade.
+     * v0.9.24 TipsTopNetwork skin — the board itself: a deep
+     * brand-navy gradient with a soft accent halo glowing from
+     * the top centre (the VPN app's hero-disc feel), cached as
+     * one LayerDrawable per panel. Light theme stays clean:
+     * near-white blue-tinted gradient, whisper of halo.
      */
-    private fun keycap(base: GradientDrawable, color: Int, pressed: Boolean, cornerDp: Int): LayerDrawable {
+    private fun boardBackground(alt: Boolean = false): LayerDrawable {
+        val base = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(palette.bgTop, if (alt) palette.altBackground else palette.bgBottom)
+        )
+        val halo = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            gradientType = GradientDrawable.RADIAL_GRADIENT
+            gradientRadius = dp(230).toFloat()
+            setGradientCenter(0.5f, 0f)
+            colors = intArrayOf(palette.boardGlow, Color.TRANSPARENT)
+        }
+        return LayerDrawable(arrayOf(base, halo))
+    }
+
+    /** Round glass chip behind the top-bar mic / gear icons. */
+    private fun glassChip(): InsetDrawable {
+        val chip = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            orientation = GradientDrawable.Orientation.TOP_BOTTOM
+            colors = intArrayOf(
+                blend(palette.key, Color.WHITE, 0.18f),
+                palette.key
+            )
+            setStroke(dp(1), palette.stroke)
+        }
+        return InsetDrawable(chip, dp(3), dp(3), dp(3), dp(3))
+    }
+
+    /** Glass pill behind a suggestion slot; centre = accent-tinted. */
+    private fun suggestionPill(centre: Boolean): InsetDrawable {
+        val pill = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(999).toFloat()
+            orientation = GradientDrawable.Orientation.LEFT_RIGHT
+            colors = if (centre) intArrayOf(
+                withAlpha(palette.accent, 46), withAlpha(palette.accentEnd, 34)
+            ) else intArrayOf(
+                blend(palette.key, Color.WHITE, 0.10f), palette.key
+            )
+            setStroke(dp(1), if (centre) withAlpha(palette.accent, 130) else palette.stroke)
+        }
+        return InsetDrawable(pill, dp(3), dp(4), dp(3), dp(4))
+    }
+
+    /**
+     * v0.9.22 raised KEYCAP, v0.9.24 TipsTopNetwork skin: a
+     * brand-blue glow rim around a glass face with a darker
+     * side-wall and soft shadow — the VPN app's glowing rounded
+     * buttons, at keyboard scale. Built ONCE per panel (panels
+     * are cached), so typing render cost is unchanged; the
+     * touch area stays the full cell (depth lives inside the
+     * 2dp visual inset, see [insetFace]). Pressed: glow
+     * brightens, face sits lower — the tap stays unmistakable.
+     */
+    private fun keycap(
+        base: GradientDrawable, color: Int, pressed: Boolean,
+        cornerDp: Int, glowColor: Int = palette.glow
+    ): LayerDrawable {
         val dark = luminance(color) <= 0.55
+        val glow = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(cornerDp + 2).toFloat()
+            setColor(
+                if (pressed) withAlpha(glowColor, (Color.alpha(glowColor) * 2).coerceAtMost(190))
+                else glowColor
+            )
+        }
         val shadow = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(cornerDp).toFloat()
-            setColor(Color.argb(if (dark) 120 else 52, 0, 0, 0))
+            setColor(Color.argb(if (dark) 120 else 46, 4, 18, 38))
         }
         val wall = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(cornerDp).toFloat()
-            setColor(scaled(color, if (dark) 0.55f else 0.82f))
+            setColor(scaled(color, if (dark) 0.55f else 0.84f))
         }
-        val layers = LayerDrawable(arrayOf(shadow, wall, base))
-        // Shadow peeks out at the bottom; face sits on the wall,
-        // leaving a 3dp side-wall rim (1dp when pressed down).
-        layers.setLayerInset(0, dp(1), dp(3), dp(1), 0)
-        layers.setLayerInset(1, 0, dp(1), 0, 0)
-        layers.setLayerInset(2, 0, 0, 0, dp(if (pressed) 1 else 3))
+        val layers = LayerDrawable(arrayOf(glow, shadow, wall, base))
+        // Glow rims the whole key; shadow peeks at the bottom;
+        // face sits on the wall, leaving a 3dp side-wall rim
+        // (1dp when pressed down).
+        layers.setLayerInset(0, 0, 0, 0, 0)
+        layers.setLayerInset(1, dp(1), dp(4), dp(1), 0)
+        layers.setLayerInset(2, dp(1), dp(2), dp(1), 0)
+        layers.setLayerInset(3, dp(1), 0, dp(1), dp(if (pressed) 1 else 3))
         return layers
     }
 
@@ -2681,35 +2765,25 @@ class SedaTypeInputMethodService : InputMethodService() {
         val dark = luminance(color) <= 0.55
         val face = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(8).toFloat()
+            // v0.9.24: rounder, VPN-app-style corners (was 8dp).
+            cornerRadius = dp(13).toFloat()
             orientation = GradientDrawable.Orientation.TOP_BOTTOM
+            // Glass: bright top sheen -> body -> deeper base.
             colors = intArrayOf(
-                scaled(color, if (dark) 1.22f else 1.03f),
+                blend(color, Color.WHITE, if (dark) 0.20f else 0.45f),
                 color,
-                scaled(color, if (dark) 0.92f else 0.97f)
+                scaled(color, if (dark) 0.88f else 0.96f)
             )
-            // Bright top edge highlight (keycap rim light).
-            setStroke(
-                dp(1),
-                if (dark) Color.argb(70, 255, 255, 255)
-                else Color.argb(160, 255, 255, 255)
-            )
-            if (palette.stroke != Color.TRANSPARENT) {
-                setStroke(dp(1), palette.stroke)
-            }
+            // Luminous brand edge.
+            setStroke(dp(1), palette.stroke)
         }
-        return keycap(face, color, pressed, cornerDp = 8)
+        return keycap(face, color, pressed, cornerDp = 13)
     }
 
     private fun shifted(color: Int): Int {
-        val r = Color.red(color); val g = Color.green(color); val b = Color.blue(color)
-        val lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+        val lum = luminance(color)
         val f = if (lum > 0.55) 0.88f else 1.18f // darken light faces, lighten dark ones
-        return Color.rgb(
-            (r * f).toInt().coerceIn(0, 255),
-            (g * f).toInt().coerceIn(0, 255),
-            (b * f).toInt().coerceIn(0, 255)
-        )
+        return scaled(color, f)
     }
 
     /**
@@ -2729,40 +2803,55 @@ class SedaTypeInputMethodService : InputMethodService() {
         addState(intArrayOf(), insetFace(keyFace(color)))
     }
 
-    /** Accent face for Enter / mic: gradient when the theme defines one (Aurora), else flat accent. */
+    /**
+     * Accent face for Enter / mic (v0.9.24): brand gradient in
+     * EVERY theme now, stronger glow than letter keys — Enter
+     * and the mic are the keyboard's hero buttons, like the
+     * VPN app's connect disc. The oval mic gets a halo + ring
+     * around its gradient core; touch area is untouched.
+     */
     private fun accentFace(oval: Boolean = false, pill: Boolean = false): StateListDrawable {
         fun face(shift: Boolean): GradientDrawable = GradientDrawable().apply {
             shape = if (oval) GradientDrawable.OVAL else GradientDrawable.RECTANGLE
-            // v0.9.11: the Enter is a fully-rounded pill (Gboard's
-            // blue round action button); other rect faces keep 10dp.
-            if (!oval) cornerRadius = (if (pill) dp(999) else dp(10)).toFloat()
-            if (palette.accentEnd != palette.accent) {
-                orientation = GradientDrawable.Orientation.LEFT_RIGHT
-                colors = intArrayOf(
-                    if (shift) shifted(palette.accent) else palette.accent,
-                    if (shift) shifted(palette.accentEnd) else palette.accentEnd
-                )
-            } else {
-                setColor(if (shift) shifted(palette.accent) else palette.accent)
-            }
-            if (!oval && palette.stroke != Color.TRANSPARENT) setStroke(dp(1), palette.stroke)
+            if (!oval) cornerRadius = (if (pill) dp(999) else dp(14)).toFloat()
+            orientation = GradientDrawable.Orientation.TL_BR
+            colors = intArrayOf(
+                if (shift) shifted(palette.accent) else palette.accent,
+                if (shift) shifted(palette.accentEnd) else palette.accentEnd
+            )
+            setStroke(dp(1), withAlpha(Color.WHITE, 90))
         }
-        // The oval mic keeps its flat circle (keycap layers are
-        // rectangular); the enter pill gets the raised depth.
+        val glow = withAlpha(palette.accent, 105)
         if (oval) {
+            fun micFace(pressed: Boolean): LayerDrawable {
+                val halo = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(withAlpha(palette.accent, if (pressed) 150 else 80))
+                }
+                val ring = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.TRANSPARENT)
+                    setStroke(dp(1), withAlpha(palette.accentEnd, 170))
+                }
+                val layers = LayerDrawable(arrayOf(halo, ring, face(pressed)))
+                layers.setLayerInset(0, 0, 0, 0, 0)
+                layers.setLayerInset(1, dp(4), dp(4), dp(4), dp(4))
+                layers.setLayerInset(2, dp(7), dp(7), dp(7), dp(7))
+                return layers
+            }
             return StateListDrawable().apply {
-                addState(intArrayOf(android.R.attr.state_pressed), face(true))
-                addState(intArrayOf(), face(false))
+                addState(intArrayOf(android.R.attr.state_pressed), micFace(true))
+                addState(intArrayOf(), micFace(false))
             }
         }
         return StateListDrawable().apply {
             addState(
                 intArrayOf(android.R.attr.state_pressed),
-                insetFace(keycap(face(true), shifted(palette.accent), true, if (pill) 999 else 10))
+                insetFace(keycap(face(true), shifted(palette.accent), true, if (pill) 999 else 14, glow))
             )
             addState(
                 intArrayOf(),
-                insetFace(keycap(face(false), palette.accent, false, if (pill) 999 else 10))
+                insetFace(keycap(face(false), palette.accent, false, if (pill) 999 else 14, glow))
             )
         }
     }
@@ -2794,10 +2883,12 @@ class SedaTypeInputMethodService : InputMethodService() {
             label.setTextColor(palette.onSurface)
             label.background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(10).toFloat()
-                setColor(palette.key)
-                setStroke(dp(1), if (palette.stroke != Color.TRANSPARENT)
-                    palette.stroke else Color.parseColor("#33000000"))
+                cornerRadius = dp(14).toFloat()
+                orientation = GradientDrawable.Orientation.TOP_BOTTOM
+                colors = intArrayOf(
+                    blend(palette.key, Color.WHITE, 0.22f), palette.key
+                )
+                setStroke(dp(1), palette.stroke)
             }
             val w = maxOf(anchor.width, dp(40))
             val h = maxOf(anchor.height, dp(44))
@@ -2953,64 +3044,109 @@ private data class GboardPalette(
     val onSurface: Int,
     val statusText: Int,
     val accent: Int,
-    // v0.9.7: key stroke (TRANSPARENT = borderless) and the
-    // accent gradient's end colour (== accent = flat accent).
+    // v0.9.7: key stroke and the accent gradient's end colour.
     val stroke: Int = Color.TRANSPARENT,
-    val accentEnd: Int = accent
+    val accentEnd: Int = accent,
+    // v0.9.24 TipsTopNetwork skin tokens: board gradient, halo,
+    // key glow rim, readable accent text, corner-hint colour.
+    val bgTop: Int = background,
+    val bgBottom: Int = background,
+    val boardGlow: Int = Color.TRANSPARENT,
+    val glow: Int = Color.TRANSPARENT,
+    val accentText: Int = accent,
+    val hint: Int = statusText
 ) {
     companion object {
-        /** «روشن» — Samsung light (one_ui_2), refined. */
+        /**
+         * «روشن» — clean light glass (v0.9.24): near-white
+         * blue-tinted board, white glass keys, whisper-blue
+         * glow; readability first, effect second.
+         */
         val Light = GboardPalette(
-            background = Color.parseColor("#F3F3F3"),
-            key = Color.parseColor("#FFFFFF"),
+            background = Color.parseColor("#EFF4FA"),
+            key = Color.parseColor("#F7FFFFFF"),
             keyBorder = Color.TRANSPARENT,
-            specialKey = Color.parseColor("#FFFFFF"),
-            altBackground = Color.parseColor("#EEEEEE"),
-            altKey = Color.parseColor("#E8E8E8"),
-            onSurface = Color.parseColor("#1A1C1C"),
-            statusText = Color.parseColor("#404752"),
-            accent = Color.parseColor("#2196F3")
+            specialKey = Color.parseColor("#EAF3FC"),
+            altBackground = Color.parseColor("#E7EFF8"),
+            altKey = Color.parseColor("#E1ECF7"),
+            onSurface = Color.parseColor("#14202E"),
+            statusText = Color.parseColor("#43536A"),
+            accent = Color.parseColor("#1B7FD4"),
+            stroke = Color.parseColor("#402196F3"),
+            accentEnd = Color.parseColor("#29A8F5"),
+            bgTop = Color.parseColor("#FAFCFF"),
+            bgBottom = Color.parseColor("#E9F1F9"),
+            boardGlow = Color.parseColor("#1F2196F3"),
+            glow = Color.parseColor("#262196F3"),
+            accentText = Color.parseColor("#1565C0"),
+            hint = Color.parseColor("#8296AE")
         )
         val Dark = GboardPalette(
-            background = Color.parseColor("#1A1C1C"),
-            key = Color.parseColor("#2F3131"),
+            background = Color.parseColor("#0B1220"),
+            key = Color.parseColor("#D9131C2E"),
             keyBorder = Color.TRANSPARENT,
-            specialKey = Color.parseColor("#2F3131"),
-            altBackground = Color.parseColor("#1A1C1C"),
-            altKey = Color.parseColor("#2F3131"),
-            onSurface = Color.parseColor("#F1F1F1"),
-            statusText = Color.parseColor("#BFC7D4"),
-            accent = Color.parseColor("#2196F3")
-        )
-        /** «تیره AMOLED» — true-black board, dark keys (v0.9.7). */
-        val Amoled = GboardPalette(
-            background = Color.parseColor("#000000"),
-            key = Color.parseColor("#1C1C1E"),
-            keyBorder = Color.TRANSPARENT,
-            specialKey = Color.parseColor("#1C1C1E"),
-            altBackground = Color.parseColor("#000000"),
-            altKey = Color.parseColor("#26262A"),
-            onSurface = Color.parseColor("#FFFFFF"),
-            statusText = Color.parseColor("#A7ADB5"),
-            accent = Color.parseColor("#2196F3")
+            specialKey = Color.parseColor("#CC0F1726"),
+            altBackground = Color.parseColor("#0B1220"),
+            altKey = Color.parseColor("#E61A2638"),
+            onSurface = Color.parseColor("#E8EEF7"),
+            statusText = Color.parseColor("#8CA3BF"),
+            accent = Color.parseColor("#2196F3"),
+            stroke = Color.parseColor("#662196F3"),
+            accentEnd = Color.parseColor("#00C2F3"),
+            bgTop = Color.parseColor("#101B30"),
+            bgBottom = Color.parseColor("#0B1220"),
+            boardGlow = Color.parseColor("#332196F3"),
+            glow = Color.parseColor("#4D2196F3"),
+            accentText = Color.parseColor("#64B5F6"),
+            hint = Color.parseColor("#6E87A8")
         )
         /**
-         * «شفق قطبی» Aurora (v0.9.7) — TipsTopNetwork brand:
-         * deep-navy board #06122F, glass-navy keys with a subtle
-         * glowing brand-blue stroke, blue→cyan gradient accent.
+         * «تیره AMOLED» (v0.9.24): brand dark #0B1220 melting
+         * into true black, glass surface keys (#131C2E) with a
+         * luminous blue rim — the VPN app's dark tokens.
+         */
+        val Amoled = GboardPalette(
+            background = Color.parseColor("#000000"),
+            key = Color.parseColor("#D9131C2E"),
+            keyBorder = Color.TRANSPARENT,
+            specialKey = Color.parseColor("#CC0F1726"),
+            altBackground = Color.parseColor("#05080F"),
+            altKey = Color.parseColor("#E61A2638"),
+            onSurface = Color.parseColor("#E8EEF7"),
+            statusText = Color.parseColor("#8CA3BF"),
+            accent = Color.parseColor("#2196F3"),
+            stroke = Color.parseColor("#662196F3"),
+            accentEnd = Color.parseColor("#00C2F3"),
+            bgTop = Color.parseColor("#0B1220"),
+            bgBottom = Color.parseColor("#000000"),
+            boardGlow = Color.parseColor("#382196F3"),
+            glow = Color.parseColor("#4D2196F3"),
+            accentText = Color.parseColor("#64B5F6"),
+            hint = Color.parseColor("#6E87A8")
+        )
+        /**
+         * «شفق قطبی» Aurora (v0.9.24) — full TipsTopNetwork:
+         * deep brand navy, translucent glass-navy keys, strong
+         * blue glow rims, blue→cyan hero gradient.
          */
         val Aurora = GboardPalette(
-            background = Color.parseColor("#06122F"),
-            key = Color.parseColor("#12275A"),
+            background = Color.parseColor("#0B1220"),
+            key = Color.parseColor("#CC1B3358"),
             keyBorder = Color.TRANSPARENT,
-            specialKey = Color.parseColor("#0D1E47"),
-            altBackground = Color.parseColor("#081A3D"),
-            altKey = Color.parseColor("#12275A"),
-            onSurface = Color.parseColor("#FFFFFF"),
+            specialKey = Color.parseColor("#B3142A4A"),
+            altBackground = Color.parseColor("#0D1E3D"),
+            altKey = Color.parseColor("#CC1E3A63"),
+            onSurface = Color.parseColor("#EAF2FF"),
             statusText = Color.parseColor("#A9C6E8"),
             accent = Color.parseColor("#2196F3"),
-            stroke = Color.parseColor("#462196F3"),
-            accentEnd = Color.parseColor("#00DAF3")
+            stroke = Color.parseColor("#7A2196F3"),
+            accentEnd = Color.parseColor("#00DAF3"),
+            bgTop = Color.parseColor("#10254D"),
+            bgBottom = Color.parseColor("#0B1220"),
+            boardGlow = Color.parseColor("#4D2196F3"),
+            glow = Color.parseColor("#732196F3"),
+            accentText = Color.parseColor("#7FD4FF"),
+            hint = Color.parseColor("#84AEDD")
         )
     }
 }
