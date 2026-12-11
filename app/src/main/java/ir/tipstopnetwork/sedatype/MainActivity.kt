@@ -53,6 +53,9 @@ import ir.tipstopnetwork.sedatype.theme.AuroraColors
 import ir.tipstopnetwork.sedatype.theme.BrandHeaderView
 import ir.tipstopnetwork.sedatype.theme.PeakMarkView
 import ir.tipstopnetwork.sedatype.theme.WordmarkView
+import ir.tipstopnetwork.sedatype.theme.UiPalette
+import ir.tipstopnetwork.sedatype.theme.UiTokens
+import android.view.ViewGroup
 import ir.tipstopnetwork.sedatype.theme.AuroraPalette
 
 /**
@@ -75,6 +78,13 @@ class MainActivity : Activity() {
     private var lexiconStatusView: TextView? = null
 
     private lateinit var palette: AuroraPalette
+    // v0.9.35 UI skill tokens (tipstopnetwork_ui), dark/light.
+    private lateinit var ui: UiPalette
+    private val TXT: Int get() = ui.text
+    private val TXT_SUB: Int get() = ui.muted
+    private val TXT_FAINT: Int get() = ui.muted
+    private val DONE_GREEN: Int get() = ui.connected
+    private val ERR_RED: Int get() = ui.error
 
     private lateinit var step1Status: TextView
     private lateinit var step2Status: TextView
@@ -142,6 +152,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         palette = if (isNightMode()) AuroraColors.Dark else AuroraColors.Light
+        ui = if (isNightMode()) UiTokens.Dark else UiTokens.Light
         // v0.7 forensics: why did the previous process die?
         ExitInfo.recordPreviousExits(this)
         buildUi()
@@ -162,19 +173,23 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------- glass styling
 
+    // v0.9.35 «شیشه» به معنای کد اندروید (اسکیل UI): سطح جامد
+    // surface + حاشیه مویی ۱dp + گرادیان عمودی ملایم surface→bg.
     private fun glassCard(radiusDp: Int = 24, soft: Boolean = false): GradientDrawable =
-        GradientDrawable().apply {
+        GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(ui.surface, ui.bg)
+        ).apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(radiusDp).toFloat()
-            setColor(if (soft) GLASS_FILL_SOFT else GLASS_FILL)
-            setStroke(dp(1), GLASS_EDGE)
+            setStroke(dp(1), ui.cardBorder)
         }
 
     private fun glassPill(): GradientDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
         cornerRadius = dp(999).toFloat()
-        setColor(GLASS_FILL)
-        setStroke(dp(1), GLASS_EDGE)
+        setColor(ui.surface)
+        setStroke(dp(1), ui.cardBorder)
     }
 
     private fun primaryGradient(): GradientDrawable =
@@ -188,7 +203,7 @@ class MainActivity : Activity() {
         val track = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(999).toFloat()
-            setColor(Color.argb(64, 255, 255, 255))
+            setColor(ui.divider)
         }
         val fill = GradientDrawable(
             GradientDrawable.Orientation.LEFT_RIGHT,
@@ -856,7 +871,7 @@ class MainActivity : Activity() {
             addView(WordmarkView(this@MainActivity, 16f))
         })
         root.addView(TextView(this).apply {
-            text = "صدای من — نسخه ۰٫۹٫۳۴ — برند TipsTopNetwork روی برنامه نشست: لوگوی دو قله یخی و فونت رسمی برند در هدر، مرکز کنترل، درباره و آیکن برنامه. ترکیب موتورها و شتاب سخت‌افزاری نسخه قبل سر جایش است. " +
+            text = "صدای من — نسخه ۰٫۹٫۳۵ — سیستم طراحی TipsTopNetwork روی همه صفحه‌ها نشست: توکن‌های دقیق دارک/لایت، کارت‌های جامد با حاشیه مویی و سایه نرم، فونت وزیرمتن. برند و ترکیب موتورها سر جایش است. " +
                 "صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(TXT_FAINT)
@@ -864,18 +879,21 @@ class MainActivity : Activity() {
             setPadding(0, dp(16), 0, 0)
         })
 
-        // v0.9.34 brand canvas: skill dark tokens #0B1220 → brand
-        // dark blue #0B2A5B → #071A3A (violet removed).
-        val canvas = GradientDrawable(
+        // v0.9.35 UI skill canvas: flat token bg (dark #0B1220 /
+        // light #F6F8FB) + radial accent glow behind the hero
+        // header (alpha 0.13 -> 0), exactly like the Android app.
+        applyVazirmatn(root)
+        val glow = GradientDrawable(
             GradientDrawable.Orientation.TL_BR,
-            intArrayOf(
-                Color.parseColor("#0B1220"),
-                Color.parseColor("#0B2A5B"),
-                Color.parseColor("#071A3A")
-            )
-        )
+            intArrayOf(Color.argb(33, 33, 150, 243), Color.TRANSPARENT)
+        ).apply {
+            gradientType = GradientDrawable.RADIAL_GRADIENT
+            gradientRadius = dp(340).toFloat()
+            setGradientCenter(0.5f, 0.0f)
+        }
+        val flat = GradientDrawable().apply { setColor(ui.bg) }
         setContentView(ScrollView(this).apply {
-            background = canvas
+            background = LayerDrawable(arrayOf(flat, glow))
             addView(root)
         })
     }
@@ -1131,10 +1149,11 @@ class MainActivity : Activity() {
         if (primary) {
             background = primaryGradient()
             setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.WHITE)
         } else {
             background = glassPill()
+            setTextColor(ui.text)
         }
-        setTextColor(Color.WHITE)
         setOnClickListener { onClick() }
     }
 
@@ -1376,7 +1395,7 @@ class MainActivity : Activity() {
         for ((theme, button) in themeButtons) {
             val selected = theme == current
             button.background = if (selected) primaryGradient() else glassPill()
-            button.setTextColor(Color.WHITE)
+            button.setTextColor(if (selected) Color.WHITE else ui.text)
             button.setTypeface(
                 button.typeface, if (selected) Typeface.BOLD else Typeface.NORMAL
             )
@@ -1638,7 +1657,7 @@ class MainActivity : Activity() {
         for ((mode, button) in modeButtons) {
             val selected = mode == current
             button.background = if (selected) primaryGradient() else glassPill()
-            button.setTextColor(Color.WHITE)
+            button.setTextColor(if (selected) Color.WHITE else ui.text)
             button.setTypeface(
                 button.typeface, if (selected) Typeface.BOLD else Typeface.NORMAL
             )
@@ -1663,21 +1682,25 @@ class MainActivity : Activity() {
         imm.showInputMethodPicker()
     }
 
+    /** v0.9.35: Vazirmatn for all Persian text (UI skill typography). */
+    private fun applyVazirmatn(v: View) {
+        if (v is TextView) {
+            val bold = v.typeface?.isBold == true
+            v.typeface = UiTokens.vazirmatn(this, bold)
+        }
+        if (v is ViewGroup) {
+            for (i in 0 until v.childCount) applyVazirmatn(v.getChildAt(i))
+        }
+    }
+
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     private companion object {
         const val REQ_MIC = 102
         const val REQ_SAVE_LOG = 4102
 
-        // Liquid Glass scheme (v0.7) — theme-independent: this
-        // screen always renders glass over the blue→violet canvas.
-        val GLASS_FILL: Int = Color.argb(56, 255, 255, 255)
-        val GLASS_FILL_SOFT: Int = Color.argb(36, 255, 255, 255)
-        val GLASS_EDGE: Int = Color.argb(140, 255, 255, 255)
-        val TXT: Int = Color.WHITE
-        val TXT_SUB: Int = Color.argb(178, 255, 255, 255)
-        val TXT_FAINT: Int = Color.argb(150, 255, 255, 255)
-        val DONE_GREEN: Int = Color.parseColor("#7EE787")
-        val ERR_RED: Int = Color.parseColor("#FFB4AB")
+        // v0.9.35: colors come from UiTokens (tipstopnetwork_ui
+        // skill) — dark #0B1220/#131C2E/#E8EEF7/#8CA3BF, light
+        // #F6F8FB/#FFFFFF/#0E1A2B/#5B718C, accent #2196F3.
     }
 }

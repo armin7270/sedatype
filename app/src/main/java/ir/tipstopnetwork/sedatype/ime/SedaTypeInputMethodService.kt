@@ -3613,28 +3613,32 @@ private data class GboardPalette(
          * blue-tinted board, white glass keys, whisper-blue
          * glow; readability first, effect second.
          */
+        // v0.9.35 UI skill light tokens: bg #F6F8FB, surface
+        // #FFFFFF, text #0E1A2B, muted #5B718C, accent #2196F3.
         val Light = GboardPalette(
-            background = Color.parseColor("#E8ECF3"),
+            background = Color.parseColor("#F6F8FB"),
             key = Color.parseColor("#FFFFFFFF"),
-            keyBorder = Color.TRANSPARENT,
-            specialKey = Color.parseColor("#DEE5EE"),
-            altBackground = Color.parseColor("#E8ECF3"),
-            altKey = Color.parseColor("#DEE5EE"),
-            onSurface = Color.parseColor("#14202E"),
-            statusText = Color.parseColor("#43536A"),
-            accent = Color.parseColor("#1B7FD4"),
+            keyBorder = Color.parseColor("#140E1A2B"),
+            specialKey = Color.parseColor("#E8EEF7"),
+            altBackground = Color.parseColor("#F6F8FB"),
+            altKey = Color.parseColor("#E8EEF7"),
+            onSurface = Color.parseColor("#0E1A2B"),
+            statusText = Color.parseColor("#5B718C"),
+            accent = Color.parseColor("#2196F3"),
             stroke = Color.parseColor("#332196F3"),
             accentEnd = Color.parseColor("#29A8F5"),
-            bgTop = Color.parseColor("#EEF1F6"),
-            bgBottom = Color.parseColor("#E9EDF3"),
+            bgTop = Color.parseColor("#F6F8FB"),
+            bgBottom = Color.parseColor("#F6F8FB"),
             boardGlow = Color.TRANSPARENT,
             glow = Color.TRANSPARENT,
             accentText = Color.parseColor("#1565C0"),
             hint = Color.parseColor("#8296AE")
         )
+        // v0.9.35 UI skill dark tokens: bg #0B1220, surface
+        // #131C2E solid, text #E8EEF7, muted #8CA3BF.
         val Dark = GboardPalette(
             background = Color.parseColor("#0B1220"),
-            key = Color.parseColor("#D9131C2E"),
+            key = Color.parseColor("#131C2E"),
             keyBorder = Color.TRANSPARENT,
             specialKey = Color.parseColor("#CC0F1726"),
             altBackground = Color.parseColor("#0B1220"),
