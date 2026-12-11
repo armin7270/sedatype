@@ -22,6 +22,14 @@ object PersianKeyboardLayout {
     /** Digit row, visual left→right: ۱..۰ complete. */
     val NUMBER_ROW: String = "۱۲۳۴۵۶۷۸۹۰"
 
+    /**
+     * EN digit row (v0.9.27): digits follow the keyboard
+     * language — Latin 1..0 (ASCII U+0031..U+0030) in the EN
+     * layout, Persian ۱..۰ in FA. Sites that reject Persian
+     * digits get real Latin digits from the EN keyboard.
+     */
+    val EN_NUMBER_ROW: String = "1234567890"
+
     /** Row 1 visual left→right: ض ص ث ق ف غ ع ه خ ح ج. */
     val ROW_1: List<Pair<String, String>> = listOf(
         "ض" to "", "ص" to "", "ث" to "`", "ق" to "",
@@ -53,6 +61,10 @@ object PersianKeyboardLayout {
     /** Symbols page rows, visual left→right. */
     val SYMBOL_ROW_1: String = "؟!@#٪&*()_+-="
     val SYMBOL_ROW_2: String = ".،:؛'\"/\\|~<>"
+
+    /** EN symbols page rows (v0.9.27): Latin punctuation only. */
+    val EN_SYMBOL_ROW_1: String = "?!@#\$%^&*()_+-="
+    val EN_SYMBOL_ROW_2: String = ".,:;'\"/\\|~<>"
 
     const val SPACE_LABEL = "فارسی"
     const val COMMA = "،"

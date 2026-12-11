@@ -796,6 +796,15 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
     }
 
     private fun ensureModelLoaded(): Boolean {
+        // v0.9.27: wait for a previous engine's deferred model
+        // free before loading a new copy. release() queues the
+        // free on the old worker; reopening the voice panel
+        // seconds later built a fresh engine whose load raced
+        // that free, so TWO tinyasr models were resident at
+        // once — the PSS=507MB spike at 07:13:35 in Armin's log
+        // (171MB baseline + a second model), right after
+        // releaseEngines at 07:13:19.
+        awaitPendingModelFree()
         // Model is loaded ONCE and kept for the process lifetime —
         // unless the user switches the active pack in Settings, in
         // which case the old model is freed and the new one loaded.
@@ -918,17 +927,47 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
         // in-flight session drains first, then the session/model are
         // freed on the same thread that used them — never from the
         // caller's (main) thread (v0.4.1 hardening).
-        runCatching {
+        // v0.9.27: publish a latch the NEXT engine's load waits
+        // on (see ensureModelLoaded) so two models never sit
+        // resident together. If the worker is already dead the
+        // latch counts down immediately — never block a load.
+        val latch = java.util.concurrent.CountDownLatch(1)
+        synchronized(modelFreeLock) { pendingModelFree = latch }
+        val queued = runCatching {
             worker.execute {
-                cleanupSession()
-                if (modelPtr != 0L) {
-                    runCatching { TinyAsrNative.nativeFreeModel(modelPtr) }
-                    modelPtr = 0L
-                    loadedModelPath = null
+                try {
+                    cleanupSession()
+                    if (modelPtr != 0L) {
+                        runCatching { TinyAsrNative.nativeFreeModel(modelPtr) }
+                        modelPtr = 0L
+                        loadedModelPath = null
+                    }
+                } finally {
+                    latch.countDown()
                 }
             }
-        }
+        }.isSuccess
+        if (!queued) latch.countDown()
         worker.shutdown()
+    }
+
+    companion object {
+        // v0.9.27: process-wide tinyasr model free/load gate.
+        private val modelFreeLock = Any()
+        @Volatile private var pendingModelFree:
+            java.util.concurrent.CountDownLatch? = null
+
+        private fun awaitPendingModelFree() {
+            val latch = synchronized(modelFreeLock) { pendingModelFree }
+                ?: return
+            // Bounded: a wedged old worker must not hang dictation.
+            runCatching {
+                latch.await(10, java.util.concurrent.TimeUnit.SECONDS)
+            }
+            synchronized(modelFreeLock) {
+                if (pendingModelFree === latch) pendingModelFree = null
+            }
+        }
     }
 }
 
@@ -1377,6 +1416,13 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
 
     @Volatile private var active: SpeechEngine? = null
 
+    // v0.9.27: release deferral while the Shenava final pass
+    // runs (see releaseEngines). sessionGen guards the deferred
+    // release against a NEW session starting in between.
+    @Volatile private var hybridProcessing = false
+    @Volatile private var releasePendingGen = -1
+    @Volatile private var sessionGen = 0
+
     override val state: SpeechEngine.State
         get() = active?.state ?: SpeechEngine.State.READY
     override val lastError: String?
@@ -1491,6 +1537,8 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
     override fun isModelDownloaded(): Boolean = activePackReady()
 
     override fun startListening(listener: SpeechEngine.Listener, english: Boolean) {
+        sessionGen++
+        releasePendingGen = -1
         val mode = effectiveMode()
         val delegate: SpeechEngine = when {
             // v0.9.7 hybrid: healthy Shenava + tinyasr present →
@@ -1564,6 +1612,16 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
                 ErrLog.log(appContext, "engine", message)
                 listener.onError(message)
             }
+            override fun onHybridProcessingChanged(processing: Boolean) {
+                hybridProcessing = processing
+                listener.onHybridProcessingChanged(processing)
+                // v0.9.27: a release deferred during the pass
+                // runs now — unless a new session already began.
+                if (!processing && releasePendingGen == sessionGen) {
+                    releasePendingGen = -1
+                    releaseEngines()
+                }
+            }
         }
         try {
             delegate.startListening(cleaning, english)
@@ -1598,6 +1656,22 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
      * lazy delegates into existence just to release them.
      */
     fun releaseEngines() {
+        // v0.9.27: never tear the engines down under a running
+        // Shenava final pass. onFinishInputView calls this when
+        // the keyboard hides; at 07:33:44 in Armin's log that
+        // raced the pass, closed the neural ZWNJ session under
+        // it (recreated mid-pass) and the correction was lost.
+        // Defer to onHybridProcessingChanged(false) instead —
+        // a few seconds of residency, then the normal release.
+        if (hybridProcessing) {
+            releasePendingGen = sessionGen
+            ErrLog.log(
+                appContext, "engine",
+                "releaseEngines: deferred (hybrid pass running)"
+            )
+            return
+        }
+        releasePendingGen = -1
         val hadAny = offlineField != null || onlineField != null ||
             streamingVoskField != null || streamingSherpaEngines.isNotEmpty() ||
             bufferedEngines.isNotEmpty() || hybridField != null

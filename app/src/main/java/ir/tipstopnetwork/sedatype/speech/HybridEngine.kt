@@ -365,6 +365,18 @@ class HybridShenavaEngine(
                             ) {
                                 target.onSegmentReplacement(cleaned)
                                 replaced = 1
+                            } else if (cleaned.isNotEmpty()) {
+                                // v0.9.27: name the drop reason —
+                                // a silent replaced=0 (07:33:45 in
+                                // Armin's log, releaseEngines raced
+                                // the pass) was indistinguishable
+                                // from Shenava returning nothing.
+                                ErrLog.log(
+                                    appContext, "hybrid",
+                                    "hybrid-guard: delivered=0 reason=" +
+                                        if (replaceInvalidated) "invalidated"
+                                        else "staleSession"
+                                )
                             }
                         }
                     } catch (e: Exception) {
@@ -431,7 +443,19 @@ class HybridShenavaEngine(
     }
 
     override fun release() {
-        sessionSeq.incrementAndGet()
+        // v0.9.27: do NOT invalidate an in-flight final pass.
+        // The old release() bumped sessionSeq, so when
+        // onFinishInputView -> releaseEngines raced the Shenava
+        // pass (user hid the keyboard / sent with the app's own
+        // button while it ran), the finished correction was
+        // dropped by the seq check (07:33:44-45: releaseEngines,
+        // then hybrid replaced=0). worker.shutdown() still runs
+        // the queued pass to completion, and the surface's
+        // epoch + exact-text guard decides whether the result
+        // may land — a new session's text can never match the
+        // old final verbatim, so this stays safe. New sessions
+        // bump the seq in startListening; user edits invalidate
+        // via restartSegment.
         segEpoch++
         tiny.chunkTap = null
         tiny.segmentTap = null

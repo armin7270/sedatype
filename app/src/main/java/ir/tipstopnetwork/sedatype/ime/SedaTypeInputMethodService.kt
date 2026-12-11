@@ -102,7 +102,11 @@ class SedaTypeInputMethodService : InputMethodService() {
     private var enKeyboardView: View? = null
     private var voicePanelView: View? = null
     private var emojiPanelView: View? = null
-    private var symbolsPanelView: View? = null
+    // v0.9.27: one symbols panel PER LANGUAGE — digits follow
+    // the keyboard language (FA ۱۲۳ / EN 123), so the old single
+    // shared panel (always Persian digits, even from EN) is gone.
+    private var faSymbolsPanelView: View? = null
+    private var enSymbolsPanelView: View? = null
 
     // v0.9.14 (FIX C): arithmetic row heights — every panel
     // registers its rows with their unit shares plus the root's
@@ -289,11 +293,16 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     private fun showView(v: View) {
         shownView = v
-        setInputView(v)
-        // v0.9.13: LatinIME window ownership + explicit geometry
-        // (idempotent; applied on every panel switch).
+        // v0.9.27: geometry BEFORE attach. The old order
+        // (setInputView, then fix gravity) let the new panel
+        // spend its first frame top-anchored in the expanded
+        // input area and then jump to the bottom — part of the
+        // «گیج می‌زنه» flicker on every panel/language switch,
+        // and the source of coords rootTop=0 readings taken
+        // while the root was still unpositioned/detached.
         updateSoftInputWindowLayoutParameters()
         applyRootGeometry(v)
+        setInputView(v)
         val isVoice = v === voicePanelView
         // Belt & braces (v0.9.1): the view-level flag too — it is
         // only honoured while this exact view is on screen.
@@ -354,7 +363,10 @@ class SedaTypeInputMethodService : InputMethodService() {
         enKeyboardView = null
         voicePanelView = null
         emojiPanelView = null
-        symbolsPanelView = null
+        faSymbolsPanelView = null
+        enSymbolsPanelView = null
+        panelRows.clear()
+        panelBottomRows.clear()
         enterButtons.clear()
         suggestButtons.clear()
         suggestWord = ""
@@ -377,6 +389,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         // before onCreateInputView the IME died with
         // UninitializedPropertyAccessException (v0.5 audit).
         appliedTheme = KbSettings.getTheme(this)
+        appliedSuggest = KbSettings.isSuggestEnabled(this)
         palette = paletteFor(appliedTheme!!)
         engine = ModeSpeechEngine(this)
         // v0.9.15: start the lexicon load NOW. The IME never
@@ -406,10 +419,21 @@ class SedaTypeInputMethodService : InputMethodService() {
         // NEVER throw (v0.5): any failure falls back to a minimal
         // plain keyboard so the user is never left with a dead IME.
         return try {
-            appliedTheme = KbSettings.getTheme(this)
-            palette = paletteFor(appliedTheme!!)
-            resetPanels()
-            textKeyboard().also { shownView = it }
+            // v0.9.27: keep the cached panels when nothing
+            // changed (the old unconditional resetPanels()
+            // rebuilt every panel on each view creation) and
+            // return the CURRENT layout's panel — returning the
+            // FA panel unconditionally flashed Persian before
+            // onStartInputView swapped to EN.
+            val wantedTheme = KbSettings.getTheme(this)
+            val wantedSuggest = KbSettings.isSuggestEnabled(this)
+            if (wantedTheme != appliedTheme || wantedSuggest != appliedSuggest) {
+                appliedTheme = wantedTheme
+                appliedSuggest = wantedSuggest
+                palette = paletteFor(wantedTheme)
+                resetPanels()
+            }
+            layoutPanel().also { shownView = it }
         } catch (e: Throwable) {
             ErrLog.log(this, "ime", "onCreateInputView fallback: $e")
             buildFallbackKeyboard().also { shownView = it }
@@ -478,14 +502,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             // once per input start AFTER layout — where the root
             // and its bottom row actually sit on the physical
             // screen, against the visible frame's bottom edge.
-            tk.viewTreeObserver.addOnGlobalLayoutListener(
-                object : ViewTreeObserver.OnGlobalLayoutListener {
-                    override fun onGlobalLayout() {
-                        tk.viewTreeObserver.removeOnGlobalLayoutListener(this)
-                        logCoords(tk)
-                    }
-                }
-            )
+            scheduleCoordsLog(tk)
             updateEnterLabel(info)
             updateSuggestions()
         } catch (e: Throwable) {
@@ -528,10 +545,10 @@ class SedaTypeInputMethodService : InputMethodService() {
                 orientation = LinearLayout.VERTICAL
                 layoutDirection = View.LAYOUT_DIRECTION_LTR
                 // v0.9.13: explicit computed height, like every panel.
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
                     panelHeightPx()
-                )
+                ).apply { gravity = Gravity.BOTTOM }
             }
             val rows = PersianKeyboardLayout.LETTER_ROWS.map { row ->
                 row.joinToString("") { it.first }
@@ -623,10 +640,21 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun layoutPanel(): View =
         if (currentLayout == Layout.EN) enKeyboard() else textKeyboard()
 
-    /** 🌐 tap: toggle FA ↔ EN in place, remembering the choice (v0.9.3). */
-    private fun toggleLayout() {
+    /**
+     * 🌐 tap: toggle FA ↔ EN in place (v0.9.3). v0.9.27: digits
+     * follow the language — the digit row (and the symbols
+     * page) swap with the layout in the same tap. From the
+     * symbols page the toggle lands on the OTHER language's
+     * symbols page, so ۱۲۳ ↔ 123 flips without leaving symbols.
+     */
+    private fun toggleLayout(fromSymbols: Boolean = false) {
         currentLayout = if (currentLayout == Layout.FA) Layout.EN else Layout.FA
-        showView(layoutPanel())
+        ErrLog.log(
+            this, "ime",
+            if (currentLayout == Layout.EN) "layout: EN digits=latin"
+            else "layout: FA digits=persian"
+        )
+        showView(if (fromSymbols) symbolsPanel() else layoutPanel())
         updateSuggestions()
     }
 
@@ -635,12 +663,14 @@ class SedaTypeInputMethodService : InputMethodService() {
      * LONG-PRESS opens the system IME picker — its pre-0.9.3 tap
      * behavior, moved to long-press.
      */
-    private fun globeKey(): Button {
+    private fun globeKey(fromSymbols: Boolean = false): Button {
         // v0.9.7 UX: the language switch must be UNMISSABLE —
         // full-size 20sp glyph on a regular special key face
         // (same styling/contrast as its neighbours in every
         // theme; the 0.9.3 17sp emoji read as dim decoration).
-        val b = actionKey("🌐", special = true, textSizeSp = 20f) { toggleLayout() }
+        val b = actionKey("🌐", special = true, textSizeSp = 20f) {
+            toggleLayout(fromSymbols)
+        }
         b.setOnLongClickListener {
             showPicker()
             true
@@ -654,29 +684,52 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun emojiPanel(): View =
         emojiPanelView ?: buildEmojiPanel().also { emojiPanelView = it }
 
-    private fun symbolsPanel(): View =
-        symbolsPanelView ?: buildSymbolsPanel().also { symbolsPanelView = it }
+    /** Symbols page for [english] (default: current layout). */
+    private fun symbolsPanel(english: Boolean = currentLayout == Layout.EN): View =
+        if (english) {
+            enSymbolsPanelView
+                ?: buildSymbolsPanel(english = true).also { enSymbolsPanelView = it }
+        } else {
+            faSymbolsPanelView
+                ?: buildSymbolsPanel(english = false).also { faSymbolsPanelView = it }
+        }
 
-    // ------------------------------------------------------ symbols page (؟۱۲۳)
+    // ------------------------------------------------------ symbols page (؟۱۲۳ / ?123)
 
-    private fun buildSymbolsPanel(): View {
+    private fun buildSymbolsPanel(english: Boolean): View {
         val root = keyboardRoot()
-        // v0.9.23: symbols page follows the same visual
-        // left→right Samsung order as the letter panel (digits
-        // ۱..۰ complete, Persian ، ؛ ؟ in place); the row
-        // strings are already in screen order, so rows are LTR.
-        val digits = numberRow()
-        val sym1 = keyRow(PersianKeyboardLayout.SYMBOL_ROW_1)
-        val sym2 = keyRow(PersianKeyboardLayout.SYMBOL_ROW_2)
+        // v0.9.27: the symbols page speaks the CURRENT language:
+        // FA gets ۱..۰ + Persian ، ؛ ؟, EN gets Latin 1..0 +
+        // Latin punctuation. The old shared panel always showed
+        // (and typed) Persian digits — even from the EN layout,
+        // which is exactly what sites rejecting Persian digits
+        // choked on. Row strings are in screen order (LTR).
+        val digits = numberRow(latin = english)
+        val sym1 = keyRow(
+            if (english) PersianKeyboardLayout.EN_SYMBOL_ROW_1
+            else PersianKeyboardLayout.SYMBOL_ROW_1
+        )
+        val sym2 = keyRow(
+            if (english) PersianKeyboardLayout.EN_SYMBOL_ROW_2
+            else PersianKeyboardLayout.SYMBOL_ROW_2
+        )
         root.addView(digits)
         root.addView(sym1)
         root.addView(sym2)
         // Bottom row, visual left→right (v0.9.25 Gboard order):
-        // [ابج] [🌐] [space] [⌫] [blue circle Enter].
+        // [ابج/ABC] [🌐] [space] [⌫] [blue circle Enter].
         val back = fixedRow(rtl = false)
-        back.addView(actionKey("ابج", special = true) { showView(layoutPanel()) }, weight = 1.45f)
-        back.addView(globeKey(), weight = 0.95f)
-        back.addView(actionKey(SPACE_LABEL) { commit(" ") }, weight = 2.9f)
+        back.addView(
+            actionKey(if (english) "ABC" else "ابج", special = true) {
+                showView(layoutPanel())
+            },
+            weight = 1.45f
+        )
+        back.addView(globeKey(fromSymbols = true), weight = 0.95f)
+        back.addView(
+            actionKey(if (english) EN_SPACE_LABEL else SPACE_LABEL) { commit(" ") },
+            weight = 2.9f
+        )
         back.addView(backspaceKey(special = true), weight = 1.0f)
         back.addView(enterKey("symbols"), weight = 1.55f)
         root.addView(back)
@@ -925,7 +978,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         util.addView(cursor, weight = 0.9f)
         val period = textKey(PersianKeyboardLayout.PERIOD)
         period.setOnLongClickListener {
-            showView(symbolsPanel())
+            showView(symbolsPanel(english = false))
             true
         }
         util.addView(period, weight = 0.8f)
@@ -1015,7 +1068,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             else PersianKeyboardLayout.SYMBOLS_LABEL,
             special = true
         ) {
-            showView(symbolsPanel())
+            showView(symbolsPanel(english))
         }.apply {
             if (english) textDirection = View.TEXT_DIRECTION_LTR
         }
@@ -1067,10 +1120,10 @@ class SedaTypeInputMethodService : InputMethodService() {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_LTR
             // v0.9.13: same explicit-height contract as keyboardRoot.
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
                 panelHeightPx()
-            )
+            ).apply { gravity = Gravity.BOTTOM }
             background = boardBackground()
             setPadding(dp(3), dp(3), dp(3), 0)
         }
@@ -1200,7 +1253,8 @@ class SedaTypeInputMethodService : InputMethodService() {
         // row — digits are long-press hints there). Bigger bold
         // labels so ۰ reads as a digit, not a dot.
         val row = fixedRow(rtl = false)
-        val digits = if (latin) LATIN_DIGITS else PersianKeyboardLayout.NUMBER_ROW
+        val digits = if (latin) PersianKeyboardLayout.EN_NUMBER_ROW
+            else PersianKeyboardLayout.NUMBER_ROW
         for (ch in digits) {
             val b = keyButton(
                 ch.toString(), smallLabel = false,
@@ -1509,6 +1563,24 @@ class SedaTypeInputMethodService : InputMethodService() {
      * the edit epoch AND an exact match of the text before the
      * cursor, so anything the user touched is never overwritten.
      */
+    /** Fold editor-normalised variants for the guard compare. */
+    private fun foldForGuard(s: String): String {
+        val sb = StringBuilder(s.length)
+        for (ch in s) {
+            sb.append(
+                when (ch) {
+                    '\u200C', '\u00A0' -> ' '
+                    'ي' -> 'ی'
+                    'ك' -> 'ک'
+                    'ة' -> 'ه'
+                    'ؤ' -> 'و'
+                    else -> ch
+                }
+            )
+        }
+        return sb.toString()
+    }
+
     private fun handleSegmentReplacement(text: String) {
         // v0.9.17 (ج): the guard outcome is logged on EVERY
         // finalisation path — including mic-stop, where these
@@ -1542,17 +1614,45 @@ class SedaTypeInputMethodService : InputMethodService() {
         val before = runCatching {
             ic.getTextBeforeCursor(lastFinalLen, 0)?.toString()
         }.getOrNull()
-        if (before != lastFinalText) {
+        // v0.9.27: some editors normalise what we committed
+        // (ZWNJ↔space, Arabic ي/ك/ة forms) — a same-length
+        // folded-equal suffix is still OUR text, so the Shenava
+        // replacement stays applicable instead of being dropped
+        // as a phantom user edit (07:10:23 in Armin's log:
+        // hybrid replaced=1 upstream, guard reason=text,
+        // enter-finalize replaced=0). A genuinely edited suffix
+        // still fails both comparisons and is never overwritten.
+        val foldedMatch = before != null && before.length == lastFinalLen &&
+            foldForGuard(before) == foldForGuard(lastFinalText)
+        if (before != lastFinalText && !foldedMatch) {
             // v0.9.16: the user hand-edited the dictated final
             // in place — mine the edit for the personal
             // dictionary before the baseline is dropped.
             PersonalDictionary.learnFromEdit(this, lastFinalText, before ?: "")
+            // v0.9.27 diagnostics (lengths + first-diff only,
+            // never raw dictated text): tells a null/short read
+            // apart from a real edit in the next device log.
+            val firstDiff = if (before == null) -1 else {
+                var i = 0
+                while (i < minOf(before.length, lastFinalText.length) &&
+                    before[i] == lastFinalText[i]
+                ) i++
+                i
+            }
             ErrLog.log(
                 this, "hybrid",
-                "hybrid-guard: editorMatchesBaseline=0 reason=text baselineCleaned=1"
+                "hybrid-guard: editorMatchesBaseline=0 reason=text " +
+                    "beforeLen=${before?.length ?: -1} baseLen=$lastFinalLen " +
+                    "firstDiff=$firstDiff baselineCleaned=1"
             )
             lastFinalLen = 0 // user moved/typed — keep the tinyasr text
             return
+        }
+        if (before != lastFinalText) {
+            ErrLog.log(
+                this, "hybrid",
+                "hybrid-guard: foldedMatch=1 (editor normalised our text)"
+            )
         }
         ErrLog.log(
             this, "hybrid",
@@ -2329,10 +2429,13 @@ class SedaTypeInputMethodService : InputMethodService() {
             // again. v0.9.14: inside this known height the rows
             // get explicit arithmetic heights (registerPanelRows),
             // which makes them deterministic on every device.
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
+            // v0.9.27: FrameLayout params with BOTTOM gravity
+            // from birth — the root is bottom-anchored on its
+            // FIRST frame in the input area, no top-frame jump.
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
                 panelHeightPx()
-            )
+            ).apply { gravity = Gravity.BOTTOM }
             background = boardBackground(alt)
             // Uniform grid (v0.9.1; v0.9.7: tightened to 3dp for
             // the height budget): 3dp frame on top/sides, and every
@@ -2458,8 +2561,8 @@ class SedaTypeInputMethodService : InputMethodService() {
     /** Re-apply the explicit geometry to every cached panel. */
     private fun applyAllPanelGeometry() {
         for (v in listOfNotNull(
-            textKeyboardView, enKeyboardView, symbolsPanelView,
-            emojiPanelView, voicePanelView
+            textKeyboardView, enKeyboardView, faSymbolsPanelView,
+            enSymbolsPanelView, emojiPanelView, voicePanelView
         )) {
             applyRootGeometry(v)
             applyPanelRowHeights(v)
@@ -2552,11 +2655,73 @@ class SedaTypeInputMethodService : InputMethodService() {
             )
         }
 
-    /** v0.9.14 (FIX C): where the panel root and its bottom row sit on screen. */
-    private fun logCoords(root: View) {
-        runCatching {
+    // v0.9.27: ONE pending coords listener at a time. The old
+    // code added a fresh one-shot listener on EVERY
+    // onStartInputView; focus churn stacked them up and they
+    // all fired together while the root was detached/hidden,
+    // logging rootTop=0 four times in one second (07:23:41 in
+    // Armin's log) — getLocationOnScreen() of a detached view
+    // is (0,0), which read as the keyboard jumping to the top
+    // of the screen. Now: previous listener is dropped, a
+    // detached/unpositioned root retries briefly instead of
+    // logging zeros, and only real coordinates are logged.
+    private var coordsListener: ViewTreeObserver.OnGlobalLayoutListener? = null
+    private var coordsRoot: View? = null
+
+    private fun scheduleCoordsLog(root: View, attempt: Int = 0) {
+        coordsListener?.let { old ->
+            runCatching {
+                coordsRoot?.viewTreeObserver?.removeOnGlobalLayoutListener(old)
+            }
+        }
+        coordsRoot = root
+        val listener = object : ViewTreeObserver.OnGlobalLayoutListener {
+            override fun onGlobalLayout() {
+                runCatching {
+                    root.viewTreeObserver.removeOnGlobalLayoutListener(this)
+                }
+                if (coordsListener === this) coordsListener = null
+                if (!logCoords(root) && attempt < 3 && shownView === root) {
+                    mainHandler.postDelayed(
+                        { if (shownView === root) scheduleCoordsLog(root, attempt + 1) },
+                        250L
+                    )
+                }
+            }
+        }
+        coordsListener = listener
+        root.viewTreeObserver.addOnGlobalLayoutListener(listener)
+        // A detached root may never fire global-layout; nudge a
+        // direct check shortly after attach would have happened.
+        if (!root.isAttachedToWindow) {
+            mainHandler.postDelayed({
+                if (coordsListener === listener && root.isAttachedToWindow) {
+                    runCatching {
+                        root.viewTreeObserver.removeOnGlobalLayoutListener(listener)
+                    }
+                    coordsListener = null
+                    if (!logCoords(root) && attempt < 3 && shownView === root) {
+                        scheduleCoordsLog(root, attempt + 1)
+                    }
+                }
+            }, 250L)
+        }
+    }
+
+    /**
+     * v0.9.14 (FIX C): where the panel root and its bottom row
+     * sit on screen. Returns false (logging nothing) when the
+     * root is detached or not yet positioned — v0.9.27, so a
+     * rootTop=0 artifact never reaches the log again.
+     */
+    private fun logCoords(root: View): Boolean {
+        if (!root.isAttachedToWindow || root.height <= 0) return false
+        return runCatching {
             val rootLoc = IntArray(2)
             root.getLocationOnScreen(rootLoc)
+            if (rootLoc[1] <= 0 && lastDisplayHPx > root.height) {
+                return@runCatching false
+            }
             var brTop = -1
             var brBottom = -1
             panelBottomRows[root]?.let { br ->
@@ -2579,9 +2744,12 @@ class SedaTypeInputMethodService : InputMethodService() {
                     "rowsDp=$rowHeightsDp size=${KbSettings.getSize(this).id} " +
                     "bottomRowTop=$brTop bottomRowBottom=$brBottom " +
                     "screenH=$lastDisplayHPx frameBottom=${rect.bottom} " +
-                    "skin=gboardflat26 layout=gboard25 theme=${appliedTheme?.id}"
+                    "skin=gboardflat26 layout=gboard25 theme=${appliedTheme?.id} " +
+                    (if (currentLayout == Layout.EN) "digits=latin"
+                    else "digits=persian")
             )
-        }
+            true
+        }.getOrDefault(false)
     }
 
     /**
@@ -3068,7 +3236,6 @@ class SedaTypeInputMethodService : InputMethodService() {
         const val SPACE_LABEL = "فارسی"
         // v0.9.3 EN layout
         const val EN_SPACE_LABEL = "English"
-        const val LATIN_DIGITS = "1234567890"
         const val DOUBLE_TAP_MS = 400L
     }
 }
