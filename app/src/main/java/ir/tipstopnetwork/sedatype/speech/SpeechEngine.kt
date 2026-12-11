@@ -3,6 +3,8 @@ package ir.tipstopnetwork.sedatype.speech
 import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.content.Context
+import ir.tipstopnetwork.sedatype.ime.CorrectionLevel
+import ir.tipstopnetwork.sedatype.ime.KbSettings
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
@@ -1682,6 +1684,22 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
                     appContext, "engine",
                     "langLock=fa droppedLatin=$droppedLatin"
                 )
+                // v0.9.31 «سطح تصحیح دیکته» OFF: raw ASR text
+                // lands exactly as heard — no cleaner, no
+                // neural ZWNJ, no lexicon/personal, no cloud
+                // polish. Only the language lock above applied.
+                // (The old speech-correct switch skipped only
+                // the lexicon; cleaner+neural still touched the
+                // text — Armin's over-correction complaint.)
+                val level = KbSettings.getCorrectionLevel(appContext)
+                if (level == CorrectionLevel.OFF) {
+                    ErrLog.log(
+                        appContext, "engine",
+                        "correction: level=off raw=1"
+                    )
+                    listener.onFinalResult(locked.text)
+                    return
+                }
                 val cleaned = PersianTextCleaner.clean(locked.text)
                 // v0.9.2: punctuation-pass accounting (same thread
                 // as clean() → the stats read is exact).
@@ -1702,7 +1720,8 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
                 } else {
                     cleaned
                 }
-                if (mode == SpeechMode.OFFLINE && TextPolisher.shouldPolish(appContext, lexed)) {
+                if (mode == SpeechMode.OFFLINE && level != CorrectionLevel.OFF &&
+                    TextPolisher.shouldPolish(appContext, lexed)) {
                     listener.onPolishingChanged(true, false)
                     TextPolisher.polish(appContext, lexed) { result, applied ->
                         listener.onPolishingChanged(false, applied)

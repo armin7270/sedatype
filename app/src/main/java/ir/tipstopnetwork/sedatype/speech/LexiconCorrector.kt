@@ -1,6 +1,7 @@
 package ir.tipstopnetwork.sedatype.speech
 
 import android.content.Context
+import ir.tipstopnetwork.sedatype.ime.CorrectionLevel
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.util.concurrent.CountDownLatch
@@ -595,7 +596,15 @@ object LexiconCorrector {
      * off and awaited (bounded, see [LOAD_WAIT_MS]); only when
      * the load fails or times out does the text pass unchanged.
      */
-    fun correct(context: Context, text: String): String {
+    fun correct(
+        context: Context,
+        text: String,
+        level: CorrectionLevel = CorrectionLevel.HIGH
+    ): String {
+        // v0.9.31: OFF means NO speech-correction path touches
+        // the text — not even personal pairs. Callers gate
+        // earlier too; this is the belt-and-braces guarantee.
+        if (level == CorrectionLevel.OFF) return text
         var set = entries
         if (set == null) {
             // v0.9.15: kick the load off and WAIT — bounded —
@@ -670,7 +679,12 @@ object LexiconCorrector {
         return text
     }
 
-    private fun correctLoaded(context: Context, text: String, set: Set<String>): String {
+    private fun correctLoaded(
+        context: Context,
+        text: String,
+        set: Set<String>,
+        level: CorrectionLevel
+    ): String {
         val keyMap = byKey ?: return text
         val lenMap = byLength ?: return text
         val confMap = byConfKey ?: return text
@@ -746,7 +760,7 @@ object LexiconCorrector {
                         // may touch it (مشتری‌ها، سرورهای).
                         val pluralGuarded = isPluralGuarded(core, set)
                         val conf = if (core.length >= 5 && !pluralGuarded) {
-                            confusionCandidate(core, key, confMap, tokenZwnj)
+                            confusionCandidate(core, key, confMap, tokenZwnj, level)
                         } else {
                             null
                         }
@@ -787,7 +801,7 @@ object LexiconCorrector {
                                 }
                             }
                         } else if (!pluralGuarded) {
-                            val cand = uniqueCandidate(core, key, set, lenMap, tokenZwnj)
+                            val cand = uniqueCandidate(core, key, set, lenMap, tokenZwnj, level)
                             if (cand != null) {
                                 replacement = cand
                                 fixed++
@@ -809,7 +823,7 @@ object LexiconCorrector {
         if (fixed > 0 || formFix > 0 || confFix > 0 || personalFix > 0) {
             ErrLog.log(
                 context, "lexicon",
-                "lexicon: checked=$checked fixed=$fixed formFix=$formFix confFix=$confFix personalFix=$personalFix " +
+                "lexicon: level=${level.id} checked=$checked fixed=$fixed formFix=$formFix confFix=$confFix personalFix=$personalFix " +
                     examples.joinToString(" ")
             )
             return out.toString()
@@ -942,7 +956,8 @@ object LexiconCorrector {
         core: String,
         key: String,
         confMap: Map<String, List<String>>,
-        requireZwnj: Boolean = false
+        requireZwnj: Boolean = false,
+        level: CorrectionLevel = CorrectionLevel.HIGH
     ): String? {
         // v0.9.25: short tokens are too ambiguous for a
         // phonetic swap (مرسی→ملسی، سرطه→سلطه were both
@@ -983,8 +998,11 @@ object LexiconCorrector {
         val anchor = best != null && (best in COMMON_RANK ||
             best in PROPER_NOUNS || best in TECH_TERMS ||
             best in EXTRA_FORMS)
+        // v0.9.31 LOW (the default): anchor-only phonetic
+        // swaps — a long token no longer earns a swap toward
+        // a non-anchor look-alike. HIGH keeps the v0.9.25 rule.
         return if (best != null && !tie && bestDiff == 1 &&
-            (key.length >= 8 || anchor)
+            (anchor || (level == CorrectionLevel.HIGH && key.length >= 8))
         ) best else null
     }
 
@@ -999,10 +1017,13 @@ object LexiconCorrector {
         key: String,
         set: Set<String>,
         lenMap: Map<Int, List<String>>,
-        requireZwnj: Boolean = false
+        requireZwnj: Boolean = false,
+        level: CorrectionLevel = CorrectionLevel.HIGH
     ): String? {
         if (isColloquialShaped(key)) return null
-        val maxDist = if (core.length < 7) 1 else 2
+        // v0.9.31 LOW: distance-1 only, ever. HIGH keeps the
+        // v0.9.25 distance-2-toward-anchors allowance.
+        val maxDist = if (level == CorrectionLevel.LOW || core.length < 7) 1 else 2
         var best = Int.MAX_VALUE
         var bestWord: String? = null
         var tie = false
@@ -1035,10 +1056,15 @@ object LexiconCorrector {
                 // above (or a ≥9-char token).
                 val anchor = w in COMMON_RANK || w in PROPER_NOUNS ||
                     w in TECH_TERMS || w in EXTRA_FORMS
+                // v0.9.31 LOW: non-anchor distance-1 needs the
+                // phonetic-confidence rule on a ≥6-char token;
+                // the ≥9-char blanket allowance is HIGH-only.
+                val confident = isConfidentTypoCandidate(key, wk, w) &&
+                    (level == CorrectionLevel.HIGH || key.length >= 6)
                 if (d in 1..maxDist &&
                     (anchor || (d == 1 &&
-                        (isConfidentTypoCandidate(key, wk, w) ||
-                            key.length >= 9)))
+                        (confident ||
+                            (level == CorrectionLevel.HIGH && key.length >= 9))))
                 ) {
                     if (d < best) {
                         best = d

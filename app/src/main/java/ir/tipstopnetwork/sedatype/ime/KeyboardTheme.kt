@@ -75,6 +75,50 @@ enum class WhisperSetting(val id: String, val labelFa: String) {
     }
 }
 
+/**
+ * «سطح تصحیح دیکته» (v0.9.31, مرکز کنترل): how much the
+ * speech pipeline may touch dictated text.
+ *  - OFF: NOTHING touches it — no lexicon/formFix/confFix/
+ *    personal pass, no cleaner token fixes, no neural ZWNJ,
+ *    no Shenava segment/final replacement, no cloud polish.
+ *    Only the Persian language lock (Latin tokens dropped)
+ *    still applies. Raw ASR wording lands exactly as heard.
+ *  - LOW (default): precision over coverage — cleaner +
+ *    neural ZWNJ + the strictest lexicon guards (anchor-only
+ *    phonetic swaps); Shenava segment/final replacement on.
+ *  - HIGH: the fuller v0.9.25 correction (wider confusion /
+ *    typo allowances) for users who want maximum fixing.
+ */
+enum class CorrectionLevel(val id: String, val labelFa: String) {
+    OFF("off", "خاموش"),
+    LOW("low", "کم"),
+    HIGH("high", "زیاد");
+
+    companion object {
+        fun fromId(id: String?): CorrectionLevel =
+            entries.firstOrNull { it.id == id } ?: LOW
+    }
+}
+
+/** «اعداد» (v0.9.31): which digits the number row shows/types. */
+enum class DigitsMode(val id: String, val labelFa: String) {
+    FOLLOW("follow", "تابع زبان"),
+    ALWAYS_FA("fa", "همیشه فارسی"),
+    ALWAYS_LATIN("latin", "همیشه لاتین");
+
+    companion object {
+        fun fromId(id: String?): DigitsMode =
+            entries.firstOrNull { it.id == id } ?: FOLLOW
+    }
+
+    /** True when the digit row must be Latin 1-0 for [englishLayout]. */
+    fun latinFor(englishLayout: Boolean): Boolean = when (this) {
+        FOLLOW -> englishLayout
+        ALWAYS_FA -> false
+        ALWAYS_LATIN -> true
+    }
+}
+
 object KbSettings {
     private const val PREFS = "sedatype_keyboard"
     private const val KEY_THEME = "kb_theme"
@@ -84,6 +128,9 @@ object KbSettings {
     private const val KEY_SIZE = "kb_size"
     private const val KEY_SPEECH_CORRECT = "kb_speech_correct"
     private const val KEY_WHISPER = "kb_whisper"
+    private const val KEY_CORRECTION_LEVEL = "kb_correction_level"
+    private const val KEY_CLIPBOARD = "kb_clipboard_history"
+    private const val KEY_DIGITS = "kb_digits_mode"
 
     fun getTheme(context: Context): KeyboardTheme =
         KeyboardTheme.fromId(
@@ -141,13 +188,59 @@ object KbSettings {
      * only) — the user's escape hatch if correction ever
      * mangles healthy words again.
      */
-    fun isSpeechCorrectEnabled(context: Context): Boolean =
+    /**
+     * Dictation correction level (v0.9.31). Migration: a user
+     * who had the old «تصحیح املایی گفتار» switch OFF stays
+     * OFF; everyone else lands on LOW (the new default).
+     */
+    fun getCorrectionLevel(context: Context): CorrectionLevel {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val stored = prefs.getString(KEY_CORRECTION_LEVEL, null)
+        if (stored != null) return CorrectionLevel.fromId(stored)
+        return if (prefs.contains(KEY_SPEECH_CORRECT) &&
+            !prefs.getBoolean(KEY_SPEECH_CORRECT, true)
+        ) CorrectionLevel.OFF else CorrectionLevel.LOW
+    }
+
+    fun setCorrectionLevel(context: Context, level: CorrectionLevel) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getBoolean(KEY_SPEECH_CORRECT, true)
+            .edit()
+            .putString(KEY_CORRECTION_LEVEL, level.id)
+            .putBoolean(KEY_SPEECH_CORRECT, level != CorrectionLevel.OFF)
+            .apply()
+    }
+
+    /** Legacy view: any correction at all (level != OFF). */
+    fun isSpeechCorrectEnabled(context: Context): Boolean =
+        getCorrectionLevel(context) != CorrectionLevel.OFF
 
     fun setSpeechCorrectEnabled(context: Context, enabled: Boolean) {
+        setCorrectionLevel(
+            context,
+            if (enabled) CorrectionLevel.LOW else CorrectionLevel.OFF
+        )
+    }
+
+    /** Clipboard history (v0.9.30 feature, v0.9.31 switch); default ON. */
+    fun isClipboardHistoryEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_SPEECH_CORRECT, enabled).apply()
+            .getBoolean(KEY_CLIPBOARD, true)
+
+    fun setClipboardHistoryEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_CLIPBOARD, enabled).apply()
+    }
+
+    /** Digit-row mode (v0.9.31); default follows the layout language. */
+    fun getDigitsMode(context: Context): DigitsMode =
+        DigitsMode.fromId(
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_DIGITS, DigitsMode.FOLLOW.id)
+        )
+
+    fun setDigitsMode(context: Context, mode: DigitsMode) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_DIGITS, mode.id).apply()
     }
 
     /** Whisper (quiet-voice) mode (v0.9.28); default OFF (v0.9.29). */

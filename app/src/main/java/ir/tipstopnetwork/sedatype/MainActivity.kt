@@ -29,6 +29,8 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import ir.tipstopnetwork.sedatype.ime.CorrectionLevel
+import ir.tipstopnetwork.sedatype.ime.DigitsMode
 import ir.tipstopnetwork.sedatype.ime.KbSettings
 import ir.tipstopnetwork.sedatype.ime.KeyboardSize
 import ir.tipstopnetwork.sedatype.ime.KeyboardTheme
@@ -86,8 +88,14 @@ class MainActivity : Activity() {
     // v0.9.22: suggestion strip + autocorrect toggles, keyboard size.
     private lateinit var suggestToggle: Button
     private lateinit var autocorrectToggle: Button
-    private lateinit var speechCorrectToggle: Button
     private lateinit var whisperToggle: Button
+    // v0.9.31 مرکز کنترل صدای من.
+    private var correctionButtons: Map<CorrectionLevel, Button> = emptyMap()
+    private lateinit var correctionDesc: TextView
+    private lateinit var clipboardToggle: Button
+    private var digitsButtons: Map<DigitsMode, Button> = emptyMap()
+    private lateinit var previewBox: LinearLayout
+    private lateinit var controlStatus: TextView
     private var sizeButtons: Map<KeyboardSize, Button> = emptyMap()
     private lateinit var polishToggle: Button
     private lateinit var polishStatus: TextView
@@ -212,6 +220,216 @@ class MainActivity : Activity() {
             setTextColor(TXT_SUB)
             setPadding(0, dp(4), 0, dp(20))
         })
+
+        // ---- 🎛️ مرکز کنترل صدای من (v0.9.31) ---------------------
+        // Armin: «یه چیز باحال بساز، دیگه مجبور نشم هی بهت بگم
+        // اینو تغییر بده، اونو تغییر بده.» EVERY control he kept
+        // asking about lives here, at the TOP of the app, nothing
+        // buried: correction level, whisper, clipboard, digits,
+        // suggestion/autocorrect, theme + size with a live
+        // preview, dictation test, one-tap diagnostic log. The
+        // whisper switch he could not find in 0.9.30 (it was
+        // inside the «تم کیبورد» card, mid-scroll) is the lesson.
+        val controlCard = cardContainer()
+        controlCard.addView(cardTitle("🎛️ مرکز کنترل صدای من"))
+        controlCard.addView(TextView(this).apply {
+            text = "همه تنظیمات مهم همین‌جاست؛ هر تغییری بدی همان لحظه روی کیبورد اعمال می‌شود."
+            textSize = 12f
+            setTextColor(TXT_SUB)
+            setPadding(0, dp(4), 0, dp(6))
+        })
+
+        controlCard.addView(sectionLabel("سطح تصحیح دیکته"))
+        val correctionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val createdCorrection = mutableMapOf<CorrectionLevel, Button>()
+        for (level in CorrectionLevel.entries) {
+            val b = pillButton(level.labelFa) {
+                KbSettings.setCorrectionLevel(this@MainActivity, level)
+                refreshThemeUi()
+            }
+            createdCorrection[level] = b
+            correctionRow.addView(b, LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { marginStart = dp(3); marginEnd = dp(3) })
+        }
+        correctionButtons = createdCorrection
+        controlCard.addView(correctionRow)
+        correctionDesc = TextView(this).apply {
+            textSize = 12f
+            setTextColor(TXT_SUB)
+            setPadding(0, dp(6), 0, dp(4))
+        }
+        controlCard.addView(correctionDesc)
+
+        controlCard.addView(sectionLabel("حالت نجوا 🤫"))
+        whisperToggle = pillButton("حالت نجوا: خاموش") {
+            val next = when (KbSettings.getWhisperSetting(this@MainActivity)) {
+                WhisperSetting.ON -> WhisperSetting.OFF
+                else -> WhisperSetting.ON
+            }
+            KbSettings.setWhisperSetting(this@MainActivity, next)
+            refreshThemeUi()
+        }
+        controlCard.addView(whisperToggle, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        controlCard.addView(TextView(this).apply {
+            text = "برای وقتی آروم حرف می‌زنی (مثلاً شب): روشنش کن تا صدا تقویت شود و کیبورد دقیق‌تر گوش بدهد و کلمه‌ای جا نیفتد. پیش‌فرض خاموش است."
+            textSize = 12f
+            setTextColor(TXT_SUB)
+            setPadding(0, dp(6), 0, dp(4))
+        })
+
+        controlCard.addView(sectionLabel("تاریخچه کلیپ‌بورد 📋"))
+        clipboardToggle = pillButton("تاریخچه کلیپ‌بورد: روشن") {
+            KbSettings.setClipboardHistoryEnabled(
+                this@MainActivity,
+                !KbSettings.isClipboardHistoryEnabled(this@MainActivity)
+            )
+            refreshThemeUi()
+        }
+        controlCard.addView(clipboardToggle, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        controlCard.addView(TextView(this).apply {
+            text = "۱۰ کپی آخر در نوار بالای کیبورد (📋) ذخیره می‌شود تا آماده انتخاب و پیست کنی؛ فقط روی همین گوشی. خاموشش کنی نه دکمه‌اش می‌آید نه چیزی ذخیره می‌شود."
+            textSize = 12f
+            setTextColor(TXT_SUB)
+            setPadding(0, dp(6), 0, dp(4))
+        })
+
+        controlCard.addView(sectionLabel("اعداد ردیف بالا"))
+        val digitsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val createdDigits = mutableMapOf<DigitsMode, Button>()
+        for (mode in DigitsMode.entries) {
+            val b = pillButton(mode.labelFa) {
+                KbSettings.setDigitsMode(this@MainActivity, mode)
+                refreshThemeUi()
+            }
+            createdDigits[mode] = b
+            digitsRow.addView(b, LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { marginStart = dp(3); marginEnd = dp(3) })
+        }
+        digitsButtons = createdDigits
+        controlCard.addView(digitsRow)
+        controlCard.addView(TextView(this).apply {
+            text = "تابع زبان: فارسی ۱۲۳ و انگلیسی 123 (برای سایت‌هایی که به رقم گیر می‌دهند). یا همیشه فارسی/همیشه لاتین را خودت انتخاب کن."
+            textSize = 12f
+            setTextColor(TXT_SUB)
+            setPadding(0, dp(6), 0, dp(4))
+        })
+
+        controlCard.addView(sectionLabel("تایپ دستی"))
+        val typingRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        suggestToggle = pillButton("پیشنهاد کلمه: روشن") {
+            KbSettings.setSuggestEnabled(
+                this@MainActivity, !KbSettings.isSuggestEnabled(this@MainActivity)
+            )
+            refreshThemeUi()
+        }
+        autocorrectToggle = pillButton("تصحیح خودکار: روشن") {
+            KbSettings.setAutocorrectEnabled(
+                this@MainActivity, !KbSettings.isAutocorrectEnabled(this@MainActivity)
+            )
+            refreshThemeUi()
+        }
+        typingRow.addView(suggestToggle, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ).apply { marginStart = dp(3); marginEnd = dp(3) })
+        typingRow.addView(autocorrectToggle, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ).apply { marginStart = dp(3); marginEnd = dp(3) })
+        controlCard.addView(typingRow)
+        hapticsToggle = pillButton("لرزش کلیدها: روشن") {
+            KbSettings.setHapticsEnabled(
+                this@MainActivity, !KbSettings.isHapticsEnabled(this@MainActivity)
+            )
+            refreshThemeUi()
+        }
+        controlCard.addView(hapticsToggle, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(8) })
+
+        controlCard.addView(sectionLabel("تم کیبورد"))
+        val themeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val createdThemes = mutableMapOf<KeyboardTheme, Button>()
+        for (theme in KeyboardTheme.entries) {
+            val b = pillButton(theme.labelFa) {
+                KbSettings.setTheme(this@MainActivity, theme)
+                refreshThemeUi()
+            }
+            createdThemes[theme] = b
+            themeRow.addView(b, LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { marginStart = dp(3); marginEnd = dp(3) })
+        }
+        themeButtons = createdThemes
+        controlCard.addView(themeRow)
+
+        controlCard.addView(sectionLabel("اندازه کیبورد"))
+        val sizeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        val createdSizes = mutableMapOf<KeyboardSize, Button>()
+        for (size in KeyboardSize.entries) {
+            val b = pillButton(size.labelFa) {
+                KbSettings.setSize(this@MainActivity, size)
+                refreshThemeUi()
+            }
+            createdSizes[size] = b
+            sizeRow.addView(b, LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { marginStart = dp(3); marginEnd = dp(3) })
+        }
+        sizeButtons = createdSizes
+        controlCard.addView(sizeRow)
+
+        controlCard.addView(sectionLabel("پیش‌نمایش زنده کیبورد"))
+        previewBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+        }
+        controlCard.addView(previewBox)
+
+        controlStatus = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(TXT)
+            setPadding(0, dp(10), 0, dp(8))
+        }
+        controlCard.addView(controlStatus)
+        val controlBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        controlBtnRow.addView(pillButton("🎤 تست دیکته", primary = true) {
+            startActivity(Intent(this@MainActivity, DictationActivity::class.java))
+        }, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ).apply { marginStart = dp(3); marginEnd = dp(3) })
+        controlBtnRow.addView(pillButton("📤 ارسال لاگ تشخیصی", primary = true) {
+            shareDiagnostics()
+        }, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ).apply { marginStart = dp(3); marginEnd = dp(3) })
+        controlCard.addView(controlBtnRow)
+        root.addView(controlCard)
 
         step1Status = TextView(this)
         step2Status = TextView(this)
@@ -365,128 +583,6 @@ class MainActivity : Activity() {
         }
         modeCard.addView(modeDescription)
         root.addView(modeCard)
-
-        // ---- Keyboard theme + haptics (v0.9.7) -------------------
-        val kbCard = cardContainer()
-        kbCard.addView(cardTitle("تم کیبورد"))
-        val themeRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-            setPadding(0, dp(10), 0, dp(8))
-        }
-        val createdThemes = mutableMapOf<KeyboardTheme, Button>()
-        for (theme in KeyboardTheme.entries) {
-            val b = pillButton(theme.labelFa) {
-                KbSettings.setTheme(this@MainActivity, theme)
-                refreshThemeUi()
-            }
-            createdThemes[theme] = b
-            themeRow.addView(b, LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
-            ).apply { marginStart = dp(3); marginEnd = dp(3) })
-        }
-        themeButtons = createdThemes
-        kbCard.addView(themeRow)
-        hapticsToggle = pillButton("لرزش کلیدها: روشن") {
-            KbSettings.setHapticsEnabled(
-                this@MainActivity, !KbSettings.isHapticsEnabled(this@MainActivity)
-            )
-            refreshThemeUi()
-        }
-        kbCard.addView(hapticsToggle, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(8) })
-        // ---- v0.9.22: typing comfort (Samsung-style) -------------
-        kbCard.addView(TextView(this).apply {
-            text = "تایپ دستی: نوار پیشنهاد بالای کیبورد و تصحیح خودکار هنگام فاصله؛ " +
-                "ارتفاع کیبورد هم قابل تنظیم است (پیش‌فرض «متوسط» با کلیدهای درشت‌تر)."
-            textSize = 12f
-            setTextColor(TXT_SUB)
-            setPadding(0, dp(2), 0, dp(10))
-        })
-        val typingRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-        }
-        suggestToggle = pillButton("پیشنهاد کلمه: روشن") {
-            KbSettings.setSuggestEnabled(
-                this@MainActivity, !KbSettings.isSuggestEnabled(this@MainActivity)
-            )
-            refreshThemeUi()
-        }
-        autocorrectToggle = pillButton("تصحیح خودکار: روشن") {
-            KbSettings.setAutocorrectEnabled(
-                this@MainActivity, !KbSettings.isAutocorrectEnabled(this@MainActivity)
-            )
-            refreshThemeUi()
-        }
-        typingRow.addView(suggestToggle, LinearLayout.LayoutParams(
-            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
-        ).apply { marginStart = dp(3); marginEnd = dp(3) })
-        typingRow.addView(autocorrectToggle, LinearLayout.LayoutParams(
-            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
-        ).apply { marginStart = dp(3); marginEnd = dp(3) })
-        kbCard.addView(typingRow)
-        // v0.9.25: speech spelling correction switch — default
-        // ON in its new conservative mode; OFF keeps raw ASR.
-        speechCorrectToggle = pillButton("تصحیح املایی گفتار: روشن") {
-            KbSettings.setSpeechCorrectEnabled(
-                this@MainActivity,
-                !KbSettings.isSpeechCorrectEnabled(this@MainActivity)
-            )
-            refreshThemeUi()
-        }
-        kbCard.addView(speechCorrectToggle, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(8) })
-        // v0.9.29 «حالت نجوا»: simple, clearly visible on/off
-        // switch (Armin's explicit ask). Default OFF so normal
-        // dictation is exactly the healthy 0.9.26 path; ON
-        // forces the sensitive quiet-voice listening. Dictation
-        // is always Persian (language lock), whatever the layout.
-        whisperToggle = pillButton("حالت نجوا: خاموش") {
-            val next = when (KbSettings.getWhisperSetting(this@MainActivity)) {
-                WhisperSetting.ON -> WhisperSetting.OFF
-                else -> WhisperSetting.ON
-            }
-            KbSettings.setWhisperSetting(this@MainActivity, next)
-            refreshThemeUi()
-        }
-        kbCard.addView(whisperToggle, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(8) })
-        kbCard.addView(TextView(this).apply {
-            text = "حالت نجوا برای وقتی آروم حرف می‌زنید (مثلاً شب): روشنش کنید تا صدا تقویت شود و کیبورد دقیق‌تر گوش بدهد و کلمه‌ای جا نیفتد. پیش‌فرض خاموش است تا دیکته عادی مثل قبل سالم کار کند. تایپ صوتی همیشه فارسی است."
-            textSize = 12f
-            setTextColor(TXT_SUB)
-            setPadding(0, dp(6), 0, dp(2))
-        })
-        kbCard.addView(TextView(this).apply {
-            text = "ارتفاع کیبورد"
-            textSize = 12.5f
-            setTextColor(TXT)
-            setPadding(0, dp(12), 0, dp(6))
-        })
-        val sizeRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-        }
-        val createdSizes = mutableMapOf<KeyboardSize, Button>()
-        for (size in KeyboardSize.entries) {
-            val b = pillButton(size.labelFa) {
-                KbSettings.setSize(this@MainActivity, size)
-                refreshThemeUi()
-            }
-            createdSizes[size] = b
-            sizeRow.addView(b, LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
-            ).apply { marginStart = dp(3); marginEnd = dp(3) })
-        }
-        sizeButtons = createdSizes
-        kbCard.addView(sizeRow)
-        root.addView(kbCard)
 
         // ---- Cloud polish (v0.9) ---------------------------------
         val polishCard = cardContainer()
@@ -744,9 +840,8 @@ class MainActivity : Activity() {
         })
 
         root.addView(TextView(this).apply {
-            text = "صدای من — نسخه ۰٫۹٫۳۰ — تاریخچه کلیپ‌بورد آمد: ۱۰ کپی آخرتان در نوار بالای کیبورد (📋) ذخیره می‌شود تا آماده انتخاب و پیست کنید. " +
-                "اعداد هم تابع زبان‌اند: فارسی ۱۲۳ و انگلیسی 123. " +
-                "دیکته و موتور نیم‌فاصله عصبی سر جایشان است و صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
+            text = "صدای من — نسخه ۰٫۹٫۳۱ — مرکز کنترل صدای من آمد: سطح تصحیح دیکته (خاموش/کم/زیاد)، نجوا، کلیپ‌بورد، اعداد، تم و اندازه با پیش‌نمایش زنده، همه بالای همین صفحه دست خودتان است. " +
+                "صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(TXT_FAINT)
             gravity = Gravity.CENTER
@@ -897,6 +992,114 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
         return card
+    }
+
+
+    /** مرکز کنترل section heading — clear, never buried. */
+    private fun sectionLabel(text: String): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 14f
+        setTypeface(typeface, Typeface.BOLD)
+        setTextColor(TXT)
+        setPadding(0, dp(14), 0, dp(8))
+    }
+
+    /**
+     * v0.9.31 live keyboard preview for مرکز کنترل: a miniature
+     * of the real Gboard layout painted with the chosen theme,
+     * digit mode and size, rebuilt on every control change so
+     * Armin sees the result before leaving Settings.
+     */
+    private fun rebuildPreview() {
+        if (!::previewBox.isInitialized) return
+        previewBox.removeAllViews()
+        val theme = KbSettings.getTheme(this)
+        val size = KbSettings.getSize(this)
+        val latinDigits = KbSettings.getDigitsMode(this).latinFor(false)
+        val boardColor: Int
+        val keyColor: Int
+        val specialColor: Int
+        val keyText: Int
+        when (theme) {
+            KeyboardTheme.LIGHT -> {
+                boardColor = Color.parseColor("#EEF1F6")
+                keyColor = Color.WHITE
+                specialColor = Color.parseColor("#DDE3EC")
+                keyText = Color.parseColor("#0E1A2B")
+            }
+            KeyboardTheme.AMOLED -> {
+                boardColor = Color.BLACK
+                keyColor = Color.parseColor("#131C2E")
+                specialColor = Color.parseColor("#0B1220")
+                keyText = Color.parseColor("#E8EEF7")
+            }
+            KeyboardTheme.AURORA -> {
+                boardColor = Color.parseColor("#0A1A33")
+                keyColor = Color.parseColor("#16283F")
+                specialColor = Color.parseColor("#0E2038")
+                keyText = Color.parseColor("#E8EEF7")
+            }
+        }
+        val rowDp = when (size) {
+            KeyboardSize.SMALL -> 26
+            KeyboardSize.MEDIUM -> 30
+            KeyboardSize.LARGE -> 35
+        }
+        previewBox.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(16).toFloat()
+            setColor(boardColor)
+        }
+        previewBox.setPadding(dp(6), dp(6), dp(6), dp(6))
+        fun previewRow(labels: List<String>, special: Set<Int> = emptySet(),
+                       accent: Set<Int> = emptySet(), weights: List<Float>? = null) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutDirection = View.LAYOUT_DIRECTION_LTR
+            }
+            labels.forEachIndexed { i, label ->
+                val key = TextView(this).apply {
+                    text = label
+                    textSize = 12f
+                    gravity = Gravity.CENTER
+                    includeFontPadding = false
+                    setTextColor(
+                        if (i in accent) Color.WHITE else keyText
+                    )
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(8).toFloat()
+                        setColor(when {
+                            i in accent -> Color.parseColor("#2196F3")
+                            i in special -> specialColor
+                            else -> keyColor
+                        })
+                    }
+                }
+                row.addView(key, LinearLayout.LayoutParams(
+                    0, dp(rowDp), weights?.getOrElse(i) { 1f } ?: 1f
+                ).apply {
+                    marginStart = dp(2); marginEnd = dp(2)
+                    topMargin = dp(2); bottomMargin = dp(2)
+                })
+            }
+            previewBox.addView(row)
+        }
+        previewRow(
+            if (latinDigits) listOf("1","2","3","4","5","6","7","8","9","0")
+            else listOf("۱","۲","۳","۴","۵","۶","۷","۸","۹","۰")
+        )
+        previewRow(listOf("ض","ص","ث","ق","ف","غ","ع","ه","خ","ح","ج"))
+        previewRow(listOf("ش","س","ی","ب","ل","ا","ت","ن","م","ک","گ"))
+        previewRow(
+            listOf("ظ","ط","ژ","ز","ر","ذ","د","پ","و","چ","⌫"),
+            special = setOf(10)
+        )
+        previewRow(
+            listOf("؟۱۲۳","😊","🌐","فارسی",".","↵"),
+            special = setOf(0, 1, 2, 4), accent = setOf(5),
+            weights = listOf(1.4f, 1f, 1f, 3.4f, 1f, 1.4f)
+        )
     }
 
     private fun pillButton(
@@ -1176,16 +1379,43 @@ class MainActivity : Activity() {
             if (autocorrect) "تصحیح خودکار: روشن" else "تصحیح خودکار: خاموش"
         autocorrectToggle.background =
             if (autocorrect) primaryGradient() else glassPill()
-        if (::speechCorrectToggle.isInitialized) {
-            val speechCorrect = KbSettings.isSpeechCorrectEnabled(this)
-            speechCorrectToggle.text = if (speechCorrect) {
-                "تصحیح املایی گفتار: روشن"
-            } else {
-                "تصحیح املایی گفتار: خاموش"
-            }
-            speechCorrectToggle.background =
-                if (speechCorrect) primaryGradient() else glassPill()
+        // v0.9.31 مرکز کنترل state.
+        val level = KbSettings.getCorrectionLevel(this)
+        for ((lvl, b) in correctionButtons) {
+            val active = lvl == level
+            b.background = if (active) primaryGradient() else glassPill()
+            b.setTypeface(b.typeface, if (active) Typeface.BOLD else Typeface.NORMAL)
         }
+        if (::correctionDesc.isInitialized) {
+            correctionDesc.text = when (level) {
+                CorrectionLevel.OFF ->
+                    "خاموش: هیچ اصلاحی روی متن دیکته اعمال نمی‌شود؛ دقیقاً همان‌طور که شنیده شده نوشته می‌شود (فقط قفل زبان فارسی سر جایش است)."
+                CorrectionLevel.LOW ->
+                    "کم (پیشنهادی): فقط غلط‌های خیلی واضح اصلاح می‌شوند؛ کلمه سالم هرگز دست نمی‌خورد."
+                CorrectionLevel.HIGH ->
+                    "زیاد: اصلاح املایی کامل‌تر؛ ممکن است گاهی کلمه سالم را هم تغییر دهد."
+            }
+        }
+        if (::clipboardToggle.isInitialized) {
+            val clip = KbSettings.isClipboardHistoryEnabled(this)
+            clipboardToggle.text =
+                if (clip) "تاریخچه کلیپ‌بورد: روشن" else "تاریخچه کلیپ‌بورد: خاموش"
+            clipboardToggle.background =
+                if (clip) primaryGradient() else glassPill()
+        }
+        val digitsMode = KbSettings.getDigitsMode(this)
+        for ((mode, b) in digitsButtons) {
+            val active = mode == digitsMode
+            b.background = if (active) primaryGradient() else glassPill()
+            b.setTypeface(b.typeface, if (active) Typeface.BOLD else Typeface.NORMAL)
+        }
+        if (::controlStatus.isInitialized) {
+            controlStatus.text =
+                "وضعیت فعلی: سطح تصحیح «${level.labelFa}» · " +
+                    "نجوا ${KbSettings.getWhisperSetting(this).labelFa} · " +
+                    "قفل زبان فارسی روشن · اعداد ${digitsMode.labelFa}"
+        }
+        rebuildPreview()
         if (::whisperToggle.isInitialized) {
             val whisper = KbSettings.getWhisperSetting(this)
             whisperToggle.text = "حالت نجوا: ${whisper.labelFa}"

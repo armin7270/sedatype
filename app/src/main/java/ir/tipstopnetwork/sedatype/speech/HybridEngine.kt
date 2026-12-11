@@ -1,6 +1,9 @@
 package ir.tipstopnetwork.sedatype.speech
 
 import android.content.Context
+import ir.tipstopnetwork.sedatype.ime.CorrectionLevel
+import ir.tipstopnetwork.sedatype.ime.KbSettings
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -39,8 +42,26 @@ class HybridShenavaEngine(
 ) : SpeechEngine, SegmentRestartable {
 
     private val appContext: Context = context.applicationContext
-    private val worker = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "SedaType-HybridASR")
+
+    // v0.9.31 workerReleased fix: the worker used to be a
+    // one-shot val shut down by release(). When the keyboard
+    // hid after stopListening but BEFORE the tinyasr final
+    // landed, releaseEngines shut this worker down (the
+    // deferral only covers a pass already running), so the
+    // final's Shenava pass died with
+    // `delivered=0 reason=workerReleased` (Armin's 08:39:57
+    // log) and the correction was silently lost. The worker
+    // is now recreatable: queueing a pass revives it, and the
+    // surface's epoch + exact-text guard still decides
+    // whether the result may land.
+    @Volatile private var workerRef: ExecutorService? = null
+
+    private fun worker(): ExecutorService {
+        val w = workerRef
+        if (w != null && !w.isShutdown) return w
+        return Executors.newSingleThreadExecutor { r ->
+            Thread(r, "SedaType-HybridASR")
+        }.also { workerRef = it }
     }
 
     private val chunks = ArrayList<FloatArray>()
@@ -185,9 +206,16 @@ class HybridShenavaEngine(
             segSlots.size - 1
         }
         try {
-            worker.execute {
+            worker().execute {
                 var correctedDelta = delta
-                if (epoch == segEpoch && audio.size >= 1600 && delta.isNotBlank()) {
+                // v0.9.31: correction OFF = no Shenava segment
+                // replacement either (the corrected=1 segments
+                // in Armin's 08:39 log were this pass). The raw
+                // tinyasr delta stands exactly as heard.
+                val level = KbSettings.getCorrectionLevel(appContext)
+                if (level != CorrectionLevel.OFF &&
+                    epoch == segEpoch && audio.size >= 1600 && delta.isNotBlank()
+                ) {
                     try {
                         val raw = PackTranscribers.transcribe(
                             appContext, Packs.byId(Packs.ID_SHENAVA), audio,
@@ -241,7 +269,8 @@ class HybridShenavaEngine(
                 }
                 ErrLog.log(
                     appContext, "hybrid",
-                    "segment: chars=${delta.length} " +
+                    "segment: source=shenavaSegment level=${level.id} " +
+                        "chars=${delta.length} " +
                         "corrected=${if (correctedDelta != delta) 1 else 0}"
                 )
                 emit?.let { outer?.onPartialResult(it) }
@@ -330,6 +359,19 @@ class HybridShenavaEngine(
             // visible fallback text, committed by the surface.
             target?.onFinalResult(cleanedDraft)
             val samples = takeBuffer()
+            // v0.9.31: correction OFF keeps the raw tinyasr
+            // final — no whole-session Shenava replacement.
+            if (KbSettings.getCorrectionLevel(appContext) ==
+                CorrectionLevel.OFF
+            ) {
+                ErrLog.log(
+                    appContext, "hybrid",
+                    "hybrid: source=shenavaFinal level=off " +
+                        "tinyasrChars=${cleanedDraft.length} " +
+                        "shenavaChars=0 replaced=0 reason=correctionOff"
+                )
+                return
+            }
             if (target == null || samples.size < 1600) {
                 ErrLog.log(
                     appContext, "hybrid",
@@ -340,7 +382,7 @@ class HybridShenavaEngine(
             val seq = sessionSeq.get()
             target.onHybridProcessingChanged(true)
             try {
-                worker.execute {
+                worker().execute {
                     var replaced = 0
                     var shenavaChars = 0
                     var beforePss = -1
@@ -471,7 +513,7 @@ class HybridShenavaEngine(
         // cached after this engine dies (offline recognizers are
         // per-call now, so this is a cheap no-op safety net).
         runCatching { PackTranscribers.closePack(Packs.ID_SHENAVA) }
-        worker.shutdown()
+        workerRef?.shutdown()
     }
 
     private companion object {

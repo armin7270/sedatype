@@ -156,6 +156,10 @@ class SedaTypeInputMethodService : InputMethodService() {
     private var suggestWord = ""
     private var suggestCandidates: List<String> = emptyList()
     private var appliedSuggest: Boolean? = null
+    // v0.9.31 مرکز کنترل: digits mode + clipboard switch are
+    // baked into cached panels — rebuild when they change.
+    private var appliedDigits: DigitsMode? = null
+    private var appliedClipboard: Boolean? = null
     private var suggestLogCount = 0
     private var enAutocorrectSkipLogged = false
     private var lastSuggestLoggedWord = ""
@@ -401,6 +405,8 @@ class SedaTypeInputMethodService : InputMethodService() {
         // UninitializedPropertyAccessException (v0.5 audit).
         appliedTheme = KbSettings.getTheme(this)
         appliedSuggest = KbSettings.isSuggestEnabled(this)
+        appliedDigits = KbSettings.getDigitsMode(this)
+        appliedClipboard = KbSettings.isClipboardHistoryEnabled(this)
         palette = paletteFor(appliedTheme!!)
         engine = ModeSpeechEngine(this)
         // v0.9.15: start the lexicon load NOW. The IME never
@@ -457,9 +463,15 @@ class SedaTypeInputMethodService : InputMethodService() {
             // onStartInputView swapped to EN.
             val wantedTheme = KbSettings.getTheme(this)
             val wantedSuggest = KbSettings.isSuggestEnabled(this)
-            if (wantedTheme != appliedTheme || wantedSuggest != appliedSuggest) {
+            val wantedDigits = KbSettings.getDigitsMode(this)
+            val wantedClipboard = KbSettings.isClipboardHistoryEnabled(this)
+            if (wantedTheme != appliedTheme || wantedSuggest != appliedSuggest ||
+                wantedDigits != appliedDigits || wantedClipboard != appliedClipboard
+            ) {
                 appliedTheme = wantedTheme
                 appliedSuggest = wantedSuggest
+                appliedDigits = wantedDigits
+                appliedClipboard = wantedClipboard
                 palette = paletteFor(wantedTheme)
                 resetPanels()
             }
@@ -486,9 +498,15 @@ class SedaTypeInputMethodService : InputMethodService() {
             // rebuilds the panels too (the strip is a real row in
             // the arithmetic height budget, not an overlay).
             val wantedSuggest = KbSettings.isSuggestEnabled(this)
-            if (wanted != appliedTheme || wantedSuggest != appliedSuggest) {
+            val wantedDigits = KbSettings.getDigitsMode(this)
+            val wantedClipboard = KbSettings.isClipboardHistoryEnabled(this)
+            if (wanted != appliedTheme || wantedSuggest != appliedSuggest ||
+                wantedDigits != appliedDigits || wantedClipboard != appliedClipboard
+            ) {
                 appliedTheme = wanted
                 appliedSuggest = wantedSuggest
+                appliedDigits = wantedDigits
+                appliedClipboard = wantedClipboard
                 palette = paletteFor(wanted)
                 resetPanels()
             }
@@ -529,7 +547,11 @@ class SedaTypeInputMethodService : InputMethodService() {
                     "navDimen=${systemNavBarHeightPx()} " +
                     "size=${KbSettings.getSize(this).id} " +
                     "suggest=${if (KbSettings.isSuggestEnabled(this)) 1 else 0} " +
-                    "autocorrect=${if (KbSettings.isAutocorrectEnabled(this)) 1 else 0}"
+                    "autocorrect=${if (KbSettings.isAutocorrectEnabled(this)) 1 else 0} " +
+                    "correction=${KbSettings.getCorrectionLevel(this).id} " +
+                    "whisper=${KbSettings.getWhisperSetting(this).id} " +
+                    "clipboard=${if (KbSettings.isClipboardHistoryEnabled(this)) 1 else 0} " +
+                    "digits=${KbSettings.getDigitsMode(this).id}"
             )
             // v0.9.14 (FIX C): decisive coordinate proof, logged
             // once per input start AFTER layout — where the root
@@ -684,8 +706,10 @@ class SedaTypeInputMethodService : InputMethodService() {
         currentLayout = if (currentLayout == Layout.FA) Layout.EN else Layout.FA
         ErrLog.log(
             this, "ime",
-            if (currentLayout == Layout.EN) "layout: EN digits=latin"
-            else "layout: FA digits=persian"
+            "layout: ${currentLayout.name} digits=" +
+                if (KbSettings.getDigitsMode(this)
+                        .latinFor(currentLayout == Layout.EN)
+                ) "latin" else "persian"
         )
         showView(if (fromSymbols) symbolsPanel() else layoutPanel())
         updateSuggestions()
@@ -737,7 +761,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         // (and typed) Persian digits — even from the EN layout,
         // which is exactly what sites rejecting Persian digits
         // choked on. Row strings are in screen order (LTR).
-        val digits = numberRow(latin = english)
+        val digits = numberRow(latin = KbSettings.getDigitsMode(this).latinFor(english))
         val sym1 = keyRow(
             if (english) PersianKeyboardLayout.EN_SYMBOL_ROW_1
             else PersianKeyboardLayout.SYMBOL_ROW_1
@@ -800,7 +824,10 @@ class SedaTypeInputMethodService : InputMethodService() {
         row.addView(iconKey("🎤") { openVoicePanel(en = english) }, weight = 0.62f)
         // v0.9.30: clipboard history in the top bar (Armin's
         // ask) — last 10 copies, tap to paste, Gboard-style.
-        row.addView(iconKey("📋") { openClipboardPanel() }, weight = 0.62f)
+        // v0.9.31: مرکز کنترل switch can hide it entirely.
+        if (KbSettings.isClipboardHistoryEnabled(this)) {
+            row.addView(iconKey("📋") { openClipboardPanel() }, weight = 0.62f)
+        }
         for (slot in 0..2) {
             val b = Button(this).apply {
                 text = ""
@@ -961,7 +988,9 @@ class SedaTypeInputMethodService : InputMethodService() {
         // the v0.9.23 Samsung layout).
         val strip = suggestionStrip(english = false)
         root.addView(strip)
-        val digits = numberRow()
+        val digits = numberRow(
+            latin = KbSettings.getDigitsMode(this).latinFor(false)
+        )
         root.addView(digits)
 
         // Letter rows visual left→right (PersianKeyboardLayout):
@@ -1167,7 +1196,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         val strip = suggestionStrip(english = true)
         root.addView(strip)
 
-        val digits = numberRow(latin = true)
+        val digits = numberRow(latin = KbSettings.getDigitsMode(this).latinFor(true))
         val qwerty = enLetterRow("qwertyuiop")
         val asdf = enLetterRow("asdfghjkl")
         root.addView(digits)
@@ -1354,6 +1383,8 @@ class SedaTypeInputMethodService : InputMethodService() {
      * break typing.
      */
     private fun captureClipboard() {
+        // v0.9.31: history switch OFF = nothing is recorded.
+        if (!KbSettings.isClipboardHistoryEnabled(this)) return
         runCatching {
             val cm = getSystemService(ClipboardManager::class.java) ?: return
             val clip = cm.primaryClip ?: return

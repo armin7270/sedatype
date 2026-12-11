@@ -16,6 +16,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import ir.tipstopnetwork.sedatype.ime.KbSettings
+import ir.tipstopnetwork.sedatype.ime.WhisperSetting
 import ir.tipstopnetwork.sedatype.speech.ModeSpeechEngine
 import ir.tipstopnetwork.sedatype.speech.SpeechEngine
 import ir.tipstopnetwork.sedatype.theme.AuroraColors
@@ -46,6 +48,11 @@ class DictationActivity : Activity() {
         // dictation does not pay the model-load cost.
         engine?.warmUp()
         buildUi()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::modeLabel.isInitialized) refreshModeLabel()
     }
 
     override fun onDestroy() {
@@ -153,9 +160,20 @@ class DictationActivity : Activity() {
                 .apply { marginStart = dp(4); marginEnd = dp(4) }
         }
 
+    private var whisperActiveNow = false
+
     private fun refreshModeLabel() {
         val e = engine ?: return
-        modeLabel.text = "حالت فعال: ${e.effectiveModeLabel()}"
+        // v0.9.31: the test screen shows the control-center
+        // state that will govern this dictation, so Armin can
+        // change a switch and immediately see the result here.
+        val level = KbSettings.getCorrectionLevel(this)
+        val whisper = KbSettings.getWhisperSetting(this)
+        modeLabel.text = "حالت فعال: ${e.effectiveModeLabel()}\n" +
+            "سطح تصحیح دیکته: ${level.labelFa} · " +
+            "حالت نجوا: ${whisper.labelFa}" +
+            (if (whisperActiveNow) " (فعال 🤫)" else "") +
+            " · قفل زبان: فارسی"
     }
 
     private fun onMicTapped() {
@@ -177,6 +195,12 @@ class DictationActivity : Activity() {
             var polishApplied = false
             override fun onPartialResult(text: String) {
                 runOnUiThread { transcript.text = text }
+            }
+            override fun onWhisperModeChanged(active: Boolean) {
+                runOnUiThread {
+                    whisperActiveNow = active
+                    refreshModeLabel()
+                }
             }
             override fun onPolishingChanged(polishing: Boolean, applied: Boolean) {
                 runOnUiThread {
