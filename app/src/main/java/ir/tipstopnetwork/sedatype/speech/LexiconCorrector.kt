@@ -632,7 +632,7 @@ object LexiconCorrector {
         }
         if (text.isBlank()) return text
         return try {
-            correctLoaded(context, text, set)
+            correctLoaded(context, text, set, level)
         } catch (_: Throwable) {
             text
         }
