@@ -50,6 +50,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import ir.tipstopnetwork.sedatype.theme.AuroraColors
+import ir.tipstopnetwork.sedatype.theme.BrandHeaderView
+import ir.tipstopnetwork.sedatype.theme.PeakMarkView
+import ir.tipstopnetwork.sedatype.theme.WordmarkView
 import ir.tipstopnetwork.sedatype.theme.AuroraPalette
 
 /**
@@ -177,7 +180,7 @@ class MainActivity : Activity() {
     private fun primaryGradient(): GradientDrawable =
         GradientDrawable(
             GradientDrawable.Orientation.LEFT_RIGHT,
-            intArrayOf(Color.parseColor("#2196F3"), Color.parseColor("#7B2FF7"))
+            intArrayOf(Color.parseColor("#2196F3"), Color.parseColor("#35B6E9"))
         ).apply { cornerRadius = dp(999).toFloat() }
 
     /** Rounded track (white alpha) + blue→violet gradient fill. */
@@ -189,7 +192,7 @@ class MainActivity : Activity() {
         }
         val fill = GradientDrawable(
             GradientDrawable.Orientation.LEFT_RIGHT,
-            intArrayOf(Color.parseColor("#38BDF8"), Color.parseColor("#7B2FF7"))
+            intArrayOf(Color.parseColor("#38BDF8"), Color.parseColor("#2196F3"))
         ).apply { cornerRadius = dp(999).toFloat() }
         val clip = ClipDrawable(fill, Gravity.LEFT, ClipDrawable.HORIZONTAL)
         val layers = LayerDrawable(arrayOf(track, clip))
@@ -208,18 +211,13 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(24), dp(20), dp(24))
         }
 
-        root.addView(TextView(this).apply {
-            text = "صدای من"
-            textSize = 32f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(TXT)
-        })
-        root.addView(TextView(this).apply {
-            text = "تایپ صوتی فارسی — آفلاین (روی دستگاه) یا آنلاین (سیستم)"
-            textSize = 14f
-            setTextColor(TXT_SUB)
-            setPadding(0, dp(4), 0, dp(20))
-        })
+        // v0.9.34 brand pass (Armin: «اسکیل لوگو و برند رو بخون و عین
+        // همون رو برای این پروژه اعمال کن»): ice double-peak logo +
+        // model-C wordmark on the dark-blue brand card.
+        root.addView(BrandHeaderView(this), LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(16) })
 
         // ---- 🎛️ مرکز کنترل صدای من (v0.9.31) ---------------------
         // Armin: «یه چیز باحال بساز، دیگه مجبور نشم هی بهت بگم
@@ -231,7 +229,16 @@ class MainActivity : Activity() {
         // whisper switch he could not find in 0.9.30 (it was
         // inside the «تم کیبورد» card, mid-scroll) is the lesson.
         val controlCard = cardContainer()
-        controlCard.addView(cardTitle("🎛️ مرکز کنترل صدای من"))
+        controlCard.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(PeakMarkView(this@MainActivity),
+                LinearLayout.LayoutParams(dp(30), dp(30)))
+            addView(cardTitle("🎛️ مرکز کنترل صدای من").apply {
+                setPadding(dp(8), 0, 0, 0)
+            })
+        })
         controlCard.addView(TextView(this).apply {
             text = "همه تنظیمات مهم همین‌جاست؛ هر تغییری بدی همان لحظه روی کیبورد اعمال می‌شود."
             textSize = 12f
@@ -839,8 +846,17 @@ class MainActivity : Activity() {
             setPadding(0, dp(14), 0, 0)
         })
 
+        // v0.9.34 about brand block: peak mark + model-C wordmark.
+        root.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, dp(18), 0, 0)
+            addView(PeakMarkView(this@MainActivity),
+                LinearLayout.LayoutParams(dp(56), dp(56)))
+            addView(WordmarkView(this@MainActivity, 16f))
+        })
         root.addView(TextView(this).apply {
-            text = "صدای من — نسخه ۰٫۹٫۳۳ — ترکیب موتورها برگشت: tinyasr زنده می‌نویسد و شنوا هر سگمنت را دوباره گوش می‌دهد و بین دو متن رأی‌گیری می‌شود تا غلط کمتر شود؛ پاس نهایی هم دیگر گم نمی‌شود. مرکز کنترل صدای من بالای همین صفحه دست خودتان است. " +
+            text = "صدای من — نسخه ۰٫۹٫۳۴ — برند TipsTopNetwork روی برنامه نشست: لوگوی دو قله یخی و فونت رسمی برند در هدر، مرکز کنترل، درباره و آیکن برنامه. ترکیب موتورها و شتاب سخت‌افزاری نسخه قبل سر جایش است. " +
                 "صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(TXT_FAINT)
@@ -848,13 +864,14 @@ class MainActivity : Activity() {
             setPadding(0, dp(16), 0, 0)
         })
 
-        // Liquid Glass canvas: deep blue → brand blue → violet.
+        // v0.9.34 brand canvas: skill dark tokens #0B1220 → brand
+        // dark blue #0B2A5B → #071A3A (violet removed).
         val canvas = GradientDrawable(
             GradientDrawable.Orientation.TL_BR,
             intArrayOf(
-                Color.parseColor("#0B2A6B"),
-                Color.parseColor("#2196F3"),
-                Color.parseColor("#7B2FF7")
+                Color.parseColor("#0B1220"),
+                Color.parseColor("#0B2A5B"),
+                Color.parseColor("#071A3A")
             )
         )
         setContentView(ScrollView(this).apply {
