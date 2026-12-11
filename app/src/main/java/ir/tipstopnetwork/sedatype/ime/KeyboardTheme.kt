@@ -108,7 +108,7 @@ enum class DigitsMode(val id: String, val labelFa: String) {
 
     companion object {
         fun fromId(id: String?): DigitsMode =
-            entries.firstOrNull { it.id == id } ?: FOLLOW
+            entries.firstOrNull { it.id == id } ?: ALWAYS_LATIN
     }
 
     /** True when the digit row must be Latin 1-0 for [englishLayout]. */
@@ -131,6 +131,7 @@ object KbSettings {
     private const val KEY_CORRECTION_LEVEL = "kb_correction_level"
     private const val KEY_CLIPBOARD = "kb_clipboard_history"
     private const val KEY_DIGITS = "kb_digits_mode"
+    private const val KEY_DIGITS_LATIN_DEFAULT = "kb_digits_latin_default_v0937"
 
     fun getTheme(context: Context): KeyboardTheme =
         KeyboardTheme.fromId(
@@ -231,16 +232,35 @@ object KbSettings {
             .edit().putBoolean(KEY_CLIPBOARD, enabled).apply()
     }
 
-    /** Digit-row mode (v0.9.31); default follows the layout language. */
-    fun getDigitsMode(context: Context): DigitsMode =
-        DigitsMode.fromId(
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getString(KEY_DIGITS, DigitsMode.FOLLOW.id)
+    /**
+     * Digit-row mode. v0.9.37 (Armin, 2026-12-11): «کلا از اعداد
+     * فارسی استفاده نکن، برنامه‌ها قبول نمی‌کنن» — Latin digits
+     * are the default EVERYWHERE (FA row, EN row, symbols page,
+     * display and typed output). A one-time migration moves his
+     * stored «همیشه فارسی» to «همیشه لاتین»; after that the
+     * مرکز کنترل choice is respected exactly, so deliberately
+     * re-selecting Persian there sticks.
+     */
+    fun getDigitsMode(context: Context): DigitsMode {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (!prefs.getBoolean(KEY_DIGITS_LATIN_DEFAULT, false)) {
+            prefs.edit()
+                .putString(KEY_DIGITS, DigitsMode.ALWAYS_LATIN.id)
+                .putBoolean(KEY_DIGITS_LATIN_DEFAULT, true)
+                .apply()
+            return DigitsMode.ALWAYS_LATIN
+        }
+        return DigitsMode.fromId(
+            prefs.getString(KEY_DIGITS, DigitsMode.ALWAYS_LATIN.id)
         )
+    }
 
     fun setDigitsMode(context: Context, mode: DigitsMode) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putString(KEY_DIGITS, mode.id).apply()
+            .edit()
+            .putString(KEY_DIGITS, mode.id)
+            .putBoolean(KEY_DIGITS_LATIN_DEFAULT, true)
+            .apply()
     }
 
     /** Whisper (quiet-voice) mode (v0.9.28); default OFF (v0.9.29). */

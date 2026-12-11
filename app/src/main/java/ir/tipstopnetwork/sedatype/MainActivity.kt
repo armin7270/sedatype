@@ -300,7 +300,7 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams.WRAP_CONTENT
         ))
         controlCard.addView(TextView(this).apply {
-            text = "برای وقتی آروم حرف می‌زنی (مثلاً شب): روشنش کن تا صدا تقویت شود و کیبورد دقیق‌تر گوش بدهد و کلمه‌ای جا نیفتد. پیش‌فرض خاموش است."
+            text = "فقط برای وقتی آروم حرف می‌زنی (مثلاً شب): صدا تقویت می‌شود و سگمنت‌ها بلندتر می‌شوند. با صدای معمولی خاموشش کن؛ روشن بودنش با صدای عادی دیکته را کند و گیج می‌کند. پیش‌فرض خاموش است."
             textSize = 12f
             setTextColor(TXT_SUB)
             setPadding(0, dp(6), 0, dp(4))
@@ -344,7 +344,7 @@ class MainActivity : Activity() {
         digitsButtons = createdDigits
         controlCard.addView(digitsRow)
         controlCard.addView(TextView(this).apply {
-            text = "تابع زبان: فارسی ۱۲۳ و انگلیسی 123 (برای سایت‌هایی که به رقم گیر می‌دهند). یا همیشه فارسی/همیشه لاتین را خودت انتخاب کن."
+            text = "پیش‌فرض همیشه لاتین است (123) در هر دو چیدمان و پنل نمادها، چون برنامه‌ها اعداد فارسی را قبول نمی‌کنند. اگر خودت «همیشه فارسی» یا «تابع زبان» را انتخاب کنی همان اعمال می‌شود."
             textSize = 12f
             setTextColor(TXT_SUB)
             setPadding(0, dp(6), 0, dp(4))
@@ -374,6 +374,12 @@ class MainActivity : Activity() {
             0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
         ).apply { marginStart = dp(3); marginEnd = dp(3) })
         controlCard.addView(typingRow)
+        controlCard.addView(TextView(this).apply {
+            text = "تصحیح خودکار و پیشنهاد کلمه فقط برای تایپ دستی‌اند و روی دیکته صوتی هیچ اثری ندارند؛ دقت دیکته از «سطح تصحیح دیکته» و حالت نجوا می‌آید."
+            textSize = 12f
+            setTextColor(TXT_SUB)
+            setPadding(0, dp(6), 0, dp(4))
+        })
         hapticsToggle = pillButton("لرزش کلیدها: روشن") {
             KbSettings.setHapticsEnabled(
                 this@MainActivity, !KbSettings.isHapticsEnabled(this@MainActivity)
@@ -871,7 +877,7 @@ class MainActivity : Activity() {
             addView(WordmarkView(this@MainActivity, 16f))
         })
         root.addView(TextView(this).apply {
-            text = "صدای من — نسخه ۰٫۹٫۳۶ — در سطح تصحیح کم دیگر کلمه سالم دست نمی‌خورد: «پولی» و «بمون» و کلمه‌های کوتاه محاوره‌ای سر جایشان می‌مانند. برند، طراحی و ترکیب موتورها سر جایش است. " +
+            text = "صدای من — نسخه ۰٫۹٫۳۷ — اعداد همیشه لاتین‌اند (123) مگر خودت در مرکز کنترل فارسی را انتخاب کنی؛ کلیدهای نماد و ایموجی دیگر کشیده نیستند؛ مدل شنوا یک‌بار بارگذاری و در طول دیکته نگه داشته می‌شود تا متن نهایی دیر و گیج نرسد. " +
                 "صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(TXT_FAINT)

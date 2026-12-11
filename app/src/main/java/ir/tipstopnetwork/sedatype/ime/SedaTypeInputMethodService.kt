@@ -788,6 +788,13 @@ class SedaTypeInputMethodService : InputMethodService() {
         // (and typed) Persian digits — even from the EN layout,
         // which is exactly what sites rejecting Persian digits
         // choked on. Row strings are in screen order (LTR).
+        // v0.9.37: same row rhythm as the letter panel (strip +
+        // digits + THREE symbol rows + bottom) — the old
+        // 4-row panel split the full height between fewer rows,
+        // so symbol keys and the Enter oval stretched tall
+        // (Armin's 0.9.35 screenshot). Digits follow the مرکز
+        // کنترل mode, Latin by default since v0.9.37.
+        val strip = suggestionStrip(english = english)
         val digits = numberRow(latin = KbSettings.getDigitsMode(this).latinFor(english))
         val sym1 = keyRow(
             if (english) PersianKeyboardLayout.EN_SYMBOL_ROW_1
@@ -797,9 +804,15 @@ class SedaTypeInputMethodService : InputMethodService() {
             if (english) PersianKeyboardLayout.EN_SYMBOL_ROW_2
             else PersianKeyboardLayout.SYMBOL_ROW_2
         )
+        val sym3 = keyRow(
+            if (english) PersianKeyboardLayout.EN_SYMBOL_ROW_3
+            else PersianKeyboardLayout.SYMBOL_ROW_3
+        )
+        root.addView(strip)
         root.addView(digits)
         root.addView(sym1)
         root.addView(sym2)
+        root.addView(sym3)
         // Bottom row, visual left→right (v0.9.25 Gboard order):
         // [ابج/ABC] [🌐] [space] [⌫] [blue circle Enter].
         val back = fixedRow(rtl = false)
@@ -819,8 +832,8 @@ class SedaTypeInputMethodService : InputMethodService() {
         root.addView(back)
         // v0.9.14 (FIX C): arithmetic heights.
         registerPanelRows(
-            root, listOf(digits, sym1, sym2, back),
-            listOf(0.70f, 1.05f, 1.05f, 1.10f),
+            root, listOf(strip, digits, sym1, sym2, sym3, back),
+            listOf(0.72f, 0.78f, 1.0f, 1.0f, 1.0f, 1.12f),
             topPadPx = dp(3), bottomPadPx = 0, marginPx = 0
         )
         return root
@@ -1154,16 +1167,21 @@ class SedaTypeInputMethodService : InputMethodService() {
      * RTL exactly like the user's screenshot; EN label ?123
      * forced LTR. Grey pill face via the special key colour.
      */
-    private fun symbolsKey(english: Boolean): Button =
-        actionKey(
-            if (english) PersianKeyboardLayout.EN_SYMBOLS_LABEL
+    private fun symbolsKey(english: Boolean): Button {
+        // v0.9.37: the pill label follows the digits mode too —
+        // Latin digits (the new default) show ?123 even on the
+        // FA layout; only an explicit Persian choice shows ۱۲۳؟.
+        val latin = KbSettings.getDigitsMode(this).latinFor(english)
+        return actionKey(
+            if (latin) PersianKeyboardLayout.EN_SYMBOLS_LABEL
             else PersianKeyboardLayout.SYMBOLS_LABEL,
             special = true
         ) {
             showView(symbolsPanel(english))
         }.apply {
-            if (english) textDirection = View.TEXT_DIRECTION_LTR
+            if (latin) textDirection = View.TEXT_DIRECTION_LTR
         }
+    }
 
     /**
      * The blue enter, shared by all panels (v0.9.3). v0.9.25:
@@ -1364,10 +1382,16 @@ class SedaTypeInputMethodService : InputMethodService() {
         // one_ui_1: panel on surface-container (#EEEEEE light),
         // emoji keys on surface-container-high (#E8E8E8 light).
         val root = keyboardRoot(alt = true)
+        // v0.9.37: strip + FOUR emoji rows + bottom — the old
+        // 3-row panel stretched every emoji key tall, the same
+        // defect as the symbols page.
+        val strip = suggestionStrip(english = currentLayout == Layout.EN)
+        root.addView(strip)
         val rows = listOf(
             listOf("😀", "😁", "😂", "😅", "😊", "😍", "😘", "😎"),
             listOf("👍", "🙏", "👏", "🔥", "❤️", "💯", "🎉", "✅"),
-            listOf("😢", "😡", "🤔", "🙌", "💪", "🌹", "⭐", "😴")
+            listOf("😢", "😡", "🤔", "🙌", "💪", "🌹", "⭐", "😴"),
+            listOf("🤔", "🙏", "👌", "💙", "🌙", "☀️", "🍀", "🐾")
         )
         val emojiRows = ArrayList<View>()
         for (emojis in rows) {
@@ -1393,8 +1417,8 @@ class SedaTypeInputMethodService : InputMethodService() {
         root.addView(back)
         // v0.9.14 (FIX C): arithmetic heights.
         registerPanelRows(
-            root, emojiRows + listOf(back),
-            List(emojiRows.size) { 1.1f } + listOf(1.10f),
+            root, listOf(strip) + emojiRows + listOf(back),
+            listOf(0.72f) + List(emojiRows.size) { 1.0f } + listOf(1.12f),
             topPadPx = dp(3), bottomPadPx = 0, marginPx = 0
         )
         return root
@@ -3083,8 +3107,10 @@ class SedaTypeInputMethodService : InputMethodService() {
                     "bottomRowTop=$brTop bottomRowBottom=$brBottom " +
                     "screenH=$lastDisplayHPx frameBottom=${rect.bottom} " +
                     "skin=gboardflat26 layout=gboard25 theme=${appliedTheme?.id} " +
-                    (if (currentLayout == Layout.EN) "digits=latin"
-                    else "digits=persian")
+                    "digits=" + KbSettings.getDigitsMode(this).id +
+                    " digitsLatin=" + if (KbSettings.getDigitsMode(this)
+                        .latinFor(currentLayout == Layout.EN)
+                    ) "1" else "0"
             )
             true
         }.getOrDefault(false)

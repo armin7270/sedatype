@@ -251,9 +251,11 @@ class HybridShenavaEngine(
                         val raw = PackTranscribers.transcribe(
                             appContext, Packs.byId(Packs.ID_SHENAVA), audio,
                             whisper = tiny.whisperActive,
-                            // Segment pass runs beside live
-                            // tinyasr — 3 threads, not 4.
-                            threads = 3
+                            // v0.9.37: same 4-thread config as
+                            // the final pass so both reuse the
+                            // ONE cached recognizer (no reload
+                            // between segment and final).
+                            threads = 4
                         )?.let { LangLock.filter(it).text }
                         if (!raw.isNullOrBlank()) {
                             val c = FinalTextPipeline.process(
@@ -548,6 +550,23 @@ class HybridShenavaEngine(
     }
 
     override fun startListening(listener: SpeechEngine.Listener, english: Boolean) {
+        // v0.9.37: warm the Shenava recognizer up on the hybrid
+        // worker NOW, in parallel with his speech — the 0.9.35
+        // log's loadMs up to 4788 / rtf 2.12 meant every pass
+        // reloaded the model and replacements landed seconds
+        // late. Correction OFF needs no Shenava at all.
+        if (KbSettings.getCorrectionLevel(appContext) !=
+            CorrectionLevel.OFF
+        ) {
+            val whisperOn = KbSettings.getWhisperSetting(appContext) ==
+                ir.tipstopnetwork.sedatype.ime.WhisperSetting.ON
+            executePass {
+                PackTranscribers.warmUpOffline(
+                    appContext, Packs.byId(Packs.ID_SHENAVA),
+                    whisper = whisperOn, threads = 4
+                )
+            }
+        }
         outer = listener
         replaceInvalidated = false
         baselineDraft = ""

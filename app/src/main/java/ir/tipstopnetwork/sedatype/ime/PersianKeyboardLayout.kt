@@ -58,13 +58,24 @@ object PersianKeyboardLayout {
     val LETTER_ROWS: List<List<Pair<String, String>>> =
         listOf(ROW_1, ROW_2, ROW_3)
 
-    /** Symbols page rows, visual left→right. */
-    val SYMBOL_ROW_1: String = "؟!@#٪&*()_+-="
-    val SYMBOL_ROW_2: String = ".،:؛'\"/\\|~<>"
+    /**
+     * Symbols page rows, visual left→right (v0.9.37: THREE rows
+     * of 10/10/9 — the old two rows of 13 split the full panel
+     * height between fewer, narrower keys, so every symbol key
+     * (and the Enter oval) stretched tall; Armin: «قسمت
+     * شکلک‌ها چرا انقدر کشیده است؟». With the strip + digits +
+     * three symbol rows + bottom row the panel now has the
+     * letter panel's exact row rhythm.)
+     */
+    val SYMBOL_ROW_1: String = "؟!@#٪&*()_"
+    val SYMBOL_ROW_2: String = "+-=،.:؛'\""
+    val SYMBOL_ROW_3: String = "/\\|~<>«»×"
 
     /** EN symbols page rows (v0.9.27): Latin punctuation only. */
-    val EN_SYMBOL_ROW_1: String = "?!@#\$%^&*()_+-="
-    val EN_SYMBOL_ROW_2: String = ".,:;'\"/\\|~<>"
+    val EN_SYMBOL_ROW_1: String = "?!@#\$%^&*("
+    val EN_SYMBOL_ROW_2: String = ")_+-=.,:;'"
+    val EN_SYMBOL_ROW_3: String = "\"/\\|~<>[]"
+
 
     const val SPACE_LABEL = "فارسی"
     const val COMMA = "،"

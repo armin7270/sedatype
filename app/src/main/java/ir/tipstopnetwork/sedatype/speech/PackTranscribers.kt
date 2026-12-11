@@ -12,6 +12,7 @@ import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * Buffer-based transcription for the non-tinyasr packs (v0.4).
@@ -25,16 +26,18 @@ import java.io.File
  * Recognizers / contexts / models are cached per pack (model loading
  * is the expensive part); transcription itself is sequential.
  *
- * v0.9.10 MEMORY DIET: OfflineRecognizers are the exception — they
- * are created per [transcribe] call and released immediately after.
- * The old singleton cache retained the Shenava recognizer (131 MB
- * encoder + its ONNX Runtime arena, which only ever grows to the
- * longest utterance's high-water mark) for the WHOLE process life:
- * Armin's 0.9.9 log shows PSS creeping 117 → 248 → 505 MB across
- * sessions even though releaseEngines() ran after every session —
- * the hybrid engine never called [closePack], so nothing ever
- * evicted it. The remaining caches (online recognizer, whisper
- * ctx, Vosk model) are released via [closePack] at session end.
+ * v0.9.10 MEMORY DIET made OfflineRecognizers per-call; that
+ * cured the PSS creep but every segment/final pass reloaded the
+ * 131 MB Shenava encoder — Armin's 0.9.35 log: loadMs up to
+ * 4788, rtf up to 2.12 on short dictations, replacements landing
+ * seconds late («همه تایپ صوتی گیج می‌زنه»). v0.9.37 caches
+ * exactly ONE offline recognizer for the dictation session
+ * (warmed up in parallel while he speaks, reused by every
+ * segment + final pass, loadMs=0 cached=1 after the first) and
+ * [closePack] — now actually called by the hybrid engine at
+ * release — evicts it at session end, so nothing stays resident
+ * between sessions. Eviction never blocks the UI thread: if a
+ * pass is running, it is deferred to that pass's end.
  */
 object PackTranscribers {
 
@@ -43,8 +46,18 @@ object PackTranscribers {
     private var voskModel: org.vosk.Model? = null
     private var voskModelPath: String? = null
 
+    // v0.9.37: one cached offline recognizer (see class doc).
+    private val transcribeLock = ReentrantLock()
+    private class CachedOffline(
+        val packId: String,
+        val whisper: Boolean,
+        val threads: Int,
+        val recognizer: OfflineRecognizer
+    )
+    private var offlineCache: CachedOffline? = null
+    private val pendingEvict = HashSet<String>()
+
     /** Transcribe [samples] with the given pack. tinyasr-family packs are NOT handled here. */
-    @Synchronized
     fun transcribe(
         context: Context, def: PackDef, samples: FloatArray,
         whisper: Boolean = false,
@@ -55,16 +68,65 @@ object PackTranscribers {
         threads: Int = 0
     ): String? {
         val appContext = context.applicationContext
-        return runCatching {
-            when (def.kind) {
-                PackKind.SHERPA_OFFLINE ->
-                    sherpaOffline(appContext, def, samples, whisper, threads)
-                PackKind.SHERPA_ONLINE -> sherpaOnline(appContext, def, samples)
-                PackKind.WHISPER -> whisper(appContext, def, samples)
-                PackKind.VOSK -> vosk(appContext, samples)
-                else -> null
+        transcribeLock.lock()
+        try {
+            return runCatching {
+                when (def.kind) {
+                    PackKind.SHERPA_OFFLINE ->
+                        sherpaOffline(appContext, def, samples, whisper, threads)
+                    PackKind.SHERPA_ONLINE -> sherpaOnline(appContext, def, samples)
+                    PackKind.WHISPER -> whisper(appContext, def, samples)
+                    PackKind.VOSK -> vosk(appContext, samples)
+                    else -> null
+                }
+            }.getOrNull()?.trim()?.ifEmpty { null }
+        } finally {
+            // Deferred eviction (closePack while this pass ran).
+            val evict = synchronized(pendingEvict) {
+                val copy = pendingEvict.toList()
+                pendingEvict.clear()
+                copy
             }
-        }.getOrNull()?.trim()?.ifEmpty { null }
+            for (id in evict) closePackInternal(id)
+            transcribeLock.unlock()
+        }
+    }
+
+    /**
+     * v0.9.37: load (or reuse) the cached offline recognizer
+     * ahead of the first pass — the hybrid engine queues this on
+     * its worker at dictation start so the ~seconds-long model
+     * load overlaps his speech instead of delaying the final
+     * replacement. No-op for non-offline packs.
+     */
+    fun warmUpOffline(
+        context: Context, def: PackDef,
+        whisper: Boolean = false, threads: Int = 4
+    ) {
+        if (def.kind != PackKind.SHERPA_OFFLINE) return
+        val appContext = context.applicationContext
+        transcribeLock.lock()
+        try {
+            val t0 = android.os.SystemClock.elapsedRealtime()
+            val got = offlineRecognizer(appContext, def, whisper, threads)
+            ErrLog.log(
+                appContext, "accel",
+                "accel: pack=${def.id} warmup=" +
+                    if (got == null) "failed"
+                    else "loadMs=${got.second} cached=${if (got.third) 1 else 0} " +
+                        "totalMs=${android.os.SystemClock.elapsedRealtime() - t0}"
+            )
+        } catch (e: Throwable) {
+            ErrLog.log(appContext, "engine", "warmup ${def.id}: ${e.message}")
+        } finally {
+            val evict = synchronized(pendingEvict) {
+                val copy = pendingEvict.toList()
+                pendingEvict.clear()
+                copy
+            }
+            for (id in evict) closePackInternal(id)
+            transcribeLock.unlock()
+        }
     }
 
     /**
@@ -74,11 +136,30 @@ object PackTranscribers {
      * so a handle is never closed mid-transcription. The pack is
      * transparently recreated on its next use.
      */
-    @Synchronized
     fun closePack(packId: String) {
-        // OfflineRecognizers are no longer cached (v0.9.10) — there
-        // is nothing to release for them here.
-        runCatching { sherpaOnlineCache.remove(packId)?.release() }
+        // v0.9.37: never block the caller (the IME UI thread at
+        // onFinishInputView) behind a running pass — defer the
+        // eviction to that pass's end instead.
+        if (!transcribeLock.tryLock()) {
+            synchronized(pendingEvict) { pendingEvict.add(packId) }
+            return
+        }
+        try {
+            closePackInternal(packId)
+        } finally {
+            transcribeLock.unlock()
+        }
+    }
+
+    /** Caller holds [transcribeLock]. */
+    private fun closePackInternal(packId: String) {
+        if (offlineCache?.packId == packId) {
+            runCatching { offlineCache?.recognizer?.release() }
+            offlineCache = null
+        }
+        synchronized(this) {
+            runCatching { sherpaOnlineCache.remove(packId)?.release() }
+        }
         val wKeys = whisperCtxCache.keys.filter { it.contains("/packs/$packId/") }
         for (k in wKeys) {
             val ctx = whisperCtxCache.remove(k) ?: 0L
@@ -167,42 +248,36 @@ object PackTranscribers {
 
     // ------------------------------------------------------------ sherpa-onnx
 
-    private fun sherpaOffline(
-        context: Context, def: PackDef, samples: FloatArray,
-        whisper: Boolean = false,
-        threads: Int = 0
-    ): String {
-        // v0.9.6: validate exact file sizes BEFORE the native call,
-        // and record any native-load failure as a broken pack so the
-        // engine layer can fall back to tinyasr next session.
-        if (!Packs.strictReady(context, def)) {
-            if (def.id == Packs.ID_SHENAVA) SpeechSettings.setShenavaBroken(context, true)
-            ErrLog.log(context, "engine", "حجم فایل‌های ${def.id} دقیق نیست — بارگذاری نشد")
-            return ""
-        }
-        // v0.9.10: created HERE, at finalise time only (this whole
-        // path runs after recording stops), and released in the
-        // finally below — never cached across calls.
-        //
-        // v0.9.33 hardware-acceleration verdict for this pass,
-        // with evidence: provider stays "cpu" DELIBERATELY.
-        //  - The Shenava set is int8-quantized; ONNX Runtime's
-        //    own mobile guidance is "if the model is quantized,
-        //    start with the CPU execution provider" — XNNPACK
-        //    mainly accelerates FP32/FP16 graphs and would at
-        //    best partition around the QLinear nodes.
-        //  - NNAPI would pay its graph-compilation cost on
-        //    EVERY call here, because the recognizer is created
-        //    per pass (v0.9.10 memory diet) and the encoder
-        //    shape changes with utterance length; on a
-        //    MediaTek/HyperOS NNAPI driver a native abort is
-        //    also uncatchable (the v0.9.6 process-kill lesson).
-        // What DOES use the device hardware safely: intra-op
-        // threads across the big cores (2 → 4 final / 3 segment,
-        // whisper already 4). loadMs/decodeMs/rtf are logged
-        // per pass so the next device log carries the numbers
-        // any future provider experiment must beat.
+    /**
+     * v0.9.37: the ONE cached offline recognizer. Returns
+     * (recognizer, loadMs, wasCached) or null when the pack
+     * files are not exact. Caller holds [transcribeLock].
+     * Provider stays "cpu" deliberately (v0.9.33 verdict: int8
+     * model, NNAPI compile cost + uncatchable MediaTek driver
+     * abort risk); 4 intra-op threads across the big cores.
+     */
+    private fun offlineRecognizer(
+        context: Context, def: PackDef,
+        whisper: Boolean, threads: Int
+    ): Triple<OfflineRecognizer, Long, Boolean>? {
         val numThreads = if (threads > 0) threads else 4
+        offlineCache?.let { c ->
+            if (c.packId == def.id && c.whisper == whisper &&
+                c.threads == numThreads
+            ) {
+                return Triple(c.recognizer, 0L, true)
+            }
+            runCatching { c.recognizer.release() }
+            offlineCache = null
+        }
+        // v0.9.6: validate exact file sizes BEFORE the native call.
+        if (!Packs.strictReady(context, def)) {
+            if (def.id == Packs.ID_SHENAVA) {
+                SpeechSettings.setShenavaBroken(context, true)
+            }
+            ErrLog.log(context, "engine", "حجم فایل‌های ${def.id} دقیق نیست — بارگذاری نشد")
+            return null
+        }
         val loadStart = android.os.SystemClock.elapsedRealtime()
         val recognizer = try {
             val dir = Packs.dir(context, def)
@@ -216,14 +291,7 @@ object PackTranscribers {
                     ),
                     tokens = File(dir, "tokens.txt").absolutePath,
                     // v0.9.28 «حالت نجوا»: whisper segments get
-                    // the accurate decode — modified beam search
-                    // (maxActivePaths 8) instead of greedy.
-                    // Slight slowness on quiet segments is
-                    // accepted for accuracy.
-                    // v0.9.33: threads 2 → 4 (3 for the hybrid
-                    // segment pass beside live tinyasr) — the
-                    // encoder is the cost and it parallelises
-                    // across the Dimensity 920's 4×A78 cores.
+                    // modified beam search (maxActivePaths 8).
                     numThreads = numThreads,
                     debug = false,
                     provider = "cpu",
@@ -238,45 +306,58 @@ object PackTranscribers {
             )
             OfflineRecognizer(null, config)
         } catch (e: Throwable) {
-            if (def.id == Packs.ID_SHENAVA) SpeechSettings.setShenavaBroken(context, true)
+            if (def.id == Packs.ID_SHENAVA) {
+                SpeechSettings.setShenavaBroken(context, true)
+            }
             ErrLog.log(context, "engine", "بارگذاری مدل ${def.id} ناموفق: ${e.message}")
             throw e
         }
-        if (def.id == Packs.ID_SHENAVA) SpeechSettings.setShenavaBroken(context, false)
+        if (def.id == Packs.ID_SHENAVA) {
+            SpeechSettings.setShenavaBroken(context, false)
+        }
         val loadMs = android.os.SystemClock.elapsedRealtime() - loadStart
-        ErrLog.log(context, "engine", "بارگذاری مدل sherpa-offline: ${def.id}")
+        offlineCache = CachedOffline(def.id, whisper, numThreads, recognizer)
+        ErrLog.log(context, "engine", "بارگذاری مدل sherpa-offline: ${def.id} loadMs=$loadMs cached=1")
         ExitInfo.logMemory(context, "بعد از بارگذاری ${def.id}")
+        return Triple(recognizer, loadMs, false)
+    }
+
+    private fun sherpaOffline(
+        context: Context, def: PackDef, samples: FloatArray,
+        whisper: Boolean = false,
+        threads: Int = 0
+    ): String {
+        val numThreads = if (threads > 0) threads else 4
+        val (recognizer, loadMs, wasCached) =
+            offlineRecognizer(context, def, whisper, numThreads)
+                ?: return ""
+        val decodeStart = android.os.SystemClock.elapsedRealtime()
+        val stream = recognizer.createStream()
         try {
-            val decodeStart = android.os.SystemClock.elapsedRealtime()
-            val stream = recognizer.createStream()
-            try {
-                stream.acceptWaveform(samples, 16000)
-                recognizer.decode(stream)
-                val text = recognizer.getResult(stream).text
-                // v0.9.33: per-pass timing evidence — provider,
-                // threads, model-load vs decode split and RTF,
-                // so speed claims are numbers, not vibes.
-                val decodeMs =
-                    android.os.SystemClock.elapsedRealtime() - decodeStart
-                val audioMs = samples.size * 1000L / 16000L
-                ErrLog.log(
-                    context, "accel",
-                    "accel: pack=${def.id} provider=cpu " +
-                        "threads=$numThreads loadMs=$loadMs " +
-                        "decodeMs=$decodeMs audioMs=$audioMs " +
-                        "rtf=${if (audioMs > 0) {
-                            String.format(
-                                java.util.Locale.US, "%.2f",
-                                (loadMs + decodeMs).toDouble() / audioMs
-                            )
-                        } else "n/a"}"
-                )
-                return text
-            } finally {
-                stream.release()
-            }
+            stream.acceptWaveform(samples, 16000)
+            recognizer.decode(stream)
+            val text = recognizer.getResult(stream).text
+            val decodeMs =
+                android.os.SystemClock.elapsedRealtime() - decodeStart
+            val audioMs = samples.size * 1000L / 16000L
+            ErrLog.log(
+                context, "accel",
+                "accel: pack=${def.id} provider=cpu " +
+                    "threads=$numThreads loadMs=$loadMs " +
+                    "cached=${if (wasCached) 1 else 0} " +
+                    "decodeMs=$decodeMs audioMs=$audioMs " +
+                    "rtf=${if (audioMs > 0) {
+                        String.format(
+                            java.util.Locale.US, "%.2f",
+                            (loadMs + decodeMs).toDouble() / audioMs
+                        )
+                    } else "n/a"}"
+            )
+            return text
         } finally {
-            runCatching { recognizer.release() }
+            stream.release()
+            // v0.9.37: recognizer stays cached for the session;
+            // closePack evicts it at release.
         }
     }
 
