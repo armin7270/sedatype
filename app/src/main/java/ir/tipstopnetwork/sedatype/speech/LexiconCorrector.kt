@@ -90,6 +90,12 @@ import java.util.zip.GZIPInputStream
  *    (پرتکلای→پرتکلفی، کانفلی→کانلی، اینوی→مینوی) no longer
  *    win. Tech vocabulary grew (بی‌بی‌پی، کانفیگ، مشتری،
  *    دامنه، کیبورد + their plurals).
+ *  - v0.9.36: LOW ate healthy short colloquial words absent
+ *    from the Lilak list (پولی→ولی، بمون→بدون in the 0.9.35
+ *    log): the anchor allowance had no token-length guard.
+ *    LOW now never typo-replaces a ≤4-char token and never
+ *    shrinks a ≤6-char token; the ماندن/نشستن/پاشدن paradigms
+ *    and پولی are protected forms. HIGH/OFF unchanged.
  *
  * Loading is lazy and off-thread: the first final kicks off the
  * load and is itself left uncorrected; later finals are checked
@@ -150,7 +156,29 @@ object LexiconCorrector {
         "نمیگم", "نمیگی", "نمیگه", "نمیگیم", "نمیگین", "نمیگن",
         "میدونم", "میدونی", "میدونه", "میدونیم", "میدونین", "میدونن",
         "نمیدونم", "نمیدونی", "نمیدونه", "نمیدونیم", "نمیدونین", "نمیدونن",
-        "اینجوری", "اونجوری", "همینجوری", "همونجوری", "مرسی"
+        "اینجوری", "اونجوری", "همینجوری", "همونجوری", "مرسی",
+        // v0.9.36: the 0.9.35 device log at correction=low
+        // showed healthy colloquial words eaten by the typo
+        // pass — پولی→ولی twice, بمون→بدون. Neither word
+        // is in the Lilak list, and both sit one edit from a
+        // COMMON anchor ولی/بدون, so the anchor allowance
+        // replaced them. These paradigms are protected at
+        // every level and known to the EngineCombine vote;
+        // uniqueCandidate also gained LOW short-token guards
+        // so the next unlisted colloquial word is safe too.
+        "پولی", "پولیه",
+        "بمون", "بمونم", "بمونی", "بمونه", "بمونیم", "بمونین", "بمونن",
+        "موندم", "موندی", "موند", "موندیم", "موندین", "موندن",
+        "می‌مونم", "می‌مونی", "می‌مونه", "می‌مونیم", "می‌مونین", "می‌مونن",
+        "نمی‌مونم", "نمی‌مونی", "نمی‌مونه", "نمی‌مونیم", "نمی‌مونین", "نمی‌مونن",
+        "بشین", "بشینم", "بشینی", "بشینه", "بشینیم", "بشینین", "بشینن",
+        "نشین", "نشینم", "نشینی", "نشینه", "نشینیم", "نشینین", "نشینن",
+        "پاشو", "پاشم", "پاشی", "پاشه", "پاشیم", "پاشین", "پاشن",
+        "وایسا", "وایسم", "وایسی", "وایسه", "وایسیم", "وایسین", "وایسن",
+        "نرو", "نرین", "نیا", "نیاین", "نیام", "نیای", "نیاد",
+        "نیایم", "نیان", "نگو", "نگین", "نخور", "نخورین",
+        "نزن", "نزنین", "نگیر", "نگیرین", "نده", "ندین",
+        "نبین", "نبینین", "خیلیا", "بعضیا"
     )
     private val PROTECTED_KEYS: Set<String> = PROTECTED_FORMS.map { keyOf(it) }.toSet()
 
@@ -1021,6 +1049,17 @@ object LexiconCorrector {
         level: CorrectionLevel = CorrectionLevel.HIGH
     ): String? {
         if (isColloquialShaped(key)) return null
+        // v0.9.36 LOW short-token guard: a ≤4-char token is
+        // never typo-replaced at LOW. Short healthy colloquial
+        // words the Lilak list lacks (پولی، بمون، بشین، خونه،
+        // کارو، نیاد) all sit one edit from a COMMON anchor
+        // (ولی، بدون، بین، خانه، کار، زیاد), and the anchor
+        // allowance below had no token-length condition — so
+        // LOW, the precision level, ate them (0.9.35 device
+        // log: پولی→ولی twice, بمون→بدون). Form fixes and
+        // personal pairs run before this and stay allowed;
+        // HIGH keeps the v0.9.25 behaviour.
+        if (level == CorrectionLevel.LOW && key.length <= 4) return null
         // v0.9.31 LOW: distance-1 only, ever. HIGH keeps the
         // v0.9.25 distance-2-toward-anchors allowance.
         val maxDist = if (level == CorrectionLevel.LOW || core.length < 7) 1 else 2
@@ -1049,6 +1088,16 @@ object LexiconCorrector {
                 // deletion (کردها) is a mangling, not a fix.
                 if ((key.endsWith("ها") || key.endsWith("های")) &&
                     wk.length == key.length - 1
+                ) continue
+                // v0.9.36 LOW shrink guard: at LOW a short/medium
+                // token (≤6) is never shrunk to a shorter
+                // candidate — that is exactly how healthy
+                // colloquial forms were eaten (پولی→ولی،
+                // خیلیا→خیلی). A long token may still shrink
+                // toward an anchor (ایرانسلل→ایرانسل); HIGH is
+                // unchanged.
+                if (level == CorrectionLevel.LOW &&
+                    key.length <= 6 && wk.length < key.length
                 ) continue
                 val d = editDistance(key, wk, maxDist)
                 // v0.9.25: distance-2 fixes only toward anchor
