@@ -103,7 +103,9 @@ object UpdateChecker {
             AlertDialog.Builder(activity)
                 .setTitle("نسخه جدید (${faDigits(versionName)}) آماده است")
                 .setMessage("نسخه تازه‌ای از صدای من منتشر شده است. همین حالا دانلود و نصب شود؟ (تنظیمات و پک‌هایتان حفظ می‌شود)")
-                .setPositiveButton("دانلود و نصب") { _, _ -> startDownload(activity) }
+                .setPositiveButton("دانلود و نصب") { _, _ ->
+                    startDownload(activity, versionCode)
+                }
                 .setNegativeButton("بعداً", null)
                 .show()
         } catch (e: Exception) {
@@ -111,7 +113,7 @@ object UpdateChecker {
         }
     }
 
-    private fun startDownload(activity: Activity) {
+    private fun startDownload(activity: Activity, versionCode: Int) {
         // Install-permission gate (Android 8+ per-app toggle).
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !activity.packageManager.canRequestPackageInstalls()
@@ -138,9 +140,13 @@ object UpdateChecker {
             show()
         }
         io.execute {
-            val file = File(activity.cacheDir, "updates/app-update.apk")
+            // v0.9.38: versioned name so a partial of THIS
+            // version resumes, never appends onto an older APK.
+            val file = File(
+                activity.cacheDir, "updates/app-update-$versionCode.apk"
+            )
             val ok = try {
-                downloadApk(file) { pct ->
+                downloadApk(activity.applicationContext, file) { pct ->
                     activity.runOnUiThread { if (progress.isShowing) progress.progress = pct }
                 }
             } catch (e: Exception) {
@@ -156,35 +162,30 @@ object UpdateChecker {
         }
     }
 
-    /** Blocking APK download with 0..100 progress. Returns success. */
-    private fun downloadApk(dest: File, onProgress: (Int) -> Unit): Boolean {
+    /**
+     * Blocking APK download with 0..100 progress. Returns success.
+     *
+     * v0.9.38: routed through the pack [Downloader] — the old
+     * single-attempt download deleted any partial and restarted
+     * from zero on every network drop (the aborted update
+     * download in Armin's 0.9.36 log). Now: manual redirects,
+     * Range resume from the partial file, up to 15 attempts
+     * with backoff. The partial is KEPT on failure so the next
+     * try resumes where it stopped.
+     */
+    private fun downloadApk(
+        context: android.content.Context, dest: File,
+        onProgress: (Int) -> Unit
+    ): Boolean {
         dest.parentFile?.mkdirs()
-        if (dest.exists()) dest.delete()
-        val conn = (URL(APK_URL).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            readTimeout = 30_000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "SedaType-Updater")
-        }
-        try {
-            if (conn.responseCode !in 200..299) return false
-            val total = conn.contentLengthLong
-            var done = 0L
-            conn.inputStream.use { input ->
-                FileOutputStream(dest).use { out ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                        done += n
-                        if (total > 0) onProgress((done * 100 / total).toInt())
-                    }
-                }
-            }
-            return dest.length() > 1_000_000
-        } finally {
-            conn.disconnect()
+        return try {
+            ir.tipstopnetwork.sedatype.speech.Downloader.fetch(
+                context, APK_URL, dest
+            ) { fraction -> onProgress((fraction * 100).toInt()) }
+            dest.length() > 1_000_000
+        } catch (e: Exception) {
+            ErrLog.log(context, "update", "downloadApk: ${e.message}")
+            false
         }
     }
 

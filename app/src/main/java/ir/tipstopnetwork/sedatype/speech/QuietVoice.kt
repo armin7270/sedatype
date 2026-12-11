@@ -61,6 +61,22 @@ class QuietVoiceProcessor(
         private set
 
     /**
+     * v0.9.38: was the last chunk speech-like (clearly above the
+     * adaptive noise floor)? The tinyasr loop's silence skipper
+     * used a fixed peak<650 test, so quiet speech at
+     * avgRmsDb≈-50 (peak ~300–600, whisper OFF) counted as
+     * silence and, after 1.2 s, was never pushed to the decoder
+     * at all — «صدایی تشخیص داده نشد» while he was speaking.
+     * Speech-like chunks are now never skipped.
+     */
+    var lastSpeechLike = false
+        private set
+
+    /** Raw RMS (PCM16 scale) of the last processed chunk. */
+    var lastRms = 0.0
+        private set
+
+    /**
      * Convert [read] PCM16 samples from [shortBuf] into [floatBuf],
      * applying whisper AGC when active. Returns the raw peak.
      */
@@ -83,6 +99,8 @@ class QuietVoiceProcessor(
         }
         val speechLike = rms >= max(SPEECH_RMS_MIN, noiseFloorRms * 2.2) &&
             peak >= SPEECH_PEAK_MIN
+        lastSpeechLike = speechLike
+        lastRms = rms
         if (speechLike) {
             speechSumSq += sumSq
             speechSamples += read

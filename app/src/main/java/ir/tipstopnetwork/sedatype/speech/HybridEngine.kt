@@ -375,7 +375,94 @@ class HybridShenavaEngine(
         }
 
         override fun onError(message: String) {
-            outer?.onError(message)
+            // v0.9.38 Shenava rescue: tinyasr heard nothing
+            // («صدایی تشخیص داده نشد», avgRmsDb≈-50 in Armin's
+            // 0.9.36 log — quiet speech its VAD/silence-skipper
+            // dropped) but the hybrid tap captured the WHOLE
+            // utterance and Shenava is warm. If the buffer
+            // actually carries speech energy, run Shenava on it
+            // and deliver THAT as the final instead of the
+            // error. True silence (low RMS/peak) forwards the
+            // error immediately, exactly as before.
+            if (!message.startsWith("صدایی تشخیص داده نشد")) {
+                outer?.onError(message)
+                return
+            }
+            val samples = takeBuffer()
+            var sumSq = 0.0
+            var peak = 0.0
+            for (v in samples) {
+                sumSq += v.toDouble() * v.toDouble()
+                val a = if (v < 0) -v.toDouble() else v.toDouble()
+                if (a > peak) peak = a
+            }
+            val rms = if (samples.isNotEmpty()) {
+                kotlin.math.sqrt(sumSq / samples.size)
+            } else 0.0
+            // -55 dBFS RMS / -42 dBFS peak: below this it really
+            // is room silence, not quiet speech.
+            if (samples.size < 8000 || rms < 0.0018 || peak < 0.008) {
+                ErrLog.log(
+                    appContext, "hybrid",
+                    "hybrid: rescue=0 reason=silence " +
+                        "samples=${samples.size} rms=$rms peak=$peak"
+                )
+                outer?.onError(message)
+                return
+            }
+            val target = outer
+            if (target == null) return
+            val seq = sessionSeq.get()
+            val level = KbSettings.getCorrectionLevel(appContext)
+            target.onHybridProcessingChanged(true)
+            val queued = executePass {
+                var delivered = false
+                try {
+                    val raw = PackTranscribers.transcribe(
+                        appContext, Packs.byId(Packs.ID_SHENAVA),
+                        samples, whisper = tiny.whisperActive,
+                        threads = 4
+                    )?.let { LangLock.filter(it).text }
+                    if (!raw.isNullOrBlank() &&
+                        seq == sessionSeq.get() && !replaceInvalidated
+                    ) {
+                        // Correction OFF: Shenava is the ASR of
+                        // last resort here, not a corrector —
+                        // its raw text lands untouched (only
+                        // the language lock above applied).
+                        val text = if (level == CorrectionLevel.OFF) {
+                            raw.trim()
+                        } else {
+                            FinalTextPipeline.process(appContext, raw)
+                                .trim()
+                        }
+                        if (text.isNotEmpty()) {
+                            baselineDraft = text
+                            target.onFinalResult(text)
+                            delivered = true
+                        }
+                    }
+                } catch (e: Exception) {
+                    ErrLog.log(
+                        appContext, "hybrid",
+                        "rescue pass: ${e.message}"
+                    )
+                } finally {
+                    ErrLog.log(
+                        appContext, "hybrid",
+                        "hybrid: rescue=${if (delivered) 1 else 0} " +
+                            "level=${level.id} rms=$rms peak=$peak"
+                    )
+                    target.onHybridProcessingChanged(false)
+                    if (!delivered && seq == sessionSeq.get()) {
+                        target.onError(message)
+                    }
+                }
+            }
+            if (!queued) {
+                target.onHybridProcessingChanged(false)
+                target.onError(message)
+            }
         }
 
         override fun onFinalResult(text: String) {
@@ -618,10 +705,18 @@ class HybridShenavaEngine(
         tiny.chunkTap = null
         tiny.segmentTap = null
         runCatching { tiny.release() }
-        // v0.9.10 belt-and-braces: nothing Shenava-related may stay
-        // cached after this engine dies (offline recognizers are
-        // per-call now, so this is a cheap no-op safety net).
-        runCatching { PackTranscribers.closePack(Packs.ID_SHENAVA) }
+        // v0.9.38: do NOT evict Shenava here. The recognizer
+        // stays warm across sessions (preloaded on panel open,
+        // loadMs=0 cached=1 on every later pass) and is evicted
+        // only on memory pressure / 10 min idle / explicit
+        // closePack — see PackTranscribers class doc. Evicting
+        // at every release was the 1464–4788 ms reload in
+        // Armin's 0.9.36 log.
+        ErrLog.log(
+            appContext, "hybrid",
+            "hybrid: shenava keepWarm=1 warm=" +
+                if (PackTranscribers.isOfflineWarm(Packs.ID_SHENAVA)) 1 else 0
+        )
         workerRef?.shutdown()
     }
 

@@ -49,6 +49,7 @@ abstract class StreamingSpeechEngine(context: Context) : SpeechEngine, SegmentRe
 
     @Volatile protected var listener: SpeechEngine.Listener? = null
     private val listening = AtomicBoolean(false)
+    @Volatile private var guardToken = 0
     private val audioEffects = ArrayList<android.media.audiofx.AudioEffect>(3)
     // v0.9.3 re-baseline request (see SegmentRestartable): set from
     // any thread, consumed by the record loop on the worker.
@@ -104,7 +105,8 @@ abstract class StreamingSpeechEngine(context: Context) : SpeechEngine, SegmentRe
             return
         }
         if (!listening.compareAndSet(false, true)) return
-        if (!EngineSessionGuard.tryAcquire()) {
+        guardToken = EngineSessionGuard.tryAcquireToken()
+        if (guardToken == 0) {
             listening.set(false)
             fail(EngineSessionGuard.BUSY_MESSAGE)
             return
@@ -112,7 +114,8 @@ abstract class StreamingSpeechEngine(context: Context) : SpeechEngine, SegmentRe
         try {
             worker.execute { runSession() }
         } catch (e: Exception) { // engine already released
-            EngineSessionGuard.release()
+            EngineSessionGuard.release(guardToken)
+            guardToken = 0
             listening.set(false)
         }
     }
@@ -250,7 +253,8 @@ abstract class StreamingSpeechEngine(context: Context) : SpeechEngine, SegmentRe
             releaseEffects()
             runCatching { closeSession() }
             listening.set(false)
-            EngineSessionGuard.release()
+            EngineSessionGuard.release(guardToken)
+            guardToken = 0
             ErrLog.log(appContext, "engine", "پایان استریم: ${sessionTag()}")
         }
     }

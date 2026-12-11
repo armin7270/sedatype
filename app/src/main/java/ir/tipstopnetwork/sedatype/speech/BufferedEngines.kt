@@ -121,6 +121,7 @@ abstract class BufferSpeechEngine(context: Context) : SpeechEngine {
     @Volatile protected var listener: SpeechEngine.Listener? = null
     protected val recorder = AudioBufferRecorder()
     @Volatile private var sessionActive = false
+    @Volatile private var guardToken = 0
 
     protected abstract fun transcribe(samples: FloatArray): String?
     protected open fun readyCheck(): String? = null // returns error if not usable
@@ -135,7 +136,8 @@ abstract class BufferSpeechEngine(context: Context) : SpeechEngine {
             return
         }
         if (sessionActive) return
-        if (!EngineSessionGuard.tryAcquire()) {
+        guardToken = EngineSessionGuard.tryAcquireToken()
+        if (guardToken == 0) {
             state = SpeechEngine.State.ERROR
             listener.onStateChanged(state)
             listener.onError(EngineSessionGuard.BUSY_MESSAGE)
@@ -182,12 +184,14 @@ abstract class BufferSpeechEngine(context: Context) : SpeechEngine {
                 fail(e.message ?: "خطای موتور گفتار")
             } finally {
                 sessionActive = false
-                EngineSessionGuard.release()
+                EngineSessionGuard.release(guardToken)
+                guardToken = 0
             }
             }
         } catch (e: Exception) { // worker already shut down (released)
             sessionActive = false
-            EngineSessionGuard.release()
+            EngineSessionGuard.release(guardToken)
+                guardToken = 0
         }
     }
 
@@ -240,6 +244,11 @@ class RecordedBufferEngine(context: Context, private val packId: String) :
         )
 
     override fun onWorkerDrained() {
-        PackTranscribers.closePack(packId)
+        // v0.9.38: Shenava stays warm across sessions (idle /
+        // trim eviction in PackTranscribers); whisper packs
+        // still release their context at drain.
+        if (packId != Packs.ID_SHENAVA) {
+            PackTranscribers.closePack(packId)
+        }
     }
 }

@@ -34,10 +34,20 @@ import java.util.concurrent.locks.ReentrantLock
  * exactly ONE offline recognizer for the dictation session
  * (warmed up in parallel while he speaks, reused by every
  * segment + final pass, loadMs=0 cached=1 after the first) and
- * [closePack] — now actually called by the hybrid engine at
- * release — evicts it at session end, so nothing stays resident
- * between sessions. Eviction never blocks the UI thread: if a
- * pass is running, it is deferred to that pass's end.
+ * [closePack] evicted it at session end, so nothing stayed
+ * resident between sessions. Eviction never blocks the UI
+ * thread: if a pass is running, it is deferred to that pass's
+ * end.
+ *
+ * v0.9.38 «سریع‌تر و بهتر، در حد بمب»: the recognizer now stays
+ * WARM across dictation sessions (Armin's 0.9.36 log: loadMs
+ * 1464–4788 whenever a session boundary forced a reload, rtf
+ * up to 2.12 on short dictations; PSS sat ~180 MB with room to
+ * spare). It is preloaded when the voice panel opens (and when
+ * the keyboard shows), reused by every segment/final/rescue
+ * pass with loadMs=0 cached=1, and evicted ONLY on memory
+ * pressure ([onTrimMemory]), after [IDLE_EVICT_MS] without a
+ * pass, or on an explicit [closePack] (pack switch / destroy).
  */
 object PackTranscribers {
 
@@ -56,6 +66,67 @@ object PackTranscribers {
     )
     private var offlineCache: CachedOffline? = null
     private val pendingEvict = HashSet<String>()
+
+    // v0.9.38 keep-warm bookkeeping (see class doc).
+    @Volatile private var lastOfflineUseMs = 0L
+    @Volatile private var appContextRef: Context? = null
+    private val idleHandler =
+        android.os.Handler(android.os.Looper.getMainLooper())
+    private val idleEvictRunnable = Runnable {
+        val idleMs = android.os.SystemClock.elapsedRealtime() -
+            lastOfflineUseMs
+        if (offlineCache != null && idleMs >= IDLE_EVICT_MS - 1_000L) {
+            val id = offlineCache?.packId ?: return@Runnable
+            appContextRef?.let {
+                ErrLog.log(
+                    it, "accel",
+                    "accel: pack=$id evict=idle idleMs=$idleMs keepWarm=0"
+                )
+            }
+            closePack(id)
+        } else if (offlineCache != null) {
+            scheduleIdleEvict()
+        }
+    }
+
+    /** (Re)arm the idle eviction; called on every offline use. */
+    private fun touchOffline(context: Context) {
+        appContextRef = context.applicationContext
+        lastOfflineUseMs = android.os.SystemClock.elapsedRealtime()
+        scheduleIdleEvict()
+    }
+
+    private fun scheduleIdleEvict() {
+        idleHandler.removeCallbacks(idleEvictRunnable)
+        idleHandler.postDelayed(idleEvictRunnable, IDLE_EVICT_MS)
+    }
+
+    /**
+     * v0.9.38: memory pressure is one of only three eviction
+     * triggers for the warm recognizer (idle timeout and
+     * explicit closePack are the others). RUNNING_LOW (10) and
+     * anything stronger drops it immediately; the next pass
+     * reloads transparently.
+     */
+    fun onTrimMemory(level: Int) {
+        if (level < android.content.ComponentCallbacks2
+                .TRIM_MEMORY_RUNNING_LOW
+        ) return
+        val id = offlineCache?.packId ?: return
+        appContextRef?.let {
+            ErrLog.log(
+                it, "accel",
+                "accel: pack=$id evict=trimMemory level=$level keepWarm=0"
+            )
+        }
+        closePack(id)
+    }
+
+    /** True while the offline recognizer is resident (log/tests). */
+    fun isOfflineWarm(packId: String): Boolean =
+        offlineCache?.packId == packId
+
+    private const val IDLE_EVICT_MS = 10 * 60_000L
 
     /** Transcribe [samples] with the given pack. tinyasr-family packs are NOT handled here. */
     fun transcribe(
@@ -104,6 +175,17 @@ object PackTranscribers {
         whisper: Boolean = false, threads: Int = 4
     ) {
         if (def.kind != PackKind.SHERPA_OFFLINE) return
+        // v0.9.38: already warm with this exact config — silent
+        // cache hit (warmUp runs on every keyboard show / panel
+        // open; logging each one would flood the diagnostics).
+        offlineCache?.let { c ->
+            if (c.packId == def.id && c.whisper == whisper &&
+                c.threads == threads
+            ) {
+                touchOffline(context)
+                return
+            }
+        }
         val appContext = context.applicationContext
         transcribeLock.lock()
         try {
@@ -260,6 +342,7 @@ object PackTranscribers {
         context: Context, def: PackDef,
         whisper: Boolean, threads: Int
     ): Triple<OfflineRecognizer, Long, Boolean>? {
+        touchOffline(context)
         val numThreads = if (threads > 0) threads else 4
         offlineCache?.let { c ->
             if (c.packId == def.id && c.whisper == whisper &&
@@ -356,8 +439,8 @@ object PackTranscribers {
             return text
         } finally {
             stream.release()
-            // v0.9.37: recognizer stays cached for the session;
-            // closePack evicts it at release.
+            // v0.9.38: recognizer stays WARM across sessions;
+            // eviction only on trim/idle/closePack (class doc).
         }
     }
 

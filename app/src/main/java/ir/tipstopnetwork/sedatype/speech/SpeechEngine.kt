@@ -25,6 +25,7 @@ import org.json.JSONArray
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Which recognizer the user wants. Persisted via [SpeechSettings]. */
 enum class SpeechMode { AUTO, OFFLINE, ONLINE }
@@ -279,10 +280,20 @@ interface SpeechEngine {
 object EngineSessionGuard {
     private val busy = AtomicBoolean(false)
     @Volatile private var acquiredAtMs = 0L
-    fun tryAcquire(): Boolean {
+    // v0.9.38 owner token: release() used to be unconditional,
+    // so after a stale-guard steal the OLD session's finally
+    // freed the NEW session's guard — a third start could then
+    // collide with live dictation. Every acquire now returns a
+    // token and only the owner's release frees the guard.
+    private val generation = AtomicInteger(0)
+    @Volatile private var ownerToken = 0
+
+    /** Returns a non-zero owner token, or 0 when busy. */
+    fun tryAcquireToken(): Int {
         if (busy.compareAndSet(false, true)) {
             acquiredAtMs = android.os.SystemClock.elapsedRealtime()
-            return true
+            ownerToken = generation.incrementAndGet()
+            return ownerToken
         }
         // v0.9.29 self-heal: a guard held for over 30 s with a
         // NEW start request means the old session is wedged
@@ -294,11 +305,31 @@ object EngineSessionGuard {
         val heldMs = android.os.SystemClock.elapsedRealtime() - acquiredAtMs
         if (heldMs > 30_000L) {
             acquiredAtMs = android.os.SystemClock.elapsedRealtime()
-            return true
+            ownerToken = generation.incrementAndGet()
+            return ownerToken
         }
-        return false
+        return 0
     }
-    fun release() { busy.set(false) }
+
+    fun tryAcquire(): Boolean = tryAcquireToken() != 0
+
+    /** Free the guard only if [token] still owns it. */
+    fun release(token: Int) {
+        if (token != 0 && token == ownerToken) {
+            ownerToken = 0
+            busy.set(false)
+        }
+    }
+
+    fun release() { busy.set(false); ownerToken = 0 }
+
+    fun isBusy(): Boolean = busy.get()
+
+    /** How long the current owner has held the guard (0 = free). */
+    fun heldMs(): Long =
+        if (!busy.get()) 0L
+        else android.os.SystemClock.elapsedRealtime() - acquiredAtMs
+
     const val BUSY_MESSAGE = "موتور دیگری در حال استفاده است — چند ثانیه صبر کنید"
 }
 
@@ -343,6 +374,7 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
     @Volatile private var sessionPtr: Long = 0L
     private val audioEffects = ArrayList<android.media.audiofx.AudioEffect>(3)
     private val listening = AtomicBoolean(false)
+    @Volatile private var guardToken = 0
     @Volatile private var listener: SpeechEngine.Listener? = null
     @Volatile private var pinnedBigCores = 0
     // v0.9.3: session language (English layout → English-first
@@ -461,7 +493,8 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
             return
         }
         if (!listening.compareAndSet(false, true)) return
-        if (!EngineSessionGuard.tryAcquire()) {
+        guardToken = EngineSessionGuard.tryAcquireToken()
+        if (guardToken == 0) {
             listening.set(false)
             fail(EngineSessionGuard.BUSY_MESSAGE)
             return
@@ -469,7 +502,8 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
         try {
             worker.execute { runSession() }
         } catch (e: Exception) { // engine already released
-            EngineSessionGuard.release()
+            EngineSessionGuard.release(guardToken)
+            guardToken = 0
             listening.set(false)
         }
     }
@@ -692,7 +726,15 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
                     // Whisper VAD is more sensitive: lower quiet
                     // threshold + longer allowed silence, so soft
                     // mid-sentence pauses never cut a word.
-                    val quiet = peak < if (quietVoice.active) 220 else 650
+                    // v0.9.38: a speech-like chunk (above the
+                    // adaptive noise floor) is NEVER "quiet" —
+                    // quiet speech at avgRmsDb≈-50 with whisper
+                    // OFF used to fall under the fixed peak<650
+                    // test and get silence-skipped after 1.2 s,
+                    // so the decoder never heard it
+                    // («صدایی تشخیص داده نشد» in Armin's log).
+                    val quiet = !quietVoice.lastSpeechLike &&
+                        peak < if (quietVoice.active) 220 else 650
                     val silenceBudgetMs = if (quietVoice.active) 2500L else 1200L
                     if (quiet && pushedSilenceMs >= silenceBudgetMs) {
                         // Deep silence: drain the recorder, skip the decode.
@@ -774,7 +816,8 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
             releaseEffects()
             cleanupSession()
             listening.set(false)
-            EngineSessionGuard.release()
+            EngineSessionGuard.release(guardToken)
+            guardToken = 0
         }
     }
 
@@ -1074,6 +1117,7 @@ class OnlineSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
     private var recognizer: SpeechRecognizer? = null
     @Volatile private var listener: SpeechEngine.Listener? = null
     @Volatile private var guardHeld = false
+    @Volatile private var guardToken = 0
 
     // ---- Continuous-session state (v0.9) -------------------------
     // The stock SpeechRecognizer stops after ONE utterance. Gboard
@@ -1147,7 +1191,8 @@ class OnlineSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
     private fun releaseGuard() {
         if (guardHeld) {
             guardHeld = false
-            EngineSessionGuard.release()
+            EngineSessionGuard.release(guardToken)
+            guardToken = 0
         }
     }
 
@@ -1167,7 +1212,8 @@ class OnlineSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
             listener.onError("تشخیص گفتار آنلاین سیستم روی این دستگاه در دسترس نیست")
             return
         }
-        if (!EngineSessionGuard.tryAcquire()) {
+        guardToken = EngineSessionGuard.tryAcquireToken()
+        if (guardToken == 0) {
             fail(EngineSessionGuard.BUSY_MESSAGE)
             return
         }
@@ -1606,12 +1652,74 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
 
     fun isOnlineAvailable(): Boolean = online().isAvailable()
 
-    /** Pre-loads the tinyasr model (if downloaded) in the background. */
+    /**
+     * Pre-loads the models in the background: tinyasr, the
+     * lexicon, and (v0.9.38) the Shenava offline recognizer —
+     * called when the keyboard shows and when the voice panel
+     * opens, so the first pass is already warm (loadMs=0
+     * cached=1) instead of reloading for 1.5–4.8 s. Shenava
+     * preload only when it will actually be used (offline mode,
+     * Shenava pack active + exact, correction not OFF); it runs
+     * on its own thread because warmUpOffline serialises on the
+     * transcribe lock. Repeat calls are near-free cache hits.
+     */
     fun warmUp() {
+        cancelIdleRelease()
         runCatching { offline().warmUp() }
         // v0.9.9: start the lexicon load early so finals rarely
         // have to wait for (or skip) it.
         LexiconCorrector.preload(appContext)
+        val wantShenava = effectiveMode() == SpeechMode.OFFLINE &&
+            SpeechSettings.getActivePack(appContext) == Packs.ID_SHENAVA &&
+            !shenavaBrokenOrInvalid() &&
+            KbSettings.getCorrectionLevel(appContext) != CorrectionLevel.OFF
+        if (wantShenava) {
+            val whisperOn = KbSettings.getWhisperSetting(appContext) ==
+                WhisperSetting.ON
+            Thread {
+                runCatching {
+                    PackTranscribers.warmUpOffline(
+                        appContext, Packs.byId(Packs.ID_SHENAVA),
+                        whisper = whisperOn, threads = 4
+                    )
+                }
+            }.apply {
+                name = "SedaType-WarmUp"
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // v0.9.38 idle release: onFinishInputView used to tear every
+    // engine down the moment the keyboard hid, so reopening it
+    // reloaded tinyasr + Shenava from scratch. Now the IME
+    // schedules release after a few idle minutes (cancelled by
+    // warmUp / startListening / keyboard reopen); memory
+    // pressure still evicts Shenava immediately via
+    // PackTranscribers.onTrimMemory.
+    // ---------------------------------------------------------------
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var idleReleaseRunnable: Runnable? = null
+
+    fun scheduleIdleRelease(delayMs: Long = IDLE_RELEASE_MS) {
+        cancelIdleRelease()
+        val r = Runnable {
+            idleReleaseRunnable = null
+            ErrLog.log(
+                appContext, "engine",
+                "releaseEngines: idle timeout ${delayMs}ms"
+            )
+            releaseEngines()
+        }
+        idleReleaseRunnable = r
+        mainHandler.postDelayed(r, delayMs)
+    }
+
+    fun cancelIdleRelease() {
+        idleReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
+        idleReleaseRunnable = null
     }
 
     private fun isNetworkUp(): Boolean {
@@ -1625,6 +1733,58 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
     override fun startListening(listener: SpeechEngine.Listener, english: Boolean) {
         sessionGen++
         releasePendingGen = -1
+        cancelIdleRelease()
+        // v0.9.38 busy fix: «موتور دیگری در حال استفاده است»
+        // came back twice in Armin's 0.9.36 log (11:09:33 /
+        // 11:09:43). Root cause: the previous session delivers
+        // its final/error BEFORE its finally releases the
+        // process guard, so a quick mic re-tap (or reopening
+        // the panel right after stop) hit a guard that was
+        // about to free and failed instantly. A start that
+        // finds the guard held now WAITS (200 ms polls, up to
+        // 6 s) for the finishing session instead of erroring;
+        // only a genuinely busy other surface still errors.
+        // stopListening / releaseEngines / a newer start cancel
+        // the pending start via sessionGen.
+        if (EngineSessionGuard.isBusy() &&
+            EngineSessionGuard.heldMs() <= 30_000L
+        ) {
+            val gen = sessionGen
+            val waitStart = android.os.SystemClock.elapsedRealtime()
+            ErrLog.log(
+                appContext, "engine",
+                "busy-wait: guard heldMs=${EngineSessionGuard.heldMs()} " +
+                    "— queueing start instead of erroring"
+            )
+            fun poll() {
+                if (gen != sessionGen) return // superseded/stopped
+                val waited =
+                    android.os.SystemClock.elapsedRealtime() - waitStart
+                if (!EngineSessionGuard.isBusy()) {
+                    ErrLog.log(
+                        appContext, "engine",
+                        "busy-retry-ok waitedMs=$waited"
+                    )
+                    startListeningNow(listener, english)
+                } else if (waited >= BUSY_WAIT_MAX_MS) {
+                    ErrLog.log(
+                        appContext, "engine",
+                        "busy-wait timeout waitedMs=$waited — starting anyway"
+                    )
+                    startListeningNow(listener, english)
+                } else {
+                    mainHandler.postDelayed({ poll() }, 200L)
+                }
+            }
+            mainHandler.postDelayed({ poll() }, 200L)
+            return
+        }
+        startListeningNow(listener, english)
+    }
+
+    private fun startListeningNow(
+        listener: SpeechEngine.Listener, english: Boolean
+    ) {
         // v0.9.28 LANGUAGE LOCK (Armin's order): voice typing
         // is always and only Persian, independent of the manual
         // keyboard layout. Manual English typing (EN layout +
@@ -1754,6 +1914,8 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
     }
 
     override fun stopListening() {
+        // v0.9.38: a stop also cancels any busy-queued start.
+        sessionGen++
         active?.stopListening()
     }
 
@@ -1785,6 +1947,9 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
         // it (recreated mid-pass) and the correction was lost.
         // Defer to onHybridProcessingChanged(false) instead —
         // a few seconds of residency, then the normal release.
+        cancelIdleRelease()
+        // v0.9.38: releasing also cancels any busy-queued start.
+        sessionGen++
         if (hybridProcessing) {
             releasePendingGen = sessionGen
             ErrLog.log(
@@ -1820,4 +1985,9 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
     }
 
     override fun release() = releaseEngines()
+
+    private companion object {
+        const val BUSY_WAIT_MAX_MS = 6_000L
+        const val IDLE_RELEASE_MS = 3 * 60_000L
+    }
 }

@@ -465,6 +465,14 @@ class SedaTypeInputMethodService : InputMethodService() {
         voiceDeleteRepeater.stop()
         engine?.release()
         engine = null
+        // v0.9.38: keyboard fully closed — one of the warm
+        // recognizer's eviction triggers (trim/idle are others).
+        runCatching {
+            ir.tipstopnetwork.sedatype.speech.PackTranscribers
+                .closePack(
+                    ir.tipstopnetwork.sedatype.speech.Packs.ID_SHENAVA
+                )
+        }
         super.onDestroy()
     }
 
@@ -501,6 +509,10 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        // v0.9.38: keyboard is back — cancel any idle release
+        // and preload tinyasr + Shenava now, in parallel with
+        // typing, so the first voice pass is warm (loadMs=0).
+        engine?.warmUp()
         bsLogCount = 0 // v0.9.2: ⌫ sampling budget is per input session
         suggestLogCount = 0
         enAutocorrectSkipLogged = false
@@ -606,12 +618,14 @@ class SedaTypeInputMethodService : InputMethodService() {
         lastAppliedPartial = ""
         awaitingFreshBaseline = false
         lastPartial = ""
-        // Memory discipline (v0.5): the session is over — release
-        // the heavy native engines (tinyasr model, sherpa-onnx,
-        // whisper, vosk) so this process stays light while typing
-        // and does not get reaped by the low-memory killer. They are
-        // recreated on demand at the next dictation.
-        runCatching { engine?.releaseEngines() }
+        // v0.9.38: do NOT tear the engines down the moment the
+        // keyboard hides — that forced a full tinyasr + Shenava
+        // reload on every reopen (loadMs up to 4788 in Armin's
+        // log). Schedule an idle release instead (3 min,
+        // cancelled on reopen); memory pressure evicts Shenava
+        // immediately via onTrimMemory below. PSS ~180 MB has
+        // room, and a warm keyboard is the whole point.
+        runCatching { engine?.scheduleIdleRelease() }
         super.onFinishInputView(finishingInput)
     }
 
@@ -1741,7 +1755,20 @@ class SedaTypeInputMethodService : InputMethodService() {
      * no longer changes the dictation language — voice typing
      * is always Persian; only MANUAL typing follows the layout.
      */
+    // v0.9.38: memory pressure evicts the warm Shenava
+    // recognizer immediately (one of its three eviction
+    // triggers); the next pass reloads transparently.
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        runCatching {
+            ir.tipstopnetwork.sedatype.speech.PackTranscribers
+                .onTrimMemory(level)
+        }
+    }
+
     private fun openVoicePanel(en: Boolean = false) {
+        // v0.9.38: preload on panel open (cache hit when warm).
+        engine?.warmUp()
         // A new panel visit = a new dictation session: the ⌫
         // button must only ever reach text dictated from NOW on.
         sessionText.setLength(0)
