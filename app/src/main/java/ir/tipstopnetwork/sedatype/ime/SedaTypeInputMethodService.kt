@@ -76,9 +76,11 @@ import ir.tipstopnetwork.sedatype.speech.SpeechSettings
  * with the mode saved in the app's Settings.
  *
  * v0.8: dictation STREAMS live for tinyasr, sherpa and Vosk packs
- * (partials appear while speaking), and ⌫ supports Gboard-style
- * hold-to-delete: accelerating repeats → word deletes, progressively
- * (never a bulk wipe — the delete-all stage was removed in v0.9.1).
+ * (partials appear while speaking). ⌫ is Gboard-style word delete
+ * (v0.9.32, Armin: «کلمه کلمه پاک کنه وقتی می‌زنم روش، وقتی نگه
+ * می‌دارم تندتر بشه، مثل جی‌بورد»): tap = exactly one word,
+ * hold = word-by-word repeats accelerating 280→65 ms, release
+ * stops at once — never a char stage, never a bulk wipe.
  */
 class SedaTypeInputMethodService : InputMethodService() {
 
@@ -273,25 +275,26 @@ class SedaTypeInputMethodService : InputMethodService() {
         ErrLog.log(this, tag, what)
     }
 
-    // Gboard-style hold-to-delete: tap = 1 char; hold =
-    // accelerating char repeats → word-by-word, for as long as
-    // held. NO delete-all stage (removed in v0.9.1 at the user's
-    // explicit request). One shared controller for the ⌫ keys.
+    // v0.9.32 Gboard-style ⌫ (Armin's explicit order): tap =
+    // exactly ONE word; hold = word-by-word repeats accelerating
+    // 280→65 ms for as long as held; release stops immediately.
+    // NO char stage, NO delete-all stage. One shared controller
+    // for the letter/symbol/emoji ⌫ keys, and a twin for the
+    // voice panel's «⌫ پاک‌کردن» so both surfaces behave alike.
+    // Each repeater is the ONLY delete mechanism on its button
+    // (attachTo removes the click listener), so the old
+    // two-mechanism double-delete («دوتا دوتا پاک می‌کنه») cannot
+    // return.
     private val backspaceRepeater = BackspaceRepeater(
         mainHandler,
-        onDeleteChar = { deleteOneChar("repeater") },
-        onDeleteWord = { deletePrevWord("repeater") },
+        onDeleteWord = { first -> deletePrevWord("repeater", first) },
         log = { bsLog("⌫", "⌫ $it") }
     )
-
-    // v0.9.12: the voice panel's word-delete control no longer has
-    // a repeater at all — it is strictly TAP-ONLY (one tap = exactly
-    // one session word, wired as a plain click listener in
-    // buildVoicePanel). Even the gentle 450/250 ms repeat could eat
-    // a second word on a slightly long press while recording, and
-    // having a touch repeater AND a click listener on the same
-    // button was exactly the two-mechanism setup the user felt as
-    // «دوتا دوتا پاک می‌کنه».
+    private val voiceDeleteRepeater = BackspaceRepeater(
+        mainHandler,
+        onDeleteWord = { deleteSessionWord() },
+        log = { bsLog("voice-del", "voice-del $it") }
+    )
 
     // The view most recently handed to setInputView (v0.7). Tracked
     // so onStartInputView can skip a redundant re-attach when the
@@ -446,6 +449,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         dismissKeyPopup()
         updateKeepScreenOn(false)
         backspaceRepeater.stop()
+        voiceDeleteRepeater.stop()
         engine?.release()
         engine = null
         super.onDestroy()
@@ -571,6 +575,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         dismissKeyPopup()
         updateKeepScreenOn(false)
         backspaceRepeater.stop()
+        voiceDeleteRepeater.stop()
         if (voiceListening) engine?.stopListening()
         voiceListening = false
         stopRequested = false
@@ -1642,16 +1647,19 @@ class SedaTypeInputMethodService : InputMethodService() {
         }
 
         // The bottom row (v0.9.12): TWO compact pills, centred —
-        // NOT full-bleed, NOT stretched. «⌫ پاک‌کردن» is strictly
-        // TAP-ONLY now: one tap = exactly one session word (the
-        // 0.9.11 build stacked a hold-repeater AND a click listener
-        // on this button). Next to it, the blue «↵» pill the user
+        // NOT full-bleed, NOT stretched. «⌫ پاک‌کردن» uses the
+        // same Gboard rhythm as the letter ⌫ (v0.9.32): tap =
+        // exactly one session word, hold = accelerating
+        // word-by-word — via [voiceDeleteRepeater] as its ONLY
+        // mechanism (no click listener stacked on top, the
+        // 0.9.11 double-delete setup). Next to it, the blue «↵»
+        // pill the user
         // asked for («موقع ارسالم پردازش انجام نمیشه» — the voice
         // panel had no send key at all): it runs the SAME
         // enter-finalize path as every other panel's Enter, so the
         // Shenava-processed final text is what gets sent.
         val del = actionKey("⌫ پاک‌کردن", special = true) {}
-        del.setOnClickListener { deleteSessionWord() }
+        voiceDeleteRepeater.attachTo(del)
         ErrLog.log(this, "voice-del", "voice-del armed")
         del.setPadding(dp(20), 0, dp(20), 0)
         val bottomRow = LinearLayout(this).apply {
@@ -2235,7 +2243,36 @@ class SedaTypeInputMethodService : InputMethodService() {
             sessionText.delete(sessionLen - n, sessionLen)
         }
         bsLog("voice-del", "voice-del committed -$n")
+        // v0.9.32: a manual delete is a dictation boundary even
+        // for already-committed session text — bump the epoch so
+        // no pending Shenava replacement can resurrect the word,
+        // and restart the segment (coalesced while a fresh
+        // baseline is already awaited, so hold-repeats don't
+        // thrash the engine).
+        if (voiceListening) markManualDeleteBoundary()
         if (sessionText.isEmpty()) voiceStatus?.text = "پاک شد — دوباره بگو"
+    }
+
+    /**
+     * v0.9.32: manual word-delete boundary for committed text.
+     * The deleted word must never come back: the edit epoch
+     * invalidates any pending hybrid replacement, stale partials
+     * are dropped until the engine's fresh-baseline empty
+     * partial, and the segment restarts so new speech appends
+     * after what remains. Coalesced: while already awaiting a
+     * fresh baseline, hold-repeats only delete, they do not
+     * restart the engine again.
+     */
+    private fun markManualDeleteBoundary() {
+        editEpoch++
+        if (awaitingFreshBaseline) return
+        awaitingFreshBaseline = true
+        lastPartial = ""
+        lastAppliedPartial = ""
+        rebaselining = true
+        engine?.restartSegment()
+        rebaselining = false
+        ErrLog.log(this, "ime", "manual-delete boundary: epoch=$editEpoch")
     }
 
     /**
@@ -2322,19 +2359,13 @@ class SedaTypeInputMethodService : InputMethodService() {
     }
 
     /**
-     * Length of the trailing "word unit" of [s]: trailing spaces
-     * plus the word before them — the same boundary rule as
-     * [deletePrevWord] (letters/digits plus ZWNJ, which joins
-     * Persian word parts). A lone trailing punctuation char is a
-     * unit of one. Never more than one word.
+     * Length of the trailing "word unit" of [s] — the shared
+     * [WordDeletion] boundary rule (v0.9.32): one word plus its
+     * trailing spaces and attached punctuation; ZWNJ joins
+     * Persian word parts. Never more than one word.
      */
-    private fun trailingWordLength(s: String): Int {
-        var i = s.length
-        while (i > 0 && s[i - 1].isWhitespace()) i--
-        while (i > 0 && (s[i - 1].isLetterOrDigit() || s[i - 1] == '\u200C')) i--
-        val count = s.length - i
-        return if (count == 0 && s.isNotEmpty()) 1 else count
-    }
+    private fun trailingWordLength(s: String): Int =
+        WordDeletion.lengthBefore(s)
 
     private fun openApp() {
         runCatching {
@@ -2417,7 +2448,8 @@ class SedaTypeInputMethodService : InputMethodService() {
         }
     }
 
-    private fun sendBackspace() = deleteOneChar("click")
+    /** Fallback keyboard ⌫: same one-word tap as everywhere. */
+    private fun sendBackspace() = deletePrevWord("click", first = true)
 
     /**
      * v0.9.12 dedupe guard: a delete arriving <40 ms after the
@@ -2443,71 +2475,77 @@ class SedaTypeInputMethodService : InputMethodService() {
         return true
     }
 
-    private fun deleteOneChar(path: String) {
-        if (!bkspGuard(path)) return
-        // v0.9.22: backspace IMMEDIATELY after an autocorrect
-        // restores the originally typed word (Samsung/Gboard
-        // behaviour) and that word is not corrected again this
-        // session. Verified against the editor text, so a stale
-        // mark can never eat unrelated text.
-        val mark = lastAutocorrect
-        if (mark != null) {
-            lastAutocorrect = null
-            val reverted = runCatching {
-                val ic = currentInputConnection ?: return@runCatching false
-                val tail = mark.corrected + mark.trigger
-                val before = ic.getTextBeforeCursor(tail.length, 0)?.toString()
-                if (before != tail) return@runCatching false
-                ic.deleteSurroundingText(tail.length, 0)
-                ic.commitText(mark.original, 1)
-                true
-            }.getOrDefault(false)
-            if (reverted) {
-                sessionNoCorrect.add(mark.original)
-                ErrLog.log(
-                    this, "autocorrect",
-                    "autocorrect revert: ${mark.corrected}→${mark.original}"
-                )
-                updateSuggestions()
-                return
-            }
-        }
-        runCatching {
-            val ic = currentInputConnection ?: return
-            val selected = ic.getSelectedText(0)
-            if (selected.isNullOrEmpty()) {
-                ic.deleteSurroundingText(1, 0)
-            } else {
-                ic.commitText("", 1)
-            }
-        }
-        updateSuggestions()
-    }
-
     /**
-     * Word-stage delete (v0.8): remove the word before the cursor,
-     * together with any whitespace between it and the cursor. Word
-     * characters are letters/digits plus ZWNJ, which JOINS word
-     * parts in Persian (می‌رود is one word). A lone punctuation
-     * char deletes as a single char.
+     * v0.9.32 ⌫ (Armin: «کلمه کلمه پاک کنه وقتی می‌زنم روش،
+     * وقتی نگه می‌دارم تندتر بشه، مثل جی‌بورد»): EVERY call —
+     * tap or hold tick — removes exactly ONE word via the shared
+     * [WordDeletion] boundary rule (attached punctuation goes
+     * with its word; ZWNJ joins Persian parts; mid-word deletes
+     * back to that word's start only). Never one char, never
+     * the whole text. A selection deletes as itself.
+     *
+     * The first tap right after a typing autocorrect still
+     * reverts that correction instead (v0.9.22 Gboard behaviour,
+     * verified against the editor text so a stale mark can
+     * never eat unrelated text) and the word joins
+     * [sessionNoCorrect]; the next tap deletes it as a word.
+     * Hold ticks never revert — they only delete words.
      */
-    private fun deletePrevWord(path: String) {
+    private fun deletePrevWord(path: String, first: Boolean) {
         if (!bkspGuard(path)) return
+        if (first) {
+            val mark = lastAutocorrect
+            if (mark != null) {
+                lastAutocorrect = null
+                val reverted = runCatching {
+                    val ic = currentInputConnection ?: return@runCatching false
+                    val tail = mark.corrected + mark.trigger
+                    val before = ic.getTextBeforeCursor(tail.length, 0)?.toString()
+                    if (before != tail) return@runCatching false
+                    ic.deleteSurroundingText(tail.length, 0)
+                    ic.commitText(mark.original, 1)
+                    true
+                }.getOrDefault(false)
+                if (reverted) {
+                    sessionNoCorrect.add(mark.original)
+                    ErrLog.log(
+                        this, "autocorrect",
+                        "autocorrect revert: ${mark.corrected}→${mark.original}"
+                    )
+                    updateSuggestions()
+                    return
+                }
+            }
+        }
+        var deleted = 0
         runCatching {
             val ic = currentInputConnection ?: return
             val selected = ic.getSelectedText(0)
             if (!selected.isNullOrEmpty()) {
                 ic.commitText("", 1)
-                return
+                deleted = selected.length
+                return@runCatching
             }
-            val before = ic.getTextBeforeCursor(256, 0)?.toString().orEmpty()
-            if (before.isEmpty()) return
-            var i = before.length
-            while (i > 0 && before[i - 1].isWhitespace()) i--
-            while (i > 0 && (before[i - 1].isLetterOrDigit() || before[i - 1] == '\u200C')) i--
-            var count = before.length - i
-            if (count == 0) count = 1
-            ic.deleteSurroundingText(count, 0)
+            val before = ic.getTextBeforeCursor(4096, 0)?.toString().orEmpty()
+            if (before.isEmpty()) return@runCatching
+            // Mid-word cursor: a word char (or ZWNJ) right after
+            // the cursor means only the partial word before it
+            // goes — the separator before that word stays.
+            val after = ic.getTextAfterCursor(1, 0)?.toString().orEmpty()
+            val midWord = after.isNotEmpty() &&
+                (after[0].isLetterOrDigit() || after[0] == '\u200C')
+            val count = WordDeletion.lengthBefore(before, midWord)
+            if (count > 0) {
+                ic.deleteSurroundingText(count, 0)
+                deleted = count
+            }
+        }
+        if (deleted > 0) {
+            bsLog("⌫", "wordDel -$deleted first=${if (first) 1 else 0}")
+            // Manual delete = new dictation boundary: deleted
+            // text must not resurrect via a pending replacement
+            // or a stale partial.
+            if (voiceListening) markManualDeleteBoundary()
         }
         lastAutocorrect = null
         updateSuggestions()
