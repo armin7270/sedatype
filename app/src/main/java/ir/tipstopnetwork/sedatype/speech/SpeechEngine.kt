@@ -277,7 +277,26 @@ interface SpeechEngine {
  */
 object EngineSessionGuard {
     private val busy = AtomicBoolean(false)
-    fun tryAcquire(): Boolean = busy.compareAndSet(false, true)
+    @Volatile private var acquiredAtMs = 0L
+    fun tryAcquire(): Boolean {
+        if (busy.compareAndSet(false, true)) {
+            acquiredAtMs = android.os.SystemClock.elapsedRealtime()
+            return true
+        }
+        // v0.9.29 self-heal: a guard held for over 30 s with a
+        // NEW start request means the old session is wedged
+        // (Armin's 07:52/07:55 log: «موتور دیگری در حال استفاده
+        // است» repeated, dictation never started). A healthy
+        // session frees the guard in its finally; the surface
+        // stops the old session before starting a new one, so
+        // stealing a stale guard cannot hurt live dictation.
+        val heldMs = android.os.SystemClock.elapsedRealtime() - acquiredAtMs
+        if (heldMs > 30_000L) {
+            acquiredAtMs = android.os.SystemClock.elapsedRealtime()
+            return true
+        }
+        return false
+    }
     fun release() { busy.set(false) }
     const val BUSY_MESSAGE = "موتور دیگری در حال استفاده است — چند ثانیه صبر کنید"
 }
@@ -335,7 +354,7 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
     // give Shenava the accurate decode on whisper segments.
     @Volatile var whisperActive = false
         private set
-    @Volatile private var whisperSetting = WhisperSetting.AUTO
+    @Volatile private var whisperSetting = WhisperSetting.OFF
 
     /**
      * v0.9.7 hybrid tap: when set, every captured chunk (a COPY —
@@ -397,20 +416,24 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
     }
 
     /**
-     * Open a native session. v0.9.28 LANGUAGE LOCK: langs="fa"
-     * ONLY — the bilingual "fa,en" session switched to English
-     * mid-sentence (Armin's screenshot: «…فقط خودت Maybe not.
-     * now»); dictation is always Persian now, whatever the
-     * manual layout is. Bonus: the accurate re-decode runs once
-     * per allowed language, so fa-only also halves that cost.
-     * Whisper sessions get a wider beam and no low_cpu shortcut
-     * (accuracy over speed, slight slowness accepted).
+     * Open a native session. v0.9.29 HOTFIX: back to the
+     * proven 0.9.26 bilingual session langs="fa,en" primary
+     * "fa". The 0.9.28 fa-ONLY session returned NO events at
+     * all on Armin's device (07:57:05 log: segments=0,
+     * avgRmsDb=-34, «صدایی تشخیص داده نشد» while speaking) —
+     * dictation was dead. The language lock now lives where
+     * it cannot kill decoding: the LangLock filter strips
+     * every Latin token from partials AND finals before text
+     * reaches the editor, so English output is still
+     * forbidden in dictation. Whisper sessions (opt-in,
+     * default OFF since 0.9.29) get a wider beam and no
+     * low_cpu shortcut.
      */
     private fun newNativeSession(): Long {
         val whisper = whisperActive || whisperSetting == WhisperSetting.ON
         return TinyAsrNative.nativeSessionNew(
             modelPtr,
-            "fa",
+            "fa,en",
             "fa",
             if (whisper) maxOf(deviceProfile.beam, 4) else deviceProfile.beam,
             if (deviceProfile.lowCpu && !whisper) 1 else 0
@@ -809,7 +832,7 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
                 if (ptr == 0L) return@runCatching null
                 try {
                     val sp = TinyAsrNative.nativeSessionNew(
-                        ptr, "fa", "fa",
+                        ptr, "fa,en", "fa",
                         deviceProfile.beam, if (deviceProfile.lowCpu) 1 else 0
                     )
                     if (sp == 0L) return@runCatching null

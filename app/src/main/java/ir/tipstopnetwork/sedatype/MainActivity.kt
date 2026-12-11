@@ -440,15 +440,15 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(8) })
-        // v0.9.28 «حالت نجوا»: quiet-voice dictation. AUTO
-        // (default) detects soft speech and listens harder;
-        // tapping cycles خودکار → روشن → خاموش. Dictation is
-        // always Persian (language lock), whatever the layout.
-        whisperToggle = pillButton("حالت نجوا: خودکار") {
+        // v0.9.29 «حالت نجوا»: simple, clearly visible on/off
+        // switch (Armin's explicit ask). Default OFF so normal
+        // dictation is exactly the healthy 0.9.26 path; ON
+        // forces the sensitive quiet-voice listening. Dictation
+        // is always Persian (language lock), whatever the layout.
+        whisperToggle = pillButton("حالت نجوا: خاموش") {
             val next = when (KbSettings.getWhisperSetting(this@MainActivity)) {
-                WhisperSetting.AUTO -> WhisperSetting.ON
                 WhisperSetting.ON -> WhisperSetting.OFF
-                WhisperSetting.OFF -> WhisperSetting.AUTO
+                else -> WhisperSetting.ON
             }
             KbSettings.setWhisperSetting(this@MainActivity, next)
             refreshThemeUi()
@@ -458,7 +458,7 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(8) })
         kbCard.addView(TextView(this).apply {
-            text = "حالت نجوا برای وقتی آروم حرف می‌زنید (مثلاً شب): صدا تقویت می‌شود و کیبورد دقیق‌تر گوش می‌دهد تا کلمه‌ای جا نیفتد. تایپ صوتی همیشه فارسی است."
+            text = "حالت نجوا برای وقتی آروم حرف می‌زنید (مثلاً شب): روشنش کنید تا صدا تقویت شود و کیبورد دقیق‌تر گوش بدهد و کلمه‌ای جا نیفتد. پیش‌فرض خاموش است تا دیکته عادی مثل قبل سالم کار کند. تایپ صوتی همیشه فارسی است."
             textSize = 12f
             setTextColor(TXT_SUB)
             setPadding(0, dp(6), 0, dp(2))
@@ -744,7 +744,7 @@ class MainActivity : Activity() {
         })
 
         root.addView(TextView(this).apply {
-            text = "صدای من — نسخه ۰٫۹٫۲۸ — «حالت نجوا» آمد: وقتی آروم حرف می‌زنید (مثلاً شب) کیبورد خودش متوجه می‌شود، صدا را تقویت می‌کند و دقیق‌تر گوش می‌دهد تا کلمه‌ای جا نیفتد. " +
+            text = "صدای من — نسخه ۰٫۹٫۲۹ — هات‌فیکس: دیکته و جای پنل صدا/نمادها به حالت سالم برگشت؛ «حالت نجوا» حالا یک سوییچ روشن/خاموش ساده در تنظیمات است و پیش‌فرض خاموش است. " +
                 "اعداد هم تابع زبان‌اند: فارسی ۱۲۳ و انگلیسی 123. " +
                 "دیکته و موتور نیم‌فاصله عصبی سر جایشان است و صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
@@ -1190,7 +1190,7 @@ class MainActivity : Activity() {
             val whisper = KbSettings.getWhisperSetting(this)
             whisperToggle.text = "حالت نجوا: ${whisper.labelFa}"
             whisperToggle.background =
-                if (whisper != WhisperSetting.OFF) primaryGradient()
+                if (whisper == WhisperSetting.ON) primaryGradient()
                 else glassPill()
         }
         val currentSize = KbSettings.getSize(this)

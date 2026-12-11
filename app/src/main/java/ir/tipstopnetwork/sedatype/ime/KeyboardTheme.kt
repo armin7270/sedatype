@@ -63,7 +63,15 @@ enum class WhisperSetting(val id: String, val labelFa: String) {
 
     companion object {
         fun fromId(id: String?): WhisperSetting =
-            entries.firstOrNull { it.id == id } ?: AUTO
+            // v0.9.29: default OFF. The 0.9.28 AUTO default is
+            // retired after the dictation regression — normal
+            // dictation must be healthy with whisper off, and
+            // Armin turns it on explicitly in Settings. A
+            // stored "auto" (the old default) reads as OFF.
+            when (id) {
+                ON.id -> ON
+                else -> OFF
+            }
     }
 }
 
@@ -142,11 +150,11 @@ object KbSettings {
             .edit().putBoolean(KEY_SPEECH_CORRECT, enabled).apply()
     }
 
-    /** Whisper (quiet-voice) mode setting (v0.9.28); default AUTO. */
+    /** Whisper (quiet-voice) mode (v0.9.28); default OFF (v0.9.29). */
     fun getWhisperSetting(context: Context): WhisperSetting =
         WhisperSetting.fromId(
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getString(KEY_WHISPER, WhisperSetting.AUTO.id)
+                .getString(KEY_WHISPER, WhisperSetting.OFF.id)
         )
 
     fun setWhisperSetting(context: Context, setting: WhisperSetting) {

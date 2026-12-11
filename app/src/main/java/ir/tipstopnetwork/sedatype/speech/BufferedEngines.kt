@@ -35,7 +35,7 @@ class AudioBufferRecorder {
     /** Blocking record loop; returns the captured samples. */
     @SuppressLint("MissingPermission") // caller checks RECORD_AUDIO first
     fun record(
-        whisperSetting: WhisperSetting = WhisperSetting.AUTO,
+        whisperSetting: WhisperSetting = WhisperSetting.OFF,
         onWhisperActivated: () -> Unit = {}
     ): FloatArray {
         val sampleRate = 16000

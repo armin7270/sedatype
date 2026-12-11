@@ -295,16 +295,20 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     private fun showView(v: View) {
         shownView = v
-        // v0.9.27: geometry BEFORE attach. The old order
-        // (setInputView, then fix gravity) let the new panel
-        // spend its first frame top-anchored in the expanded
-        // input area and then jump to the bottom — part of the
-        // «گیج می‌زنه» flicker on every panel/language switch,
-        // and the source of coords rootTop=0 readings taken
-        // while the root was still unpositioned/detached.
+        // v0.9.29 HOTFIX — order restored to the healthy
+        // 0.9.26 sequence. v0.9.27 applied geometry BEFORE
+        // setInputView, but the framework REPLACES the view's
+        // LayoutParams inside setInputView (MATCH_PARENT x
+        // WRAP_CONTENT, gravity unspecified), throwing away
+        // the explicit panel height + Gravity.BOTTOM — so the
+        // voice/symbols panels stuck to the TOP of the
+        // full-height input area with a huge empty space
+        // below (Armin's 07:56/07:57 screenshots). Geometry
+        // must be (re)applied AFTER attach, on the params the
+        // framework installed.
+        setInputView(v)
         updateSoftInputWindowLayoutParameters()
         applyRootGeometry(v)
-        setInputView(v)
         val isVoice = v === voicePanelView
         // Belt & braces (v0.9.1): the view-level flag too — it is
         // only honoured while this exact view is on screen.
