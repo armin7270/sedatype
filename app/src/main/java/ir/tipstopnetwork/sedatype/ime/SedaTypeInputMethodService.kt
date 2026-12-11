@@ -1042,7 +1042,7 @@ class SedaTypeInputMethodService : InputMethodService() {
             includeFontPadding = false
             minHeight = 0; minimumHeight = 0; minWidth = 0; minimumWidth = 0
             stateListAnimator = null
-            elevation = dp(1).toFloat()
+            elevation = 0f // v0.9.26 flat Gboard keys: no cast shadow
             background = accentFace(oval = true)
             setOnClickListener { v ->
                 keyHaptic(v)
@@ -2579,7 +2579,7 @@ class SedaTypeInputMethodService : InputMethodService() {
                     "rowsDp=$rowHeightsDp size=${KbSettings.getSize(this).id} " +
                     "bottomRowTop=$brTop bottomRowBottom=$brBottom " +
                     "screenH=$lastDisplayHPx frameBottom=${rect.bottom} " +
-                    "skin=tipstop24 layout=gboard25 theme=${appliedTheme?.id}"
+                    "skin=gboardflat26 layout=gboard25 theme=${appliedTheme?.id}"
             )
         }
     }
@@ -2705,91 +2705,73 @@ class SedaTypeInputMethodService : InputMethodService() {
      * near-white blue-tinted gradient, whisper of halo.
      */
     private fun boardBackground(alt: Boolean = false): LayerDrawable {
+        // v0.9.26: flat board, Gboard-style. The radial halo arc
+        // over the top of the board is gone; only a near-flat
+        // vertical tint remains (light: very light grey).
         val base = GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
             intArrayOf(palette.bgTop, if (alt) palette.altBackground else palette.bgBottom)
         )
-        val halo = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            gradientType = GradientDrawable.RADIAL_GRADIENT
-            gradientRadius = dp(230).toFloat()
-            setGradientCenter(0.5f, 0f)
-            colors = intArrayOf(palette.boardGlow, Color.TRANSPARENT)
-        }
-        return LayerDrawable(arrayOf(base, halo))
+        return LayerDrawable(arrayOf(base))
     }
 
     /** Round glass chip behind the top-bar mic / gear icons. */
     private fun glassChip(): InsetDrawable {
+        // v0.9.26: flat chip — solid face, hairline edge only.
         val chip = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
-            orientation = GradientDrawable.Orientation.TOP_BOTTOM
-            colors = intArrayOf(
-                blend(palette.key, Color.WHITE, 0.18f),
-                palette.key
-            )
-            setStroke(dp(1), palette.stroke)
+            setColor(palette.key)
+            setStroke(1, withAlpha(palette.stroke, 36))
         }
         return InsetDrawable(chip, dp(3), dp(3), dp(3), dp(3))
     }
 
     /** Glass pill behind a suggestion slot; centre = accent-tinted. */
     private fun suggestionPill(centre: Boolean): InsetDrawable {
+        // v0.9.26: flat pill — solid tint, hairline edge.
         val pill = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(999).toFloat()
-            orientation = GradientDrawable.Orientation.LEFT_RIGHT
-            colors = if (centre) intArrayOf(
-                withAlpha(palette.accent, 46), withAlpha(palette.accentEnd, 34)
-            ) else intArrayOf(
-                blend(palette.key, Color.WHITE, 0.10f), palette.key
-            )
-            setStroke(dp(1), if (centre) withAlpha(palette.accent, 130) else palette.stroke)
+            setColor(if (centre) withAlpha(palette.accent, 30) else palette.key)
+            setStroke(1, if (centre) withAlpha(palette.accent, 70) else withAlpha(palette.stroke, 36))
         }
         return InsetDrawable(pill, dp(3), dp(4), dp(3), dp(4))
     }
 
     /**
-     * v0.9.22 raised KEYCAP, v0.9.24 TipsTopNetwork skin: a
-     * brand-blue glow rim around a glass face with a darker
-     * side-wall and soft shadow — the VPN app's glowing rounded
-     * buttons, at keyboard scale. Built ONCE per panel (panels
-     * are cached), so typing render cost is unchanged; the
-     * touch area stays the full cell (depth lives inside the
-     * 2dp visual inset, see [insetFace]). Pressed: glow
-     * brightens, face sits lower — the tap stays unmistakable.
+     * v0.9.26 FLAT key (user: «خیلی برآمده‌است، شبیه جی‌بورد
+     * کن»): the raised keycap is gone — no glow rim, no darker
+     * side-wall, no glass sheen. What remains is Gboard's own
+     * recipe: an almost-flat solid face with a 1dp soft shadow
+     * peeking out at the bottom edge. Built ONCE per panel
+     * (panels are cached), touch area stays the full cell
+     * (visual gap lives in the 2dp inset, see [insetFace]).
+     * Pressed: face sits 1dp lower and the shadow fades, on
+     * top of the colour shift — the tap stays unmistakable.
+     * [glowColor] is kept in the signature for callers but no
+     * longer drawn.
      */
     private fun keycap(
         base: GradientDrawable, color: Int, pressed: Boolean,
         cornerDp: Int, glowColor: Int = palette.glow
     ): LayerDrawable {
         val dark = luminance(color) <= 0.55
-        val glow = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(cornerDp + 2).toFloat()
-            setColor(
-                if (pressed) withAlpha(glowColor, (Color.alpha(glowColor) * 2).coerceAtMost(190))
-                else glowColor
-            )
-        }
         val shadow = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(cornerDp).toFloat()
-            setColor(Color.argb(if (dark) 120 else 46, 4, 18, 38))
+            setColor(Color.argb(
+                when {
+                    pressed -> if (dark) 18 else 8
+                    dark -> 40
+                    else -> 20
+                }, 15, 23, 42
+            ))
         }
-        val wall = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(cornerDp).toFloat()
-            setColor(scaled(color, if (dark) 0.55f else 0.84f))
-        }
-        val layers = LayerDrawable(arrayOf(glow, shadow, wall, base))
-        // Glow rims the whole key; shadow peeks at the bottom;
-        // face sits on the wall, leaving a 3dp side-wall rim
-        // (1dp when pressed down).
-        layers.setLayerInset(0, 0, 0, 0, 0)
-        layers.setLayerInset(1, dp(1), dp(4), dp(1), 0)
-        layers.setLayerInset(2, dp(1), dp(2), dp(1), 0)
-        layers.setLayerInset(3, dp(1), 0, dp(1), dp(if (pressed) 1 else 3))
+        val layers = LayerDrawable(arrayOf(shadow, base))
+        // Shadow peeks 1dp below the face; pressed, the face
+        // drops onto it.
+        layers.setLayerInset(0, dp(1), dp(1), dp(1), 0)
+        layers.setLayerInset(1, 0, 0, 0, if (pressed) 0 else dp(1))
         return layers
     }
 
@@ -2797,19 +2779,20 @@ class SedaTypeInputMethodService : InputMethodService() {
         val dark = luminance(color) <= 0.55
         val face = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            // v0.9.24: rounder, VPN-app-style corners (was 8dp).
-            cornerRadius = dp(13).toFloat()
+            // v0.9.26: Gboard corner radius (was a pillowy 13dp).
+            cornerRadius = dp(8).toFloat()
             orientation = GradientDrawable.Orientation.TOP_BOTTOM
-            // Glass: bright top sheen -> body -> deeper base.
+            // Near-flat: a whisper of top light, no glass sheen.
             colors = intArrayOf(
-                blend(color, Color.WHITE, if (dark) 0.20f else 0.45f),
+                blend(color, Color.WHITE, if (dark) 0.05f else 0.0f),
                 color,
-                scaled(color, if (dark) 0.88f else 0.96f)
+                scaled(color, if (dark) 0.98f else 0.995f)
             )
-            // Luminous brand edge.
-            setStroke(dp(1), palette.stroke)
+            // Hairline edge only (1px, faint) — Gboard keys have
+            // no visible blue border.
+            setStroke(1, withAlpha(palette.stroke, 30))
         }
-        return keycap(face, color, pressed, cornerDp = 13)
+        return keycap(face, color, pressed, cornerDp = 8)
     }
 
     private fun shifted(color: Int): Int {
@@ -2845,34 +2828,26 @@ class SedaTypeInputMethodService : InputMethodService() {
     private fun micDisc(active: Boolean): StateListDrawable {
         val ringColor = if (active) Color.parseColor("#22C55E") else palette.accent
         fun disc(pressed: Boolean): LayerDrawable {
-            val halo = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(withAlpha(ringColor, if (pressed) 120 else 64))
-            }
+            // v0.9.26: flat disc — no halo, hairline ring, solid
+            // core. Idle brand blue; recording green.
             val ring = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.TRANSPARENT)
-                setStroke(dp(2), withAlpha(ringColor, 200))
+                setStroke(1, withAlpha(ringColor, if (pressed) 140 else 90))
             }
             val core = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                orientation = GradientDrawable.Orientation.TL_BR
                 val base = if (luminance(palette.background) > 0.55) {
-                    // Light: white-blue glass disc like the app.
-                    intArrayOf(Color.parseColor("#FFFFFF"), Color.parseColor("#DCEBF8"))
+                    Color.parseColor("#FFFFFF")
                 } else {
-                    // Dark: blue-grey glass disc like the app.
-                    intArrayOf(Color.parseColor("#42557C"), Color.parseColor("#2A3854"))
+                    Color.parseColor("#2A3854")
                 }
-                colors = if (active) intArrayOf(
-                    blend(base[0], ringColor, 0.18f), blend(base[1], ringColor, 0.28f)
-                ) else base
-                setStroke(dp(1), withAlpha(ringColor, 150))
+                setColor(if (active) blend(base, ringColor, 0.16f) else base)
+                setStroke(1, withAlpha(ringColor, 60))
             }
-            val layers = LayerDrawable(arrayOf(halo, ring, core))
-            layers.setLayerInset(0, 0, 0, 0, 0)
-            layers.setLayerInset(1, dp(3), dp(3), dp(3), dp(3))
-            layers.setLayerInset(2, dp(6), dp(6), dp(6), dp(6))
+            val layers = LayerDrawable(arrayOf(ring, core))
+            layers.setLayerInset(0, dp(3), dp(3), dp(3), dp(3))
+            layers.setLayerInset(1, dp(6), dp(6), dp(6), dp(6))
             return layers
         }
         return StateListDrawable().apply {
@@ -2889,32 +2864,24 @@ class SedaTypeInputMethodService : InputMethodService() {
      * around its gradient core; touch area is untouched.
      */
     private fun accentFace(oval: Boolean = false, pill: Boolean = false): StateListDrawable {
+        // v0.9.26: flat brand-blue face (Gboard's solid blue
+        // Enter circle) — no gradient sheen, no glow, no white
+        // rim. Brand colour stays; pressed state darkens.
         fun face(shift: Boolean): GradientDrawable = GradientDrawable().apply {
             shape = if (oval) GradientDrawable.OVAL else GradientDrawable.RECTANGLE
-            if (!oval) cornerRadius = (if (pill) dp(999) else dp(14)).toFloat()
-            orientation = GradientDrawable.Orientation.TL_BR
-            colors = intArrayOf(
-                if (shift) shifted(palette.accent) else palette.accent,
-                if (shift) shifted(palette.accentEnd) else palette.accentEnd
-            )
-            setStroke(dp(1), withAlpha(Color.WHITE, 90))
+            if (!oval) cornerRadius = (if (pill) dp(999) else dp(8)).toFloat()
+            setColor(if (shift) shifted(palette.accent) else palette.accent)
         }
-        val glow = withAlpha(palette.accent, 80)
         if (oval) {
             fun micFace(pressed: Boolean): LayerDrawable {
-                val halo = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(withAlpha(palette.accent, if (pressed) 150 else 80))
-                }
                 val ring = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
                     setColor(Color.TRANSPARENT)
-                    setStroke(dp(1), withAlpha(palette.accentEnd, 170))
+                    setStroke(1, withAlpha(palette.accent, if (pressed) 110 else 60))
                 }
-                val layers = LayerDrawable(arrayOf(halo, ring, face(pressed)))
-                layers.setLayerInset(0, 0, 0, 0, 0)
-                layers.setLayerInset(1, dp(4), dp(4), dp(4), dp(4))
-                layers.setLayerInset(2, dp(7), dp(7), dp(7), dp(7))
+                val layers = LayerDrawable(arrayOf(ring, face(pressed)))
+                layers.setLayerInset(0, dp(4), dp(4), dp(4), dp(4))
+                layers.setLayerInset(1, dp(7), dp(7), dp(7), dp(7))
                 return layers
             }
             return StateListDrawable().apply {
@@ -2925,11 +2892,11 @@ class SedaTypeInputMethodService : InputMethodService() {
         return StateListDrawable().apply {
             addState(
                 intArrayOf(android.R.attr.state_pressed),
-                insetFace(keycap(face(true), shifted(palette.accent), true, if (pill) 999 else 14, glow))
+                insetFace(keycap(face(true), shifted(palette.accent), true, if (pill) 999 else 8))
             )
             addState(
                 intArrayOf(),
-                insetFace(keycap(face(false), palette.accent, false, if (pill) 999 else 14, glow))
+                insetFace(keycap(face(false), palette.accent, false, if (pill) 999 else 8))
             )
         }
     }
@@ -2961,12 +2928,9 @@ class SedaTypeInputMethodService : InputMethodService() {
             label.setTextColor(palette.onSurface)
             label.background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(14).toFloat()
-                orientation = GradientDrawable.Orientation.TOP_BOTTOM
-                colors = intArrayOf(
-                    blend(palette.key, Color.WHITE, 0.22f), palette.key
-                )
-                setStroke(dp(1), palette.stroke)
+                cornerRadius = dp(10).toFloat()
+                setColor(palette.key)
+                setStroke(1, withAlpha(palette.stroke, 36))
             }
             val w = maxOf(anchor.width, dp(40))
             val h = maxOf(anchor.height, dp(44))
@@ -3042,7 +3006,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         stateListAnimator = null // no elevation animation — instant taps
         // Subtle static shadow only (Gboard keys have no borders);
         // toolbar icons (flat) get none.
-        elevation = if (flat) 0f else dp(1).toFloat()
+        elevation = 0f // v0.9.26 flat: depth is a 1dp drawn shadow only
         setPadding(dp(2), 0, dp(2), 0)
         setTextColor(
             when {
@@ -3148,18 +3112,18 @@ private data class GboardPalette(
             background = Color.parseColor("#E8ECF3"),
             key = Color.parseColor("#FFFFFFFF"),
             keyBorder = Color.TRANSPARENT,
-            specialKey = Color.parseColor("#D9E1ED"),
+            specialKey = Color.parseColor("#DEE5EE"),
             altBackground = Color.parseColor("#E8ECF3"),
-            altKey = Color.parseColor("#D9E1ED"),
+            altKey = Color.parseColor("#DEE5EE"),
             onSurface = Color.parseColor("#14202E"),
             statusText = Color.parseColor("#43536A"),
             accent = Color.parseColor("#1B7FD4"),
-            stroke = Color.parseColor("#662196F3"),
+            stroke = Color.parseColor("#332196F3"),
             accentEnd = Color.parseColor("#29A8F5"),
-            bgTop = Color.parseColor("#F2F5FA"),
-            bgBottom = Color.parseColor("#E6EBF3"),
-            boardGlow = Color.parseColor("#1F2196F3"),
-            glow = Color.parseColor("#262196F3"),
+            bgTop = Color.parseColor("#EEF1F6"),
+            bgBottom = Color.parseColor("#E9EDF3"),
+            boardGlow = Color.TRANSPARENT,
+            glow = Color.TRANSPARENT,
             accentText = Color.parseColor("#1565C0"),
             hint = Color.parseColor("#8296AE")
         )
@@ -3173,12 +3137,12 @@ private data class GboardPalette(
             onSurface = Color.parseColor("#E8EEF7"),
             statusText = Color.parseColor("#8CA3BF"),
             accent = Color.parseColor("#2196F3"),
-            stroke = Color.parseColor("#662196F3"),
+            stroke = Color.parseColor("#402196F3"),
             accentEnd = Color.parseColor("#00C2F3"),
             bgTop = Color.parseColor("#101B30"),
             bgBottom = Color.parseColor("#0B1220"),
-            boardGlow = Color.parseColor("#332196F3"),
-            glow = Color.parseColor("#4D2196F3"),
+            boardGlow = Color.TRANSPARENT,
+            glow = Color.TRANSPARENT,
             accentText = Color.parseColor("#64B5F6"),
             hint = Color.parseColor("#6E87A8")
         )
@@ -3197,12 +3161,12 @@ private data class GboardPalette(
             onSurface = Color.parseColor("#E8EEF7"),
             statusText = Color.parseColor("#8CA3BF"),
             accent = Color.parseColor("#2196F3"),
-            stroke = Color.parseColor("#592196F3"),
+            stroke = Color.parseColor("#382196F3"),
             accentEnd = Color.parseColor("#00C2F3"),
             bgTop = Color.parseColor("#0B1220"),
             bgBottom = Color.parseColor("#000000"),
-            boardGlow = Color.parseColor("#2E2196F3"),
-            glow = Color.parseColor("#3D2196F3"),
+            boardGlow = Color.TRANSPARENT,
+            glow = Color.TRANSPARENT,
             accentText = Color.parseColor("#64B5F6"),
             hint = Color.parseColor("#6E87A8")
         )
@@ -3221,12 +3185,12 @@ private data class GboardPalette(
             onSurface = Color.parseColor("#EAF2FF"),
             statusText = Color.parseColor("#A9C6E8"),
             accent = Color.parseColor("#2196F3"),
-            stroke = Color.parseColor("#662196F3"),
+            stroke = Color.parseColor("#402196F3"),
             accentEnd = Color.parseColor("#00DAF3"),
             bgTop = Color.parseColor("#10254D"),
             bgBottom = Color.parseColor("#0B1220"),
-            boardGlow = Color.parseColor("#382196F3"),
-            glow = Color.parseColor("#592196F3"),
+            boardGlow = Color.TRANSPARENT,
+            glow = Color.TRANSPARENT,
             accentText = Color.parseColor("#7FD4FF"),
             hint = Color.parseColor("#84AEDD")
         )
