@@ -1,6 +1,7 @@
 package ir.tipstopnetwork.sedatype.ime
 
 import android.Manifest
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -30,6 +31,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.PopupWindow
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import ir.tipstopnetwork.sedatype.MainActivity
@@ -292,6 +294,8 @@ class SedaTypeInputMethodService : InputMethodService() {
     // text keyboard is already showing (focus churn on every field
     // change was a needless source of lifecycle pressure).
     private var shownView: View? = null
+    private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
+    private var clipboardPanelView: View? = null
 
     private fun showView(v: View) {
         shownView = v
@@ -408,11 +412,30 @@ class SedaTypeInputMethodService : InputMethodService() {
         // v0.7 forensics: record why the PREVIOUS process died
         // (crash / low-memory / ANR…) and mark this process's birth.
         ExitInfo.recordPreviousExits(this)
+        // v0.9.30: clipboard history — record what the user
+        // copies (text only, on-device only, sensitive clips
+        // skipped; see ClipboardHistory). Android 10+ only lets
+        // the visible/default IME read the clip, so capture
+        // also runs on input start and panel open.
+        runCatching {
+            val cm = getSystemService(ClipboardManager::class.java)
+            clipListener = ClipboardManager.OnPrimaryClipChangedListener {
+                captureClipboard()
+            }
+            cm?.addPrimaryClipChangedListener(clipListener)
+        }
         ErrLog.log(this, "ime", "onCreate")
     }
 
     override fun onDestroy() {
         ErrLog.log(this, "ime", "onDestroy")
+        runCatching {
+            clipListener?.let {
+                getSystemService(ClipboardManager::class.java)
+                    ?.removePrimaryClipChangedListener(it)
+            }
+        }
+        clipListener = null
         stopMicPulse()
         dismissKeyPopup()
         updateKeepScreenOn(false)
@@ -484,6 +507,9 @@ class SedaTypeInputMethodService : InputMethodService() {
             // keyboard is already the shown view — swapping to the
             // identical view on every focus change is pure churn.
             // v0.9.3: the layout is the last-used one (FA/EN).
+            // v0.9.30: pick up whatever was copied while the
+            // keyboard was hidden (history stays current).
+            captureClipboard()
             val tk = layoutPanel()
             if (shownView !== tk) showView(tk)
             // v0.9.13: recompute the height budget against the
@@ -772,6 +798,9 @@ class SedaTypeInputMethodService : InputMethodService() {
         // never disappears.
         val row = fixedRow(rtl = false)
         row.addView(iconKey("🎤") { openVoicePanel(en = english) }, weight = 0.62f)
+        // v0.9.30: clipboard history in the top bar (Armin's
+        // ask) — last 10 copies, tap to paste, Gboard-style.
+        row.addView(iconKey("📋") { openClipboardPanel() }, weight = 0.62f)
         for (slot in 0..2) {
             val b = Button(this).apply {
                 text = ""
@@ -1312,6 +1341,172 @@ class SedaTypeInputMethodService : InputMethodService() {
             List(emojiRows.size) { 1.1f } + listOf(1.10f),
             topPadPx = dp(3), bottomPadPx = 0, marginPx = 0
         )
+        return root
+    }
+
+    // ------------------------------------------------------ clipboard history (v0.9.30)
+
+    /**
+     * Record the current system clip into the history (last 10,
+     * deduped, newest first). Text only; clips marked sensitive
+     * by the system (passwords) are skipped. Never logs text —
+     * the count only. Guarded: clipboard quirks must never
+     * break typing.
+     */
+    private fun captureClipboard() {
+        runCatching {
+            val cm = getSystemService(ClipboardManager::class.java) ?: return
+            val clip = cm.primaryClip ?: return
+            val sensitive = clip.description?.extras
+                ?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true
+            if (sensitive) return
+            if (clip.itemCount == 0) return
+            val text = clip.getItemAt(0)?.coerceToText(this)?.toString()
+            if (!text.isNullOrBlank()) {
+                val count = ClipboardHistory.add(this, text)
+                ErrLog.log(this, "clipboard", "clipboard: captured items=$count")
+            }
+        }
+    }
+
+    private fun openClipboardPanel() {
+        captureClipboard()
+        val items = ClipboardHistory.items(this)
+        ErrLog.log(this, "clipboard", "clipboard: open items=${items.size}")
+        showView(buildClipboardPanel(items))
+    }
+
+    /**
+     * Clipboard panel, rebuilt fresh on every open so the list
+     * is always current. Same healthy geometry as every panel
+     * (explicit height, bottom-anchored via showView): header
+     * row + scrollable item chips. Tap an item = paste it
+     * exactly and return to the keyboard; ✕ (or long-press)
+     * deletes one item; «پاک‌کردن همه» clears the history.
+     */
+    private fun buildClipboardPanel(items: List<String>): View {
+        clipboardPanelView?.let {
+            panelRows.remove(it)
+            panelBottomRows.remove(it)
+        }
+        val root = keyboardRoot()
+        val header = fixedRow(rtl = false)
+        header.addView(actionKey("بازگشت", special = true, textSizeSp = 15f) {
+            showView(layoutPanel())
+        }, weight = 1.0f)
+        header.addView(Button(this).apply {
+            text = "📋 کلیپ‌بورد"
+            textSize = 16f
+            isAllCaps = false
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(palette.onSurface)
+            background = null
+            minHeight = 0; minimumHeight = 0; minWidth = 0; minimumWidth = 0
+            stateListAnimator = null
+            elevation = 0f
+        }, weight = 1.4f)
+        if (items.isNotEmpty()) {
+            header.addView(actionKey("پاک‌کردن همه", special = true, textSizeSp = 15f) {
+                ClipboardHistory.clear(this)
+                ErrLog.log(this, "clipboard", "clipboard: cleared items=0")
+                openClipboardPanel()
+            }, weight = 1.2f)
+        }
+        root.addView(header)
+
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            setPadding(dp(4), dp(2), dp(4), dp(4))
+        }
+        if (items.isEmpty()) {
+            list.addView(TextView(this).apply {
+                text = "هنوز چیزی کپی نکرده‌اید — هر متنی کپی کنید، ۱۰ تای آخرش اینجا می‌ماند."
+                textSize = 14.5f
+                setTextColor(palette.onSurface)
+                gravity = Gravity.CENTER
+                setPadding(dp(12), dp(20), dp(12), dp(12))
+            })
+        }
+        for (item in items) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutDirection = View.LAYOUT_DIRECTION_LTR
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(54)
+                ).apply { bottomMargin = dp(6) }
+            }
+            val chip = Button(this).apply {
+                // One-line preview; the FULL text is pasted.
+                text = item.replace('\n', ' ').trim()
+                textSize = 15f
+                isAllCaps = false
+                setSingleLine(true)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                includeFontPadding = false
+                minHeight = 0; minimumHeight = 0; minWidth = 0; minimumWidth = 0
+                stateListAnimator = null
+                elevation = 0f
+                setPadding(dp(14), 0, dp(14), 0)
+                setTextColor(palette.onSurface)
+                background = keyBackground(palette.key)
+                setOnClickListener { v ->
+                    keyHaptic(v)
+                    commit(item)
+                    showView(layoutPanel())
+                }
+                setOnLongClickListener { v ->
+                    keyHaptic(v)
+                    val count = ClipboardHistory.remove(this@SedaTypeInputMethodService, item)
+                    ErrLog.log(this@SedaTypeInputMethodService, "clipboard",
+                        "clipboard: removed items=$count")
+                    openClipboardPanel()
+                    true
+                }
+            }
+            row.addView(chip, LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f
+            ))
+            val del = Button(this).apply {
+                text = "✕"
+                textSize = 16f
+                isAllCaps = false
+                includeFontPadding = false
+                minHeight = 0; minimumHeight = 0; minWidth = 0; minimumWidth = 0
+                stateListAnimator = null
+                elevation = 0f
+                setPadding(0, 0, 0, 0)
+                setTextColor(palette.onSurface)
+                background = keyBackground(palette.specialKey)
+                setOnClickListener { v ->
+                    keyHaptic(v)
+                    val count = ClipboardHistory.remove(this@SedaTypeInputMethodService, item)
+                    ErrLog.log(this@SedaTypeInputMethodService, "clipboard",
+                        "clipboard: removed items=$count")
+                    openClipboardPanel()
+                }
+            }
+            row.addView(del, LinearLayout.LayoutParams(
+                dp(52), LinearLayout.LayoutParams.MATCH_PARENT
+            ).apply { leftMargin = dp(6) })
+            list.addView(row)
+        }
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0
+            )
+            isVerticalScrollBarEnabled = false
+            addView(list)
+        }
+        root.addView(scroll)
+        registerPanelRows(
+            root, listOf(header, scroll),
+            listOf(0.75f, 4.25f),
+            topPadPx = dp(3), bottomPadPx = 0, marginPx = 0
+        )
+        clipboardPanelView = root
         return root
     }
 
