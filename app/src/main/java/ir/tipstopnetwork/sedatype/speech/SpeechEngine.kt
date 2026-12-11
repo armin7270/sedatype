@@ -3,8 +3,6 @@ package ir.tipstopnetwork.sedatype.speech
 import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.content.Context
-import ir.tipstopnetwork.sedatype.ime.CorrectionLevel
-import ir.tipstopnetwork.sedatype.ime.KbSettings
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
@@ -20,6 +18,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.content.Intent
+import ir.tipstopnetwork.sedatype.ime.CorrectionLevel
 import ir.tipstopnetwork.sedatype.ime.KbSettings
 import ir.tipstopnetwork.sedatype.ime.WhisperSetting
 import org.json.JSONArray
