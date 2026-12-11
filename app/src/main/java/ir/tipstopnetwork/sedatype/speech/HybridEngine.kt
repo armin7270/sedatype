@@ -190,8 +190,9 @@ class HybridShenavaEngine(
                 if (epoch == segEpoch && audio.size >= 1600 && delta.isNotBlank()) {
                     try {
                         val raw = PackTranscribers.transcribe(
-                            appContext, Packs.byId(Packs.ID_SHENAVA), audio
-                        )
+                            appContext, Packs.byId(Packs.ID_SHENAVA), audio,
+                            whisper = tiny.whisperActive
+                        )?.let { LangLock.filter(it).text }
                         if (!raw.isNullOrBlank()) {
                             val c = FinalTextPipeline.process(
                                 appContext, raw
@@ -294,6 +295,10 @@ class HybridShenavaEngine(
             outer?.onStateChanged(state)
         }
 
+        override fun onWhisperModeChanged(active: Boolean) {
+            outer?.onWhisperModeChanged(active)
+        }
+
         override fun onError(message: String) {
             outer?.onError(message)
         }
@@ -349,8 +354,9 @@ class HybridShenavaEngine(
                         // recording only tinyasr was resident.
                         beforePss = ExitInfo.pssMb(appContext)
                         val raw = PackTranscribers.transcribe(
-                            appContext, Packs.byId(Packs.ID_SHENAVA), samples
-                        )
+                            appContext, Packs.byId(Packs.ID_SHENAVA), samples,
+                            whisper = tiny.whisperActive
+                        )?.let { LangLock.filter(it).text }
                         afterPss = ExitInfo.pssMb(appContext)
                         if (!raw.isNullOrBlank()) {
                             // v0.9.9: lexicon pass on the Shenava
@@ -419,7 +425,8 @@ class HybridShenavaEngine(
         clearBuffer()
         tiny.chunkTap = tap
         tiny.segmentTap = segTap
-        tiny.startListening(tinyListener, english)
+        // v0.9.28: dictation locked to Persian.
+        tiny.startListening(tinyListener, false)
     }
 
     override fun stopListening() {

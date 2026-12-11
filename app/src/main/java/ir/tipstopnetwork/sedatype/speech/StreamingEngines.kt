@@ -10,6 +10,7 @@ import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.SystemClock
 import com.k2fsa.sherpa.onnx.OnlineRecognizer
+import ir.tipstopnetwork.sedatype.ime.KbSettings
 import com.k2fsa.sherpa.onnx.OnlineStream
 import org.json.JSONObject
 import java.util.concurrent.Executors
@@ -154,6 +155,25 @@ abstract class StreamingSpeechEngine(context: Context) : SpeechEngine, SegmentRe
             val chunk = 1600 // 100 ms @ 16 kHz
             val shortBuf = ShortArray(chunk)
             val floatBuf = FloatArray(chunk)
+            // v0.9.28 «حالت نجوا» for the streaming packs too
+            // (sherpa-online / Vosk are Persian-only models —
+            // the language lock already holds by construction,
+            // and ModeSpeechEngine filters their text anyway).
+            val quietVoice = QuietVoiceProcessor(
+                KbSettings.getWhisperSetting(appContext)
+            ) {
+                ErrLog.log(
+                    appContext, "whisper", "whisper=on reason=auto langLock=fa"
+                )
+                listener?.onWhisperModeChanged(true)
+            }
+            if (quietVoice.active) {
+                ErrLog.log(
+                    appContext, "whisper",
+                    "whisper=on reason=setting langLock=fa"
+                )
+                listener?.onWhisperModeChanged(true)
+            }
             var lastSent = ""
             var lastSentAt = 0L
             // v0.9.2 pipeline accounting: every chunk is fed (the
@@ -183,7 +203,7 @@ abstract class StreamingSpeechEngine(context: Context) : SpeechEngine, SegmentRe
                 }
                 val read = rec.read(shortBuf, 0, shortBuf.size)
                 if (read > 0) {
-                    for (i in 0 until read) floatBuf[i] = shortBuf[i] / 32768.0f
+                    quietVoice.process(shortBuf, read, floatBuf)
                     chunks++
                     val feedT0 = SystemClock.elapsedRealtime()
                     val display = runCatching { feed(floatBuf, read) }.getOrNull()
@@ -211,7 +231,8 @@ abstract class StreamingSpeechEngine(context: Context) : SpeechEngine, SegmentRe
             ErrLog.log(
                 appContext, "stream",
                 "stream ${sessionTag()}: chunks=$chunks coalesced=$coalesced " +
-                    "avgPartialLatencyMs=${if (chunks > 0) feedTotalMs / chunks else 0}"
+                    "avgPartialLatencyMs=${if (chunks > 0) feedTotalMs / chunks else 0} " +
+                    quietVoice.logFragment() + " langLock=fa"
             )
             state = SpeechEngine.State.READY
             listener?.onStateChanged(state)

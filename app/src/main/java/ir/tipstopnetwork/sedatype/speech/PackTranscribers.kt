@@ -45,11 +45,15 @@ object PackTranscribers {
 
     /** Transcribe [samples] with the given pack. tinyasr-family packs are NOT handled here. */
     @Synchronized
-    fun transcribe(context: Context, def: PackDef, samples: FloatArray): String? {
+    fun transcribe(
+        context: Context, def: PackDef, samples: FloatArray,
+        whisper: Boolean = false
+    ): String? {
         val appContext = context.applicationContext
         return runCatching {
             when (def.kind) {
-                PackKind.SHERPA_OFFLINE -> sherpaOffline(appContext, def, samples)
+                PackKind.SHERPA_OFFLINE ->
+                    sherpaOffline(appContext, def, samples, whisper)
                 PackKind.SHERPA_ONLINE -> sherpaOnline(appContext, def, samples)
                 PackKind.WHISPER -> whisper(appContext, def, samples)
                 PackKind.VOSK -> vosk(appContext, samples)
@@ -149,7 +153,10 @@ object PackTranscribers {
 
     // ------------------------------------------------------------ sherpa-onnx
 
-    private fun sherpaOffline(context: Context, def: PackDef, samples: FloatArray): String {
+    private fun sherpaOffline(
+        context: Context, def: PackDef, samples: FloatArray,
+        whisper: Boolean = false
+    ): String {
         // v0.9.6: validate exact file sizes BEFORE the native call,
         // and record any native-load failure as a broken pack so the
         // engine layer can fall back to tinyasr next session.
@@ -172,11 +179,21 @@ object PackTranscribers {
                         joiner = File(dir, "joiner.int8.onnx").absolutePath
                     ),
                     tokens = File(dir, "tokens.txt").absolutePath,
-                    numThreads = 2,
+                    // v0.9.28 «حالت نجوا»: whisper segments get
+                    // the accurate decode — more threads +
+                    // modified beam search (maxActivePaths 8)
+                    // instead of greedy. Slight slowness on
+                    // quiet segments is accepted for accuracy.
+                    numThreads = if (whisper) 4 else 2,
                     debug = false,
                     modelType = "nemo_transducer"
                 ),
-                decodingMethod = "greedy_search"
+                decodingMethod = if (whisper) {
+                    "modified_beam_search"
+                } else {
+                    "greedy_search"
+                },
+                maxActivePaths = if (whisper) 8 else 4
             )
             OfflineRecognizer(null, config)
         } catch (e: Throwable) {

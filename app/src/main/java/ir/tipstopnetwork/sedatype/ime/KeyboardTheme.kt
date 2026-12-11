@@ -49,6 +49,24 @@ enum class KeyboardSize(val id: String, val labelFa: String, val heightDp: Int) 
     }
 }
 
+/**
+ * «حالت نجوا» quiet-voice dictation (v0.9.28): AUTO detects
+ * soft speech from the input level and switches the sensitive
+ * listening path on by itself; ON forces it; OFF disables it.
+ * Accuracy comes from hearing better (gain + sensitive VAD +
+ * wider beam), never from extra lexicon correction.
+ */
+enum class WhisperSetting(val id: String, val labelFa: String) {
+    AUTO("auto", "خودکار"),
+    ON("on", "روشن"),
+    OFF("off", "خاموش");
+
+    companion object {
+        fun fromId(id: String?): WhisperSetting =
+            entries.firstOrNull { it.id == id } ?: AUTO
+    }
+}
+
 object KbSettings {
     private const val PREFS = "sedatype_keyboard"
     private const val KEY_THEME = "kb_theme"
@@ -57,6 +75,7 @@ object KbSettings {
     private const val KEY_AUTOCORRECT = "kb_autocorrect"
     private const val KEY_SIZE = "kb_size"
     private const val KEY_SPEECH_CORRECT = "kb_speech_correct"
+    private const val KEY_WHISPER = "kb_whisper"
 
     fun getTheme(context: Context): KeyboardTheme =
         KeyboardTheme.fromId(
@@ -121,6 +140,18 @@ object KbSettings {
     fun setSpeechCorrectEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_SPEECH_CORRECT, enabled).apply()
+    }
+
+    /** Whisper (quiet-voice) mode setting (v0.9.28); default AUTO. */
+    fun getWhisperSetting(context: Context): WhisperSetting =
+        WhisperSetting.fromId(
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_WHISPER, WhisperSetting.AUTO.id)
+        )
+
+    fun setWhisperSetting(context: Context, setting: WhisperSetting) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_WHISPER, setting.id).apply()
     }
 
     fun setSize(context: Context, size: KeyboardSize) {

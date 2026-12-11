@@ -32,6 +32,7 @@ import android.widget.Toast
 import ir.tipstopnetwork.sedatype.ime.KbSettings
 import ir.tipstopnetwork.sedatype.ime.KeyboardSize
 import ir.tipstopnetwork.sedatype.ime.KeyboardTheme
+import ir.tipstopnetwork.sedatype.ime.WhisperSetting
 import ir.tipstopnetwork.sedatype.speech.ErrLog
 import ir.tipstopnetwork.sedatype.speech.ContributionClient
 import ir.tipstopnetwork.sedatype.speech.LexiconCorrector
@@ -86,6 +87,7 @@ class MainActivity : Activity() {
     private lateinit var suggestToggle: Button
     private lateinit var autocorrectToggle: Button
     private lateinit var speechCorrectToggle: Button
+    private lateinit var whisperToggle: Button
     private var sizeButtons: Map<KeyboardSize, Button> = emptyMap()
     private lateinit var polishToggle: Button
     private lateinit var polishStatus: TextView
@@ -438,6 +440,29 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(8) })
+        // v0.9.28 «حالت نجوا»: quiet-voice dictation. AUTO
+        // (default) detects soft speech and listens harder;
+        // tapping cycles خودکار → روشن → خاموش. Dictation is
+        // always Persian (language lock), whatever the layout.
+        whisperToggle = pillButton("حالت نجوا: خودکار") {
+            val next = when (KbSettings.getWhisperSetting(this@MainActivity)) {
+                WhisperSetting.AUTO -> WhisperSetting.ON
+                WhisperSetting.ON -> WhisperSetting.OFF
+                WhisperSetting.OFF -> WhisperSetting.AUTO
+            }
+            KbSettings.setWhisperSetting(this@MainActivity, next)
+            refreshThemeUi()
+        }
+        kbCard.addView(whisperToggle, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(8) })
+        kbCard.addView(TextView(this).apply {
+            text = "حالت نجوا برای وقتی آروم حرف می‌زنید (مثلاً شب): صدا تقویت می‌شود و کیبورد دقیق‌تر گوش می‌دهد تا کلمه‌ای جا نیفتد. تایپ صوتی همیشه فارسی است."
+            textSize = 12f
+            setTextColor(TXT_SUB)
+            setPadding(0, dp(6), 0, dp(2))
+        })
         kbCard.addView(TextView(this).apply {
             text = "ارتفاع کیبورد"
             textSize = 12.5f
@@ -719,8 +744,8 @@ class MainActivity : Activity() {
         })
 
         root.addView(TextView(this).apply {
-            text = "صدای من — نسخه ۰٫۹٫۲۷ — اعداد تابع زبان کیبورد شدند: در فارسی ۱۲۳ و در انگلیسی 123 تایپ می‌شود (ردیف بالا و پنل نمادها). " +
-                "پرش و گیج‌زدن کیبورد هنگام جابه‌جایی پنل‌ها و از دست رفتن پردازش نهایی شنوا هم اصلاح شد؛ چیدمان و جای حروف همان قبلی است. " +
+            text = "صدای من — نسخه ۰٫۹٫۲۸ — «حالت نجوا» آمد: وقتی آروم حرف می‌زنید (مثلاً شب) کیبورد خودش متوجه می‌شود، صدا را تقویت می‌کند و دقیق‌تر گوش می‌دهد تا کلمه‌ای جا نیفتد. " +
+                "اعداد هم تابع زبان‌اند: فارسی ۱۲۳ و انگلیسی 123. " +
                 "دیکته و موتور نیم‌فاصله عصبی سر جایشان است و صدای شما در حالت آفلاین هرگز از دستگاه خارج نمی‌شود."
             textSize = 12f
             setTextColor(TXT_FAINT)
@@ -1160,6 +1185,13 @@ class MainActivity : Activity() {
             }
             speechCorrectToggle.background =
                 if (speechCorrect) primaryGradient() else glassPill()
+        }
+        if (::whisperToggle.isInitialized) {
+            val whisper = KbSettings.getWhisperSetting(this)
+            whisperToggle.text = "حالت نجوا: ${whisper.labelFa}"
+            whisperToggle.background =
+                if (whisper != WhisperSetting.OFF) primaryGradient()
+                else glassPill()
         }
         val currentSize = KbSettings.getSize(this)
         for ((size, b) in sizeButtons) {

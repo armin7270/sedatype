@@ -228,6 +228,8 @@ class SedaTypeInputMethodService : InputMethodService() {
     private var voiceBaseTextLen = -1
 
     private var voiceStatus: TextView? = null
+    // v0.9.28 «حالت نجوا» indicator in the voice panel.
+    private var whisperIndicator: TextView? = null
     private var voiceMicButton: Button? = null
     private var waveformView: WaveformView? = null
     @Volatile private var voiceListening = false
@@ -374,6 +376,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         enLetterButtons.clear()
         enShiftButton = null
         voiceStatus = null
+        whisperIndicator = null
         voiceMicButton = null
         waveformView = null
         lastAppliedPartial = ""
@@ -1352,11 +1355,25 @@ class SedaTypeInputMethodService : InputMethodService() {
             text = "…"
         }
         voiceStatus = status
+        // v0.9.28: small whisper-mode indicator under the
+        // status, hidden until quiet-voice listening activates.
+        val whisper = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(palette.accent)
+            gravity = Gravity.CENTER
+            text = "🤫 حالت نجوا فعاله — آروم بگو، دقیق گوش می‌دم"
+            visibility = View.GONE
+        }
+        whisperIndicator = whisper
         area().also { a ->
             a.addView(status, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ))
+            a.addView(whisper, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4) })
             root.addView(a)
         }
 
@@ -1436,9 +1453,9 @@ class SedaTypeInputMethodService : InputMethodService() {
 
     /**
      * Opens the voice panel and starts listening right away.
-     * [en] (v0.9.3) is set when the panel is opened from the EN
-     * layout: the dictation session then runs in English wherever
-     * the active recognizer supports it.
+     * v0.9.28 LANGUAGE LOCK: [en] (opened from the EN layout)
+     * no longer changes the dictation language — voice typing
+     * is always Persian; only MANUAL typing follows the layout.
      */
     private fun openVoicePanel(en: Boolean = false) {
         // A new panel visit = a new dictation session: the ⌫
@@ -1447,7 +1464,8 @@ class SedaTypeInputMethodService : InputMethodService() {
         voiceBaseTextLen = runCatching {
             currentInputConnection?.getTextBeforeCursor(100_000, 0)?.length ?: -1
         }.getOrDefault(-1)
-        voiceLangEn = en
+        voiceLangEn = false
+        whisperIndicator?.visibility = View.GONE
         lastAppliedPartial = ""
         lastFinalText = ""
         lastFinalLen = 0
@@ -1477,34 +1495,20 @@ class SedaTypeInputMethodService : InputMethodService() {
             voiceStatus?.text = "تشخیص گفتار آنلاین سیستم روی این دستگاه در دسترس نیست"
             return
         }
-        // v0.9.3 dictation language: an English session is possible
-        // with the online recognizer and with the tinyasr packs
-        // (bilingual models). The sherpa / Vosk / whisper packs are
-        // Persian-only models — dictation then honestly falls back
-        // to Persian and the user is told so.
+        // v0.9.28 LANGUAGE LOCK: dictation is always Persian,
+        // even when the voice panel was opened from the EN
+        // layout (manual English typing is unaffected).
         val mode = e.effectiveMode()
         // v0.9.7: buffered-Shenava sessions (tinyasr missing) get
         // the live-writing hint as their LISTENING status.
         voiceHybridHint = mode == SpeechMode.OFFLINE &&
             SpeechSettings.getActivePack(this) == Packs.ID_SHENAVA &&
             !Packs.isReady(this, Packs.byId(Packs.ID_TINYASR))
-        val packKind = Packs.byId(SpeechSettings.getActivePack(this)).kind
-        val persianOnly = mode == SpeechMode.OFFLINE &&
-            (packKind == PackKind.SHERPA_OFFLINE || packKind == PackKind.SHERPA_ONLINE ||
-                packKind == PackKind.VOSK || packKind == PackKind.WHISPER)
-        val english = voiceLangEn && !persianOnly
-        if (voiceLangEn && persianOnly) {
-            runCatching {
-                Toast.makeText(
-                    this, "این پک فقط فارسی است — دیکته فارسی انجام می‌شود",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-        }
         voiceGeneration++
         stopRequested = false
         acceptingResults = true
-        e.startListening(voiceListener, english)
+        whisperIndicator?.visibility = View.GONE
+        e.startListening(voiceListener, false)
     }
 
     // Engine callbacks arrive on ASR WORKER threads (tinyasr,
@@ -1538,6 +1542,12 @@ class SedaTypeInputMethodService : InputMethodService() {
         }
         override fun onHybridProcessingChanged(processing: Boolean) {
             mainHandler.post { handleHybridProcessing(processing) }
+        }
+        override fun onWhisperModeChanged(active: Boolean) {
+            mainHandler.post {
+                whisperIndicator?.visibility =
+                    if (active) View.VISIBLE else View.GONE
+            }
         }
     }
 
@@ -2020,8 +2030,7 @@ class SedaTypeInputMethodService : InputMethodService() {
         rebaselining = true
         engine?.restartSegment()
         rebaselining = false
-        voiceStatus?.text = if (voiceLangEn) "✏️ Edited — keep talking…"
-        else "✏️ ویرایش شد — ادامه بده…"
+        voiceStatus?.text = "✏️ ویرایش شد — ادامه بده…"
     }
 
     /**

@@ -18,6 +18,8 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.content.Intent
+import ir.tipstopnetwork.sedatype.ime.KbSettings
+import ir.tipstopnetwork.sedatype.ime.WhisperSetting
 import org.json.JSONArray
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
@@ -229,6 +231,14 @@ interface SpeechEngine {
         fun onPolishingChanged(polishing: Boolean, applied: Boolean) {}
 
         /**
+         * v0.9.28 «حالت نجوا»: quiet-voice mode became active
+         * (auto-detected soft speech, or forced ON in settings).
+         * Surfaces show a small indicator in the voice panel.
+         * Default: ignored.
+         */
+        fun onWhisperModeChanged(active: Boolean) {}
+
+        /**
          * v0.9.7 hybrid Shenava dictation: after the live tinyasr
          * final has been delivered (and committed by the surface),
          * the Shenava offline pass may produce a better version of
@@ -320,6 +330,13 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
     @Volatile private var sessionEnglish = false
     private val rebaselineRequested = AtomicBoolean(false)
 
+    // v0.9.28 «حالت نجوا»: quiet-voice state for the running
+    // session. whisperActive is read by the hybrid engine to
+    // give Shenava the accurate decode on whisper segments.
+    @Volatile var whisperActive = false
+        private set
+    @Volatile private var whisperSetting = WhisperSetting.AUTO
+
     /**
      * v0.9.7 hybrid tap: when set, every captured chunk (a COPY —
      * the internal float buffer is reused) is also handed to this
@@ -379,14 +396,26 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
         DeviceProfile(beam = if (lowEnd) 2 else 3, lowCpu = lowEnd)
     }
 
-    /** Open a native session with the profile's beam / low_cpu settings. */
-    private fun newNativeSession(): Long =
-        TinyAsrNative.nativeSessionNew(
+    /**
+     * Open a native session. v0.9.28 LANGUAGE LOCK: langs="fa"
+     * ONLY — the bilingual "fa,en" session switched to English
+     * mid-sentence (Armin's screenshot: «…فقط خودت Maybe not.
+     * now»); dictation is always Persian now, whatever the
+     * manual layout is. Bonus: the accurate re-decode runs once
+     * per allowed language, so fa-only also halves that cost.
+     * Whisper sessions get a wider beam and no low_cpu shortcut
+     * (accuracy over speed, slight slowness accepted).
+     */
+    private fun newNativeSession(): Long {
+        val whisper = whisperActive || whisperSetting == WhisperSetting.ON
+        return TinyAsrNative.nativeSessionNew(
             modelPtr,
-            if (sessionEnglish) "en,fa" else "fa,en",
-            if (sessionEnglish) "en" else "fa",
-            deviceProfile.beam, if (deviceProfile.lowCpu) 1 else 0
+            "fa",
+            "fa",
+            if (whisper) maxOf(deviceProfile.beam, 4) else deviceProfile.beam,
+            if (deviceProfile.lowCpu && !whisper) 1 else 0
         )
+    }
 
     override fun isModelDownloaded(): Boolean =
         ModelStore.isDownloaded(appContext) ||
@@ -395,7 +424,11 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
 
     override fun startListening(listener: SpeechEngine.Listener, english: Boolean) {
         this.listener = listener
-        sessionEnglish = english
+        // v0.9.28: dictation language is locked to Persian;
+        // the english flag (manual layout) no longer applies.
+        sessionEnglish = false
+        whisperSetting = KbSettings.getWhisperSetting(appContext)
+        whisperActive = whisperSetting == WhisperSetting.ON
         rebaselineRequested.set(false)
         if (!isModelDownloaded()) {
             state = SpeechEngine.State.MODEL_MISSING
@@ -463,6 +496,24 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
 
             state = SpeechEngine.State.LISTENING
             listener?.onStateChanged(state)
+
+            // v0.9.28 «حالت نجوا»: level measurement + AGC in
+            // front of BOTH tinyasr and (via chunkTap) Shenava.
+            val quietVoice = QuietVoiceProcessor(whisperSetting) {
+                whisperActive = true
+                ErrLog.log(
+                    appContext, "whisper",
+                    "whisper=on reason=auto langLock=fa"
+                )
+                listener?.onWhisperModeChanged(true)
+            }
+            if (quietVoice.active) {
+                ErrLog.log(
+                    appContext, "whisper",
+                    "whisper=on reason=setting langLock=fa"
+                )
+                listener?.onWhisperModeChanged(true)
+            }
 
             val committed = StringBuilder()
             var lastPartial = ""
@@ -602,20 +653,24 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
                 }
                 val read = rec.read(shortBuf, 0, shortBuf.size)
                 if (read > 0) {
-                    var peak = 0
-                    for (i in 0 until read) {
-                        val v = shortBuf[i].toInt()
-                        floatBuf[i] = v / 32768.0f
-                        val a = if (v < 0) -v else v
-                        if (a > peak) peak = a
-                    }
+                    // v0.9.28: QuietVoice converts PCM→float and,
+                    // in whisper mode, lifts quiet speech to a
+                    // normal level before tinyasr AND the hybrid
+                    // tap (Shenava buffer) see it. Inactive/OFF
+                    // is byte-identical to the old conversion.
+                    val peak = quietVoice.process(shortBuf, read, floatBuf)
+                    whisperActive = quietVoice.active
                     // v0.9.7: hybrid tap sees EVERY chunk, even
                     // the deep-silence ones the decoder skips.
                     chunkTap?.let { tap ->
                         runCatching { tap(floatBuf.copyOf(read), read) }
                     }
-                    val quiet = peak < 650 // ≈ −34 dBFS: no speech in this chunk
-                    if (quiet && pushedSilenceMs >= 1200L) {
+                    // Whisper VAD is more sensitive: lower quiet
+                    // threshold + longer allowed silence, so soft
+                    // mid-sentence pauses never cut a word.
+                    val quiet = peak < if (quietVoice.active) 220 else 650
+                    val silenceBudgetMs = if (quietVoice.active) 2500L else 1200L
+                    if (quiet && pushedSilenceMs >= silenceBudgetMs) {
                         // Deep silence: drain the recorder, skip the decode.
                         skippedSilenceMs += read * 1000L / sampleRate
                         continue
@@ -625,8 +680,13 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
                     // Rotate at ~8 s of uncommitted speech — at a
                     // quiet chunk boundary if one offers itself,
                     // unconditionally at the 12 s hard cap.
-                    if (fedSinceCommit >= 12 * sampleRate ||
-                        (fedSinceCommit >= 8 * sampleRate && quiet)
+                    // Whisper segments run a little longer
+                    // (11 s / 16 s) — fewer cuts inside soft
+                    // sentences; the wider beam pays for it.
+                    val rotateHardSec = if (quietVoice.active) 16 else 12
+                    val rotateSoftSec = if (quietVoice.active) 11 else 8
+                    if (fedSinceCommit >= rotateHardSec * sampleRate ||
+                        (fedSinceCommit >= rotateSoftSec * sampleRate && quiet)
                     ) {
                         if (!rotateSession()) break
                         postPartial(force = true)
@@ -668,7 +728,8 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
                     "beam=${deviceProfile.beam} lowCpu=${if (deviceProfile.lowCpu) 1 else 0} " +
                     "coalesced=$coalesced " +
                     "avgPartialLatencyMs=${if (pushCount > 0) pushTotalMs / pushCount else 0} " +
-                    "rotations=$rotations skippedSilenceMs=$skippedSilenceMs"
+                    "rotations=$rotations skippedSilenceMs=$skippedSilenceMs " +
+                    quietVoice.logFragment() + " langLock=fa"
             )
 
             val finalText = committed.toString().trim()
@@ -748,7 +809,7 @@ class TinyAsrSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
                 if (ptr == 0L) return@runCatching null
                 try {
                     val sp = TinyAsrNative.nativeSessionNew(
-                        ptr, "fa,en", "fa",
+                        ptr, "fa", "fa",
                         deviceProfile.beam, if (deviceProfile.lowCpu) 1 else 0
                     )
                     if (sp == 0L) return@runCatching null
@@ -1073,7 +1134,8 @@ class OnlineSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
 
     override fun startListening(listener: SpeechEngine.Listener, english: Boolean) {
         this.listener = listener
-        sessionEnglish = english
+        // v0.9.28: dictation locked to Persian (fa-IR always).
+        sessionEnglish = false
         swallowCallbacks = false
         if (!isAvailable()) {
             state = SpeechEngine.State.UNAVAILABLE
@@ -1228,7 +1290,7 @@ class OnlineSpeechEngine(context: Context) : SpeechEngine, SegmentRestartable {
                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                 RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
             )
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (sessionEnglish) "en-US" else "fa-IR")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "fa-IR")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             // Best-effort segment lengthening; vendors may ignore.
@@ -1539,6 +1601,18 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
     override fun startListening(listener: SpeechEngine.Listener, english: Boolean) {
         sessionGen++
         releasePendingGen = -1
+        // v0.9.28 LANGUAGE LOCK (Armin's order): voice typing
+        // is always and only Persian, independent of the manual
+        // keyboard layout. Manual English typing (EN layout +
+        // Latin digits) is untouched; English dictation output
+        // is forbidden. The flag is forced off here, at the one
+        // seam every surface goes through.
+        if (english) {
+            ErrLog.log(
+                appContext, "engine",
+                "langLock=fa (english dictation request overridden)"
+            )
+        }
         val mode = effectiveMode()
         val delegate: SpeechEngine = when {
             // v0.9.7 hybrid: healthy Shenava + tinyasr present →
@@ -1546,7 +1620,7 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
             // final after stop (same single capture).
             mode == SpeechMode.OFFLINE &&
                 SpeechSettings.getActivePack(appContext) == Packs.ID_SHENAVA &&
-                !english && !shenavaBrokenOrInvalid() &&
+                !shenavaBrokenOrInvalid() &&
                 Packs.isReady(appContext, Packs.byId(Packs.ID_TINYASR)) ->
                 hybrid()
             mode == SpeechMode.OFFLINE &&
@@ -1567,18 +1641,25 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
         // after commit, so polishing happens here, upstream of every
         // surface. Online finals are already Google's; polishing
         // them again would be waste.
+        // v0.9.28: Latin tokens dropped by the language lock in
+        // this session (partials + final), logged at the final.
+        var droppedLatin = 0
         val cleaning = object : SpeechEngine.Listener by listener {
+            override fun onPartialResult(text: String) {
+                // Language lock on the LIVE draft too: English
+                // text must never even flash in the editor.
+                val locked = LangLock.filter(text)
+                droppedLatin += locked.droppedTokens
+                listener.onPartialResult(locked.text)
+            }
             override fun onFinalResult(text: String) {
-                if (english) {
-                    // v0.9.3: English sessions bypass the Persian
-                    // pipeline entirely — no normalization/ZWNJ
-                    // rules, no FA punctuation detection (the
-                    // engine's own marks are kept as-is), and no
-                    // Persian-spelling polish.
-                    listener.onFinalResult(text.trim())
-                    return
-                }
-                val cleaned = PersianTextCleaner.clean(text)
+                val locked = LangLock.filter(text)
+                droppedLatin += locked.droppedTokens
+                ErrLog.log(
+                    appContext, "engine",
+                    "langLock=fa droppedLatin=$droppedLatin"
+                )
+                val cleaned = PersianTextCleaner.clean(locked.text)
                 // v0.9.2: punctuation-pass accounting (same thread
                 // as clean() → the stats read is exact).
                 val punct = PersianTextCleaner.lastPunctStats
@@ -1624,7 +1705,7 @@ class ModeSpeechEngine(context: Context) : SpeechEngine {
             }
         }
         try {
-            delegate.startListening(cleaning, english)
+            delegate.startListening(cleaning, false)
         } catch (e: Exception) {
             ErrLog.log(appContext, "engine", "startListening: ${e.message}")
             listener.onError(e.message ?: "خطای موتور گفتار")
