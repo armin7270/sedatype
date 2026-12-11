@@ -47,13 +47,18 @@ object PackTranscribers {
     @Synchronized
     fun transcribe(
         context: Context, def: PackDef, samples: FloatArray,
-        whisper: Boolean = false
+        whisper: Boolean = false,
+        // v0.9.33: intra-op threads for the offline pass.
+        // 0 = default (4 — the big-core count of Armin's
+        // Dimensity 920; the hybrid segment pass asks for 3
+        // because tinyasr is still decoding live beside it).
+        threads: Int = 0
     ): String? {
         val appContext = context.applicationContext
         return runCatching {
             when (def.kind) {
                 PackKind.SHERPA_OFFLINE ->
-                    sherpaOffline(appContext, def, samples, whisper)
+                    sherpaOffline(appContext, def, samples, whisper, threads)
                 PackKind.SHERPA_ONLINE -> sherpaOnline(appContext, def, samples)
                 PackKind.WHISPER -> whisper(appContext, def, samples)
                 PackKind.VOSK -> vosk(appContext, samples)
@@ -119,8 +124,13 @@ object PackTranscribers {
                         joiner = File(dir, "joiner.int8.onnx").absolutePath
                     ),
                     tokens = File(dir, "tokens.txt").absolutePath,
-                    numThreads = 2,
+                    // v0.9.33: 2 → 4 threads (big cores). The
+                    // Nemotron encoder is 658 MB int8 — CPU EP
+                    // per the quantized-model guidance, same
+                    // reasoning as the offline pass below.
+                    numThreads = 4,
                     debug = false,
+                    provider = "cpu",
                     modelType = "nemo_transducer"
                 ),
                 decodingMethod = "greedy_search",
@@ -128,6 +138,10 @@ object PackTranscribers {
             )
             OnlineRecognizer(null, config).also {
                 sherpaOnlineCache[def.id] = it
+                ErrLog.log(
+                    appContext, "accel",
+                    "accel: pack=${def.id} provider=cpu threads=4 (online)"
+                )
                 ErrLog.log(appContext, "engine", "بارگذاری مدل sherpa-online: ${def.id}")
                 ExitInfo.logMemory(appContext, "بعد از بارگذاری ${def.id}")
             }
@@ -155,7 +169,8 @@ object PackTranscribers {
 
     private fun sherpaOffline(
         context: Context, def: PackDef, samples: FloatArray,
-        whisper: Boolean = false
+        whisper: Boolean = false,
+        threads: Int = 0
     ): String {
         // v0.9.6: validate exact file sizes BEFORE the native call,
         // and record any native-load failure as a broken pack so the
@@ -168,6 +183,27 @@ object PackTranscribers {
         // v0.9.10: created HERE, at finalise time only (this whole
         // path runs after recording stops), and released in the
         // finally below — never cached across calls.
+        //
+        // v0.9.33 hardware-acceleration verdict for this pass,
+        // with evidence: provider stays "cpu" DELIBERATELY.
+        //  - The Shenava set is int8-quantized; ONNX Runtime's
+        //    own mobile guidance is "if the model is quantized,
+        //    start with the CPU execution provider" — XNNPACK
+        //    mainly accelerates FP32/FP16 graphs and would at
+        //    best partition around the QLinear nodes.
+        //  - NNAPI would pay its graph-compilation cost on
+        //    EVERY call here, because the recognizer is created
+        //    per pass (v0.9.10 memory diet) and the encoder
+        //    shape changes with utterance length; on a
+        //    MediaTek/HyperOS NNAPI driver a native abort is
+        //    also uncatchable (the v0.9.6 process-kill lesson).
+        // What DOES use the device hardware safely: intra-op
+        // threads across the big cores (2 → 4 final / 3 segment,
+        // whisper already 4). loadMs/decodeMs/rtf are logged
+        // per pass so the next device log carries the numbers
+        // any future provider experiment must beat.
+        val numThreads = if (threads > 0) threads else 4
+        val loadStart = android.os.SystemClock.elapsedRealtime()
         val recognizer = try {
             val dir = Packs.dir(context, def)
             val config = OfflineRecognizerConfig(
@@ -180,12 +216,17 @@ object PackTranscribers {
                     ),
                     tokens = File(dir, "tokens.txt").absolutePath,
                     // v0.9.28 «حالت نجوا»: whisper segments get
-                    // the accurate decode — more threads +
-                    // modified beam search (maxActivePaths 8)
-                    // instead of greedy. Slight slowness on
-                    // quiet segments is accepted for accuracy.
-                    numThreads = if (whisper) 4 else 2,
+                    // the accurate decode — modified beam search
+                    // (maxActivePaths 8) instead of greedy.
+                    // Slight slowness on quiet segments is
+                    // accepted for accuracy.
+                    // v0.9.33: threads 2 → 4 (3 for the hybrid
+                    // segment pass beside live tinyasr) — the
+                    // encoder is the cost and it parallelises
+                    // across the Dimensity 920's 4×A78 cores.
+                    numThreads = numThreads,
                     debug = false,
+                    provider = "cpu",
                     modelType = "nemo_transducer"
                 ),
                 decodingMethod = if (whisper) {
@@ -202,14 +243,35 @@ object PackTranscribers {
             throw e
         }
         if (def.id == Packs.ID_SHENAVA) SpeechSettings.setShenavaBroken(context, false)
+        val loadMs = android.os.SystemClock.elapsedRealtime() - loadStart
         ErrLog.log(context, "engine", "بارگذاری مدل sherpa-offline: ${def.id}")
         ExitInfo.logMemory(context, "بعد از بارگذاری ${def.id}")
         try {
+            val decodeStart = android.os.SystemClock.elapsedRealtime()
             val stream = recognizer.createStream()
             try {
                 stream.acceptWaveform(samples, 16000)
                 recognizer.decode(stream)
-                return recognizer.getResult(stream).text
+                val text = recognizer.getResult(stream).text
+                // v0.9.33: per-pass timing evidence — provider,
+                // threads, model-load vs decode split and RTF,
+                // so speed claims are numbers, not vibes.
+                val decodeMs =
+                    android.os.SystemClock.elapsedRealtime() - decodeStart
+                val audioMs = samples.size * 1000L / 16000L
+                ErrLog.log(
+                    context, "accel",
+                    "accel: pack=${def.id} provider=cpu " +
+                        "threads=$numThreads loadMs=$loadMs " +
+                        "decodeMs=$decodeMs audioMs=$audioMs " +
+                        "rtf=${if (audioMs > 0) {
+                            String.format(
+                                java.util.Locale.US, "%.2f",
+                                (loadMs + decodeMs).toDouble() / audioMs
+                            )
+                        } else "n/a"}"
+                )
+                return text
             } finally {
                 stream.release()
             }

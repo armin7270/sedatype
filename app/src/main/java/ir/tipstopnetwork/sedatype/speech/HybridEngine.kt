@@ -64,6 +64,33 @@ class HybridShenavaEngine(
         }.also { workerRef = it }
     }
 
+    /**
+     * v0.9.33: queue a Shenava pass, reviving the worker once
+     * if release() shut it down between [worker] and execute
+     * (Armin's 0.9.31 log still had several
+     * `delivered=0 reason=workerReleased` — the recreatable
+     * worker narrowed the race but did not close it). Returns
+     * false only when even the revived worker rejects.
+     */
+    private fun executePass(block: () -> Unit): Boolean {
+        return try {
+            worker().execute(block)
+            true
+        } catch (e: java.util.concurrent.RejectedExecutionException) {
+            workerRef = null
+            try {
+                worker().execute(block)
+                ErrLog.log(
+                    appContext, "hybrid",
+                    "hybrid: worker revived after release race"
+                )
+                true
+            } catch (e2: Exception) {
+                false
+            }
+        }
+    }
+
     private val chunks = ArrayList<FloatArray>()
     private var bufferedSamples = 0
     private val sessionSeq = AtomicInteger(0)
@@ -205,9 +232,13 @@ class HybridShenavaEngine(
             segSlots.add(delta)
             segSlots.size - 1
         }
-        try {
-            worker().execute {
+        // v0.9.33: executePass revives a release-raced worker
+        // once; the slot already holds the original delta, so
+        // even a total queue failure keeps prefix bookkeeping
+        // consistent.
+        executePass {
                 var correctedDelta = delta
+                var combineInfo = ""
                 // v0.9.31: correction OFF = no Shenava segment
                 // replacement either (the corrected=1 segments
                 // in Armin's 08:39 log were this pass). The raw
@@ -219,23 +250,41 @@ class HybridShenavaEngine(
                     try {
                         val raw = PackTranscribers.transcribe(
                             appContext, Packs.byId(Packs.ID_SHENAVA), audio,
-                            whisper = tiny.whisperActive
+                            whisper = tiny.whisperActive,
+                            // Segment pass runs beside live
+                            // tinyasr — 3 threads, not 4.
+                            threads = 3
                         )?.let { LangLock.filter(it).text }
                         if (!raw.isNullOrBlank()) {
                             val c = FinalTextPipeline.process(
                                 appContext, raw
                             ).trim()
-                            val deltaTokens = delta.trim()
-                                .split(' ').count { it.isNotEmpty() }
-                            val cTokens = c.split(' ').count { it.isNotEmpty() }
-                            // Sanity gate: the offline pass must
-                            // cover (roughly) the same words —
-                            // otherwise keep the tinyasr text.
-                            if (c.isNotEmpty() &&
-                                kotlin.math.abs(cTokens - deltaTokens) <= 1
-                            ) {
-                                correctedDelta =
-                                    (if (delta.startsWith(" ")) " " else "") + c
+                            if (c.isNotEmpty()) {
+                                // v0.9.33 ROVER-lite: vote tinyasr
+                                // delta vs Shenava instead of
+                                // wholesale replacement (the
+                                // sanity gate lives inside).
+                                val combined = EngineCombine.combine(
+                                    delta.trim(), c, level
+                                ) { w ->
+                                    LexiconCorrector.isProtectedToken(
+                                        appContext, w
+                                    )
+                                }
+                                combineInfo =
+                                    " agree=${combined.agree}" +
+                                        " disagree=${combined.disagree}" +
+                                        " choseTiny=${combined.choseTiny}" +
+                                        " choseShenava=${combined.choseShenava}" +
+                                        " combineRejected=" +
+                                        if (combined.rejected) 1 else 0
+                                if (!combined.rejected &&
+                                    combined.text.isNotEmpty()
+                                ) {
+                                    correctedDelta =
+                                        (if (delta.startsWith(" ")) " " else "") +
+                                            combined.text
+                                }
                             }
                         }
                     } catch (e: Exception) {
@@ -271,19 +320,14 @@ class HybridShenavaEngine(
                     appContext, "hybrid",
                     "segment: source=shenavaSegment level=${level.id} " +
                         "chars=${delta.length} " +
-                        "corrected=${if (correctedDelta != delta) 1 else 0}"
+                        "corrected=${if (correctedDelta != delta) 1 else 0}" +
+                        combineInfo
                 )
                 emit?.let { outer?.onPartialResult(it) }
                 rebase?.let {
                     ErrLog.log(appContext, "hybrid", "hybrid: guard rebaselined")
                     outer?.onGuardRebaseline(it)
                 }
-            }
-        } catch (e: Exception) {
-            // Worker already shut down (release raced the
-            // rotation): the slot already holds the original
-            // delta, so the prefix bookkeeping stays
-            // consistent — nothing more to do.
         }
     }
 
@@ -380,11 +424,12 @@ class HybridShenavaEngine(
                 return
             }
             val seq = sessionSeq.get()
+            val level = KbSettings.getCorrectionLevel(appContext)
             target.onHybridProcessingChanged(true)
-            try {
-                worker().execute {
+            val queued = executePass {
                     var replaced = 0
                     var shenavaChars = 0
+                    var combineInfo = ""
                     var beforePss = -1
                     var afterPss = -1
                     try {
@@ -397,7 +442,8 @@ class HybridShenavaEngine(
                         beforePss = ExitInfo.pssMb(appContext)
                         val raw = PackTranscribers.transcribe(
                             appContext, Packs.byId(Packs.ID_SHENAVA), samples,
-                            whisper = tiny.whisperActive
+                            whisper = tiny.whisperActive,
+                            threads = 4
                         )?.let { LangLock.filter(it).text }
                         afterPss = ExitInfo.pssMb(appContext)
                         if (!raw.isNullOrBlank()) {
@@ -408,11 +454,54 @@ class HybridShenavaEngine(
                                 appContext, raw
                             )
                             shenavaChars = cleaned.length
-                            if (cleaned.isNotEmpty() &&
+                            // v0.9.33 ROVER-lite: the delivered
+                            // text is the VOTE of tinyasr draft
+                            // and Shenava, not Shenava wholesale.
+                            // Agreement keeps the word, lexicon
+                            // arbitrates disagreements, LOW
+                            // never touches a healthy word.
+                            val combined = if (cleaned.isNotEmpty()) {
+                                EngineCombine.combine(
+                                    cleanedDraft, cleaned, level
+                                ) { w ->
+                                    LexiconCorrector.isProtectedToken(
+                                        appContext, w
+                                    )
+                                }
+                            } else null
+                            if (combined != null) {
+                                combineInfo =
+                                    " agree=${combined.agree}" +
+                                        " disagree=${combined.disagree}" +
+                                        " choseTiny=${combined.choseTiny}" +
+                                        " choseShenava=${combined.choseShenava}" +
+                                        " combineRejected=" +
+                                        if (combined.rejected) 1 else 0
+                            }
+                            val deliver = combined?.text?.takeIf {
+                                it.isNotEmpty() && it != cleanedDraft
+                            }
+                            if (deliver != null &&
                                 seq == sessionSeq.get() && !replaceInvalidated
                             ) {
-                                target.onSegmentReplacement(cleaned)
+                                target.onSegmentReplacement(deliver)
                                 replaced = 1
+                            } else if (cleaned.isNotEmpty() &&
+                                deliver == null
+                            ) {
+                                // Engines agree (or the sanity
+                                // gate rejected Shenava): the
+                                // committed draft already IS the
+                                // combined text — name it, so
+                                // replaced=0 is not read as a
+                                // lost pass.
+                                ErrLog.log(
+                                    appContext, "hybrid",
+                                    "hybrid-guard: delivered=0 reason=" +
+                                        if (combined?.rejected == true) {
+                                            "combineRejected"
+                                        } else "enginesAgree"
+                                )
                             } else if (cleaned.isNotEmpty()) {
                                 // v0.9.27: name the drop reason —
                                 // a silent replaced=0 (07:33:45 in
@@ -433,7 +522,8 @@ class HybridShenavaEngine(
                         ErrLog.log(
                             appContext, "hybrid",
                             "hybrid: tinyasrChars=${cleanedDraft.length} " +
-                                "shenavaChars=$shenavaChars replaced=$replaced"
+                                "shenavaChars=$shenavaChars replaced=$replaced" +
+                                combineInfo
                         )
                         if (beforePss >= 0) {
                             ErrLog.log(
@@ -444,8 +534,8 @@ class HybridShenavaEngine(
                         }
                         target.onHybridProcessingChanged(false)
                     }
-                }
-            } catch (e: Exception) { // worker shut down (released)
+            }
+            if (!queued) {
                 // v0.9.17 (ج): log the dropped replacement on
                 // EVERY finalisation path, not just enter-finalise.
                 ErrLog.log(

@@ -84,6 +84,9 @@ object NeuralTextPasses {
     @Volatile private var session: OrtSession? = null
     @Volatile private var vocab: HashMap<String, Int>? = null
     @Volatile private var failedAt = 0L
+    // v0.9.33: which execution provider the live session runs
+    // on ("xnnpack" or "cpu"), logged at creation and per pass.
+    @Volatile private var providerName = "cpu"
 
     // ---------------------------------------------------------------
     // Public passes
@@ -102,7 +105,15 @@ object NeuralTextPasses {
         val sess = session ?: createSession(context, def) ?: return text
         val v = vocab ?: return text
         return try {
-            runZwnjPass(context, sess, v, text)
+            val t0 = android.os.SystemClock.elapsedRealtime()
+            val out = runZwnjPass(context, sess, v, text)
+            ErrLog.log(
+                context, "accel",
+                "accel: pack=zwnj provider=$providerName " +
+                    "passMs=${android.os.SystemClock.elapsedRealtime() - t0} " +
+                    "chars=${text.length}"
+            )
+            out
         } catch (t: Throwable) {
             ErrLog.log(context, "neural", "zwnj pass failed: ${t.message}")
             text
@@ -146,15 +157,54 @@ object NeuralTextPasses {
             require(v.containsKey("[CLS]") && v.containsKey("[SEP]") && v.containsKey("[UNK]")) {
                 "vocab ناقص است"
             }
-            val opts = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(2)
-                setInterOpNumThreads(1)
+            // v0.9.33 hardware acceleration, safe edition:
+            // try the XNNPACK execution provider first (SIMD
+            // CPU kernels — this session is cached for the
+            // whole voice session, unlike the per-call Shenava
+            // recognizer, so there is no per-pass compile
+            // cost). Any failure — EP not compiled into the
+            // AAR, graph partition error — is a catchable
+            // OrtException here and falls back to a plain CPU
+            // session in the same call, so the pass can never
+            // die from the accelerator. NNAPI is deliberately
+            // NOT attempted: dynamic sequence lengths plus a
+            // MediaTek/HyperOS driver make a native abort
+            // (uncatchable, the v0.9.6 lesson) a real risk for
+            // a pass that already runs in tens of ms.
+            // XNNPACK guidance: its own threadpool does the
+            // work, ORT intra-op pool stays at 1 to avoid
+            // contention; CPU fallback uses 4 intra-op threads
+            // (big cores) instead of the old 2.
+            val modelPath = File(dir, MODEL_FILE).absolutePath
+            val env = OrtEnvironment.getEnvironment()
+            var provider = "xnnpack"
+            val sess = try {
+                val opts = OrtSession.SessionOptions().apply {
+                    setIntraOpNumThreads(1)
+                    setInterOpNumThreads(1)
+                    addXnnpack(mapOf("intra_op_num_threads" to "4"))
+                }
+                env.createSession(modelPath, opts)
+            } catch (t: Throwable) {
+                ErrLog.log(
+                    context, "accel",
+                    "accel: pack=zwnj provider=xnnpack failed " +
+                        "(${t.message}) — fallback cpu"
+                )
+                provider = "cpu"
+                val opts = OrtSession.SessionOptions().apply {
+                    setIntraOpNumThreads(4)
+                    setInterOpNumThreads(1)
+                }
+                env.createSession(modelPath, opts)
             }
-            val sess = OrtEnvironment.getEnvironment()
-                .createSession(File(dir, MODEL_FILE).absolutePath, opts)
             vocab = v
             session = sess
-            ErrLog.log(context, "neural", "zwnj: session=ok vocab=${v.size}")
+            providerName = provider
+            ErrLog.log(
+                context, "neural",
+                "zwnj: session=ok vocab=${v.size} provider=$provider"
+            )
             sess
         } catch (t: Throwable) {
             failedAt = now

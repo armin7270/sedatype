@@ -206,6 +206,19 @@ class SedaTypeInputMethodService : InputMethodService() {
     private var lastFinalText = ""
     private var lastFinalLen = 0
     private var epochAtFinal = -1
+    // v0.9.33: a Shenava/combined replacement that arrived
+    // BEFORE its baseline existed (cloud-polish still holding
+    // the final, or the user already restarted dictation) is
+    // QUEUED here instead of dropped — Armin's 0.9.31 log had
+    // `hybrid-guard: skipped=noBaseline` on most passes, i.e.
+    // the whole engine-combination result was being thrown
+    // away. The queue is drained by handleFinal right after
+    // the baseline is committed, and by
+    // handleHybridProcessing(false) when listening has ended;
+    // the epoch + exact-suffix guard still decides, so a
+    // queued replacement can never overwrite user edits.
+    private var pendingReplacement: String? = null
+    private var pendingReplacementEpoch = -1
     // True when this session is buffered-Shenava (no tinyasr):
     // the LISTENING status then carries the live-writing hint.
     private var voiceHybridHint = false
@@ -523,8 +536,17 @@ class SedaTypeInputMethodService : InputMethodService() {
             lastAppliedPartial = ""
             awaitingFreshBaseline = false
             lastPartial = ""
-            lastFinalText = ""
-            lastFinalLen = 0
+            // v0.9.33: do NOT wipe the replacement baseline
+            // while a Shenava pass is still in flight — a focus
+            // change / keyboard reopen during the pass was one
+            // of the noBaseline drops in Armin's 0.9.31 log.
+            // The epoch + exact-suffix guard still protects
+            // the editor when the replacement lands.
+            if (!hybridProcessing) {
+                lastFinalText = ""
+                lastFinalLen = 0
+                pendingReplacement = null
+            }
             // v0.7: skip the re-attach when the current layout's
             // keyboard is already the shown view — swapping to the
             // identical view on every focus change is pure churn.
@@ -1705,8 +1727,14 @@ class SedaTypeInputMethodService : InputMethodService() {
         voiceLangEn = false
         whisperIndicator?.visibility = View.GONE
         lastAppliedPartial = ""
-        lastFinalText = ""
-        lastFinalLen = 0
+        // v0.9.33: same baseline preservation as
+        // onStartInputView — reopening the voice panel during
+        // a Shenava pass must not orphan its replacement.
+        if (!hybridProcessing) {
+            lastFinalText = ""
+            lastFinalLen = 0
+            pendingReplacement = null
+        }
         awaitingFreshBaseline = false
         stopRequested = false
         showView(voicePanel())
@@ -1797,6 +1825,9 @@ class SedaTypeInputMethodService : InputMethodService() {
         } else if (voiceStatus?.text?.toString() == "در حال پردازش نهایی شنوا…") {
             voiceStatus?.text = "متن وارد شد ✅"
         }
+        // v0.9.33: a replacement queued while listening gets
+        // its chance now that the pass is over.
+        if (!processing && !voiceListening) drainPendingReplacement()
         // v0.9.9: the Shenava pass is over (replacement, if any,
         // was delivered just before this) — an Enter-finalise
         // waiting on it can now send.
@@ -1833,14 +1864,20 @@ class SedaTypeInputMethodService : InputMethodService() {
         // v0.9.17 (ج): the guard outcome is logged on EVERY
         // finalisation path — including mic-stop, where these
         // early returns used to drop the replacement silently.
-        if (voiceListening) {
-            ErrLog.log(this, "hybrid", "hybrid-guard: skipped=stillListening")
-            return
-        }
-        if (lastFinalLen <= 0 || text.isEmpty()) {
+        // v0.9.33: stillListening / noBaseline no longer DROP
+        // the replacement — it is queued and re-offered when
+        // the baseline lands (handleFinal) or listening ends
+        // (handleHybridProcessing). The epoch + exact-suffix
+        // guard below still has the final say.
+        if (text.isEmpty()) return
+        if (voiceListening || lastFinalLen <= 0) {
+            pendingReplacement = text
+            pendingReplacementEpoch = editEpoch
             ErrLog.log(
                 this, "hybrid",
-                "hybrid-guard: skipped=noBaseline lastFinalLen=$lastFinalLen textLen=${text.length}"
+                "hybrid-guard: queued=" +
+                    if (voiceListening) "stillListening" else "noBaseline" +
+                    " lastFinalLen=$lastFinalLen textLen=${text.length}"
             )
             return
         }
@@ -1917,6 +1954,26 @@ class SedaTypeInputMethodService : InputMethodService() {
         lastFinalText = text
         lastFinalLen = text.length
         voiceStatus?.text = "متن وارد شد ✅"
+    }
+
+    /**
+     * v0.9.33: re-offer a queued replacement once its baseline
+     * exists / listening ended. Dropped (with a log line) when
+     * the user edited in between — the epoch moved — because
+     * the queued text no longer describes the editor suffix.
+     */
+    private fun drainPendingReplacement() {
+        val pending = pendingReplacement ?: return
+        pendingReplacement = null
+        if (pendingReplacementEpoch != editEpoch) {
+            ErrLog.log(
+                this, "hybrid",
+                "hybrid-guard: queuedDropped=epochMoved"
+            )
+            return
+        }
+        ErrLog.log(this, "hybrid", "hybrid-guard: queuedApplied=1")
+        handleSegmentReplacement(pending)
     }
 
     /**
@@ -2035,6 +2092,10 @@ class SedaTypeInputMethodService : InputMethodService() {
             }
         }
         polishApplied = false
+        // v0.9.33: a replacement that beat this final here
+        // (cloud-polish race) applies now that the baseline
+        // exists — before any enter-finalize send.
+        drainPendingReplacement()
         // v0.9.9: a non-hybrid session is fully finalised by its
         // final; a hybrid session still owes the Shenava pass,
         // whose completion arrives via handleHybridProcessing.
